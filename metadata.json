@@ -1,0 +1,6 @@
+{
+  "name": "SpeedNet Rupsha Billing Portal",
+  "description": "ISP billing, due alerts, accounts desk, invoice receipts, Excel/CSV 29-column data sync, and employee role management portal for SpeedNet Rupsha.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

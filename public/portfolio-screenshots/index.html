@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SpeedNet Rupsha ISP Billing Portal — Portfolio Demo Screenshots</title>
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        background: #0b1220;
+        color: #e2e8f0;
+        padding: 32px 20px 64px;
+      }
+      .wrap { max-width: 1200px; margin: 0 auto; }
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        margin-bottom: 28px;
+        padding-bottom: 20px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+      }
+      h1 { margin: 0 0 6px; font-size: 24px; color: #f8fafc; }
+      p.sub { margin: 0; font-size: 14px; color: #94a3b8; }
+      .btn-zip {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        background: #059669;
+        color: #fff;
+        text-decoration: none;
+        font-weight: 700;
+        font-size: 14px;
+        padding: 12px 20px;
+        border-radius: 12px;
+      }
+      .btn-zip:hover { background: #047857; }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+        gap: 20px;
+      }
+      .card {
+        background: rgba(15, 23, 42, 0.85);
+        border: 1px solid rgba(148, 163, 184, 0.2);
+        border-radius: 16px;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+      .thumb {
+        background: #020617;
+        aspect-ratio: 16 / 10;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        overflow: hidden;
+      }
+      .thumb img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        object-position: top center;
+      }
+      .thumb.mobile img {
+        object-fit: contain;
+        padding: 10px;
+      }
+      .meta {
+        padding: 14px 16px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .meta h2 { margin: 0 0 2px; font-size: 15px; color: #f8fafc; }
+      .meta span { font-size: 12px; color: #94a3b8; }
+      .btn-dl {
+        background: rgba(16, 185, 129, 0.16);
+        color: #34d399;
+        border: 1px solid rgba(16, 185, 129, 0.35);
+        text-decoration: none;
+        font-weight: 700;
+        font-size: 12px;
+        padding: 8px 12px;
+        border-radius: 10px;
+        white-space: nowrap;
+      }
+      .btn-dl:hover { background: rgba(16, 185, 129, 0.28); }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <div>
+          <h1>SpeedNet Rupsha ISP Billing Portal — Demo Screenshots</h1>
+          <p class="sub">
+            8 high-resolution portfolio screenshots with clean demo data (no real customer data). Download ZIP and extract to your <strong>Desktop/ISP photo</strong> folder.
+          </p>
+        </div>
+        <a class="btn-zip" href="./speednet-isp-portfolio-screenshots.zip" download>
+          Download All 8 Screenshots (.ZIP)
+        </a>
+      </header>
+
+      <div class="grid">
+        <article class="card">
+          <a class="thumb" href="./01-dashboard-light.png" target="_blank" rel="noopener">
+            <img src="./01-dashboard-light.png" alt="Desktop Dashboard Light" />
+          </a>
+          <div class="meta">
+            <div><h2>01. Dashboard (Light)</h2><span>Desktop 1440px · KPIs & Expiry Alerts</span></div>
+            <a class="btn-dl" href="./01-dashboard-light.png" download>Download PNG</a>
+          </div>
+        </article>
+
+        <article class="card">
+          <a class="thumb" href="./02-dashboard-dark.png" target="_blank" rel="noopener">
+            <img src="./02-dashboard-dark.png" alt="Desktop Dashboard Dark" />
+          </a>
+          <div class="meta">
+            <div><h2>02. Dashboard (Dark)</h2><span>Desktop 1440px · Glassmorphic Dark UI</span></div>
+            <a class="btn-dl" href="./02-dashboard-dark.png" download>Download PNG</a>
+          </div>
+        </article>
+
+        <article class="card">
+          <a class="thumb" href="./03-due-alert.png" target="_blank" rel="noopener">
+            <img src="./03-due-alert.png" alt="Due Alert and WhatsApp Reminders" />
+          </a>
+          <div class="meta">
+            <div><h2>03. Due Alert & WhatsApp</h2><span>5-Day Expiry Buckets & Bulk Reminders</span></div>
+            <a class="btn-dl" href="./03-due-alert.png" download>Download PNG</a>
+          </div>
+        </article>
+
+        <article class="card">
+          <a class="thumb" href="./04-paid-customers-invoice.png" target="_blank" rel="noopener">
+            <img src="./04-paid-customers-invoice.png" alt="Paid Customers and PDF Invoices" />
+          </a>
+          <div class="meta">
+            <div><h2>04. Paid Customers & Invoices</h2><span>Payment Age Status & PDF Receipts</span></div>
+            <a class="btn-dl" href="./04-paid-customers-invoice.png" download>Download PNG</a>
+          </div>
+        </article>
+
+        <article class="card">
+          <a class="thumb" href="./05-data-upload-smart-sync.png" target="_blank" rel="noopener">
+            <img src="./05-data-upload-smart-sync.png" alt="29-Column CSV Excel Smart Sync" />
+          </a>
+          <div class="meta">
+            <div><h2>05. Smart CSV/Excel Sync</h2><span>Delta Update, Duplicate Skip & Pay Detect</span></div>
+            <a class="btn-dl" href="./05-data-upload-smart-sync.png" download>Download PNG</a>
+          </div>
+        </article>
+
+        <article class="card">
+          <a class="thumb" href="./06-discord-automation.png" target="_blank" rel="noopener">
+            <img src="./06-discord-automation.png" alt="Discord Webhook Automation" />
+          </a>
+          <div class="meta">
+            <div><h2>06. Discord Automation</h2><span>Dual-Channel Scheduler & Dedup Preview</span></div>
+            <a class="btn-dl" href="./06-discord-automation.png" download>Download PNG</a>
+          </div>
+        </article>
+
+        <article class="card">
+          <a class="thumb mobile" href="./07-mobile-dashboard-dark.png" target="_blank" rel="noopener">
+            <img src="./07-mobile-dashboard-dark.png" alt="Mobile Dashboard Dark" />
+          </a>
+          <div class="meta">
+            <div><h2>07. Mobile Dashboard</h2><span>390px Responsive Mobile App View</span></div>
+            <a class="btn-dl" href="./07-mobile-dashboard-dark.png" download>Download PNG</a>
+          </div>
+        </article>
+
+        <article class="card">
+          <a class="thumb mobile" href="./08-mobile-paid-dark.png" target="_blank" rel="noopener">
+            <img src="./08-mobile-paid-dark.png" alt="Mobile Paid Customers Dark" />
+          </a>
+          <div class="meta">
+            <div><h2>08. Mobile Paid & Invoices</h2><span>390px Mobile Cards & Quick Actions</span></div>
+            <a class="btn-dl" href="./08-mobile-paid-dark.png" download>Download PNG</a>
+          </div>
+        </article>
+      </div>
+    </div>
+  </body>
+</html>

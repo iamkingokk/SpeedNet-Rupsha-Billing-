@@ -1,0 +1,835 @@
+import {
+  AlertCircle,
+  ArrowRight,
+  Banknote,
+  BellRing,
+  Clock,
+  MessageCircle,
+  Phone,
+  Search,
+  TrendingUp,
+  Wallet,
+  X,
+} from 'lucide-react';
+import { useMemo, useState } from 'react';
+import type {
+  Customer,
+  DashboardKpiFilter,
+  ExpiryCategory,
+  PaymentReceipt,
+} from '../types/portal';
+import {
+  buildDueReminderMessage,
+  buildExpiredReminderMessage,
+  calculateDashboardMetrics,
+  formatLongDate,
+  formatTaka,
+  getCustomerDueAmount,
+  getDaysUntilExpiry,
+  getExpiryCategory,
+  getExpiryRemainingLabel,
+  getPaymentAgoLabel,
+  isCustomerPaid,
+  sanitizePhoneForTel,
+} from '../utils/billing';
+import type { WhatsAppModalPayload } from './WhatsAppModal';
+
+interface DashboardViewProps {
+  customers: Customer[];
+  receipts: PaymentReceipt[];
+  referenceDate: string;
+  canReceivePayment: boolean;
+  onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
+  onQuickReceivePayment: (customer: Customer) => void;
+  onNavigateDueBucket: (bucket: ExpiryCategory | 'all') => void;
+}
+
+const ALERT_BUCKETS: Array<{
+  key: Exclude<ExpiryCategory, 'safe'>;
+  label: string;
+  bengali: string;
+}> = [
+  { key: 'expired', label: 'Expired', bengali: 'মেয়াদোত্তীর্ণ' },
+  { key: 'today', label: 'Today', bengali: 'আজকে শেষ' },
+  { key: '1d', label: '1 Day', bengali: '১ দিন পর' },
+  { key: '2d', label: '2 Days', bengali: '২ দিন পর' },
+  { key: '3d', label: '3 Days', bengali: '৩ দিন পর' },
+  { key: '4d', label: '4 Days', bengali: '৪ দিন পর' },
+  { key: '5d', label: '5 Days', bengali: '৫ দিন পর' },
+];
+
+export function DashboardView({
+  customers,
+  receipts,
+  referenceDate,
+  canReceivePayment,
+  onOpenWhatsApp,
+  onQuickReceivePayment,
+  onNavigateDueBucket,
+}: DashboardViewProps) {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [kpiFilter, setKpiFilter] = useState<DashboardKpiFilter | null>(null);
+  const [showNotifications, setShowNotifications] = useState(true);
+
+  const metrics = useMemo(
+    () => calculateDashboardMetrics(customers, receipts, referenceDate),
+    [customers, receipts, referenceDate]
+  );
+
+  // Upcoming Expiry List: Expired + Expiring within 0..5 days (sorted soonest/most urgent first)
+  const upcomingExpiryCustomers = useMemo(() => {
+    return customers
+      .filter((c) => {
+        if (c.status === 'Disabled') return false;
+        const days = getDaysUntilExpiry(c.expDate, referenceDate);
+        return days <= 5;
+      })
+      .sort((a, b) => getDaysUntilExpiry(a.expDate, referenceDate) - getDaysUntilExpiry(b.expDate, referenceDate));
+  }, [customers, referenceDate]);
+
+  // Quick search lookup results
+  const searchResults = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [];
+    return customers
+      .filter(
+        (c) =>
+          c.custId.toLowerCase().includes(q) ||
+          c.name.toLowerCase().includes(q) ||
+          c.mobile.toLowerCase().includes(q) ||
+          c.packageName.toLowerCase().includes(q)
+      )
+      .slice(0, 10);
+  }, [customers, searchQuery]);
+
+  // Hyperlink KPI filtered customer list
+  const kpiFilteredCustomers = useMemo(() => {
+    if (!kpiFilter) return [];
+    if (kpiFilter === 'received') {
+      return customers.filter((c) => isCustomerPaid(c, referenceDate));
+    }
+    if (kpiFilter === 'due') {
+      return customers.filter((c) => getCustomerDueAmount(c) > 0);
+    }
+    if (kpiFilter === 'expiring') {
+      return upcomingExpiryCustomers;
+    }
+    return customers;
+  }, [customers, kpiFilter, referenceDate, upcomingExpiryCustomers]);
+
+  function openReminderForCustomer(customer: Customer) {
+    const days = getDaysUntilExpiry(customer.expDate, referenceDate);
+    const isExpired = days < 0;
+    const message = isExpired
+      ? buildExpiredReminderMessage(customer)
+      : buildDueReminderMessage(customer);
+
+    onOpenWhatsApp({
+      title: isExpired
+        ? `Expired Notice — ${customer.name}`
+        : `Due Reminder — ${customer.name}`,
+      subtitle: `ID: ${customer.custId} · Mobile: ${customer.mobile} · Exp: ${formatLongDate(customer.expDate)}`,
+      recipientMobile: customer.mobile,
+      message,
+    });
+  }
+
+  const filterTitleMap: Record<DashboardKpiFilter, string> = {
+    all: `All Billed Customers (${customers.length})`,
+    received: `My Revenue / Received Paid Customers (${metrics.receivedCustomerCount})`,
+    due: `Due Customers List — Full Due (${metrics.dueCustomerCount})`,
+    expiring: `Expired & Expiring Within 5 Days (${upcomingExpiryCustomers.length})`,
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Quick Customer Lookup Search Bar */}
+      <section className="glass-panel rounded-2xl p-4 sm:p-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+              Quick Customer Lookup · দ্রুত গ্রাহক খুঁজুন
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Search by Internet ID, Customer Name, Mobile Number, or Package
+            </p>
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
+            Date: {formatLongDate(referenceDate)}
+          </p>
+        </div>
+
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4.5 w-4.5 text-slate-400" />
+          <input
+            type="search"
+            aria-label="Quick customer lookup"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Type Cust ID (e.g. 15011), Name (Jakir Munsi), or Mobile..."
+            className="glass-input w-full rounded-xl pl-10 pr-10 py-3 text-sm text-slate-900 dark:text-white"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              aria-label="Clear customer search"
+              className="absolute right-3 top-1/2 -translate-y-1/2 flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-700"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+
+        {searchQuery.trim() && (
+          <div className="mt-3 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/70 dark:bg-slate-900/70 divide-y divide-slate-200/70 dark:divide-slate-800">
+            {searchResults.length === 0 ? (
+              <p className="p-4 text-sm text-slate-500 dark:text-slate-400 text-center">
+                No customers matched &ldquo;{searchQuery}&rdquo;.
+              </p>
+            ) : (
+              searchResults.map((c) => {
+                const due = getCustomerDueAmount(c);
+                const rem = getExpiryRemainingLabel(c.expDate, referenceDate);
+                const paid = isCustomerPaid(c, referenceDate);
+                const paymentAgo = paid
+                  ? getPaymentAgoLabel(c.lastPaymentDate, referenceDate)
+                  : null;
+                return (
+                  <div
+                    key={c.id}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 hover:bg-slate-900/[0.02] dark:hover:bg-white/[0.02]"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-sm text-slate-900 dark:text-white">
+                          {c.name}
+                        </span>
+                        <span className="font-mono-num text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                          ID: {c.custId}
+                        </span>
+                        <span className="text-xs text-slate-400">·</span>
+                        <span className="font-mono-num text-xs text-slate-600 dark:text-slate-300">
+                          {c.mobile}
+                        </span>
+                        <span className="text-xs text-slate-400">·</span>
+                        <span className="text-xs text-slate-600 dark:text-slate-300">
+                          {c.packageName}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        Exp: <span className="font-medium">{formatLongDate(c.expDate)}</span> (
+                        <span
+                          className={
+                            rem.isExpired
+                              ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                              : 'text-slate-700 dark:text-slate-300'
+                          }
+                        >
+                          {rem.short}
+                        </span>
+                        ) ·{' '}
+                        {due > 0 ? (
+                          <span className="font-mono-num font-bold text-rose-600 dark:text-rose-400">
+                            Due {formatTaka(due)}
+                          </span>
+                        ) : paid ? (
+                          <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                            Paid ({formatTaka(c.netBill)})
+                            {paymentAgo ? ` · ${paymentAgo.bengali}` : ''}
+                          </span>
+                        ) : (
+                          <span className="font-semibold text-rose-600 dark:text-rose-400">
+                            Expired
+                          </span>
+                        )}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <a
+                        href={`tel:${sanitizePhoneForTel(c.mobile)}`}
+                        aria-label={`Call ${c.name}`}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+                      >
+                        <Phone className="h-3.5 w-3.5" />
+                        Call
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => openReminderForCustomer(c)}
+                        aria-label={`WhatsApp ${c.name}`}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600/15 hover:bg-emerald-600/25 text-emerald-800 dark:text-emerald-300 px-3 py-1.5 text-xs font-semibold"
+                      >
+                        <MessageCircle className="h-3.5 w-3.5" />
+                        WhatsApp
+                      </button>
+                      {canReceivePayment && (
+                        <button
+                          type="button"
+                          onClick={() => onQuickReceivePayment(c)}
+                          aria-label={`Receive money from ${c.name}`}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 text-xs font-semibold"
+                        >
+                          <Banknote className="h-3.5 w-3.5" />
+                          Receive
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Clickable Hyperlink KPI Strip — 2x2 native app grid on mobile, 4-column strip on desktop */}
+      <section
+        aria-label="Financial summary filters"
+        className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4"
+      >
+        <button
+          type="button"
+          onClick={() => setKpiFilter(kpiFilter === 'all' ? null : 'all')}
+          aria-pressed={kpiFilter === 'all'}
+          className={`glass-panel kpi-glass-sky rounded-3xl p-3.5 sm:p-5 text-left transition-all duration-150 active:scale-[0.98] hover:-translate-y-0.5 flex flex-col justify-between min-w-0 ${
+            kpiFilter === 'all' ? 'ring-2 ring-sky-500/90' : ''
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-300 truncate">
+              Total Net Bill<span className="hidden sm:inline"> · মোট বিল</span>
+            </span>
+            <span className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-blue-600 text-white shadow-md shadow-sky-500/30 shrink-0">
+              <Wallet className="h-4 w-4" />
+            </span>
+          </div>
+          <p className="font-mono-num text-lg sm:text-2xl xl:text-[28px] font-extrabold text-slate-900 dark:text-white mt-2.5 tracking-tight whitespace-nowrap">
+            {formatTaka(metrics.totalNetBill)}
+          </p>
+          <p className="text-[11px] sm:text-xs text-sky-700 dark:text-sky-300 font-semibold mt-1.5 flex items-center gap-1 flex-wrap">
+            <span>50% Target: {formatTaka(metrics.myRevenue)}</span>
+            <ArrowRight className="h-3 w-3 shrink-0" />
+          </p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setKpiFilter(kpiFilter === 'received' ? null : 'received')}
+          aria-pressed={kpiFilter === 'received'}
+          className={`glass-panel kpi-glass-emerald rounded-3xl p-3.5 sm:p-5 text-left transition-all duration-150 active:scale-[0.98] hover:-translate-y-0.5 flex flex-col justify-between min-w-0 ${
+            kpiFilter === 'received' ? 'ring-2 ring-emerald-500/90' : ''
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-300 truncate">
+              My Revenue (50%)<span className="hidden sm:inline"> · প্রাপ্ত</span>
+            </span>
+            <span className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white shadow-md shadow-emerald-500/30 shrink-0">
+              <TrendingUp className="h-4 w-4" />
+            </span>
+          </div>
+          <p className="font-mono-num text-lg sm:text-2xl xl:text-[28px] font-extrabold text-emerald-700 dark:text-emerald-300 mt-2.5 tracking-tight whitespace-nowrap">
+            {formatTaka(metrics.receivedMoney)}
+          </p>
+          <p className="text-[11px] sm:text-xs text-emerald-800 dark:text-emerald-300 font-semibold mt-1.5 flex items-center gap-1 flex-wrap">
+            <span>
+              50% of {formatTaka(metrics.receivedGrossMoney)} · {metrics.receivedCustomerCount} paid
+            </span>
+            <ArrowRight className="h-3 w-3 shrink-0" />
+          </p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setKpiFilter(kpiFilter === 'due' ? null : 'due')}
+          aria-pressed={kpiFilter === 'due'}
+          className={`glass-panel kpi-glass-rose rounded-3xl p-3.5 sm:p-5 text-left transition-all duration-150 active:scale-[0.98] hover:-translate-y-0.5 flex flex-col justify-between min-w-0 ${
+            kpiFilter === 'due' ? 'ring-2 ring-rose-500/90' : ''
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-300 truncate">
+              Total Due (Full)<span className="hidden sm:inline"> · বকেয়া</span>
+            </span>
+            <span className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl bg-gradient-to-br from-rose-500 to-pink-600 text-white shadow-md shadow-rose-500/30 shrink-0">
+              <AlertCircle className="h-4 w-4" />
+            </span>
+          </div>
+          <p className="font-mono-num text-lg sm:text-2xl xl:text-[28px] font-extrabold text-rose-600 dark:text-rose-300 mt-2.5 tracking-tight whitespace-nowrap">
+            {formatTaka(metrics.totalDue)}
+          </p>
+          <p className="text-[11px] sm:text-xs text-rose-700 dark:text-rose-300 font-semibold mt-1.5 inline-flex items-center gap-1">
+            {metrics.dueCustomerCount} due · Click to filter
+            <ArrowRight className="h-3 w-3 shrink-0" />
+          </p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setKpiFilter(kpiFilter === 'expiring' ? null : 'expiring')}
+          aria-pressed={kpiFilter === 'expiring'}
+          className={`glass-panel kpi-glass-amber rounded-3xl p-3.5 sm:p-5 text-left transition-all duration-150 active:scale-[0.98] hover:-translate-y-0.5 flex flex-col justify-between min-w-0 ${
+            kpiFilter === 'expiring' ? 'ring-2 ring-amber-500/90' : ''
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-300 truncate">
+              Expiring & Expired<span className="hidden sm:inline"> · মেয়াদ</span>
+            </span>
+            <span className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl bg-gradient-to-br from-amber-500 to-orange-500 text-white shadow-md shadow-amber-500/30 shrink-0">
+              <Clock className="h-4 w-4" />
+            </span>
+          </div>
+          <p className="font-mono-num text-lg sm:text-2xl xl:text-[28px] font-extrabold text-amber-700 dark:text-amber-300 mt-2.5 tracking-tight whitespace-nowrap">
+            {metrics.expiredCount + metrics.expiringSoonCount}
+          </p>
+          <p className="text-[11px] sm:text-xs text-slate-700 dark:text-slate-300 font-semibold mt-1.5">
+            <span className="text-rose-600 dark:text-rose-400 font-bold">
+              {metrics.expiredCount} expired
+            </span>{' '}
+            · {metrics.expiringSoonCount} in 5d
+          </p>
+        </button>
+      </section>
+
+      {/* Active Hyperlink Filter Panel (shown when user clicks Received Money / Total Due / Net Bill) */}
+      {kpiFilter && (
+        <section
+          aria-label="Filtered customer results"
+          className="glass-panel rounded-2xl overflow-hidden"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 border-b border-slate-200/70 dark:border-slate-800">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                {filterTitleMap[kpiFilter]}
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Filtered directly from Dashboard KPI card
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setKpiFilter(null)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300/80 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <X className="h-3.5 w-3.5" />
+              Close Filter View
+            </button>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200/70 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400 bg-slate-900/[0.02] dark:bg-white/[0.02]">
+                  <th className="py-3 px-4">Cust ID & Name</th>
+                  <th className="py-3 px-4">Mobile</th>
+                  <th className="py-3 px-4">Package</th>
+                  <th className="py-3 px-4 text-right">Net Bill</th>
+                  <th className="py-3 px-4 text-right">Due / Balance</th>
+                  <th className="py-3 px-4">Exp Date</th>
+                  <th className="py-3 px-4 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/80 text-sm">
+                {kpiFilteredCustomers.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-8 text-center text-slate-500 dark:text-slate-400">
+                      No customers in this filter category.
+                    </td>
+                  </tr>
+                ) : (
+                  kpiFilteredCustomers.map((c) => {
+                    const due = getCustomerDueAmount(c);
+                    const rem = getExpiryRemainingLabel(c.expDate, referenceDate);
+                    const paid = isCustomerPaid(c, referenceDate);
+                    const paymentAgo = paid
+                      ? getPaymentAgoLabel(c.lastPaymentDate, referenceDate)
+                      : null;
+                    return (
+                      <tr
+                        key={c.id}
+                        className="hover:bg-slate-900/[0.02] dark:hover:bg-white/[0.02]"
+                      >
+                        <td className="py-3 px-4">
+                          <p className="font-semibold text-slate-900 dark:text-white">{c.name}</p>
+                          <p className="font-mono-num text-xs text-emerald-700 dark:text-emerald-400">
+                            ID: {c.custId}
+                          </p>
+                        </td>
+                        <td className="py-3 px-4 font-mono-num text-slate-700 dark:text-slate-300">
+                          {c.mobile}
+                        </td>
+                        <td className="py-3 px-4 text-slate-700 dark:text-slate-300">
+                          {c.packageName}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono-num font-semibold text-slate-900 dark:text-white">
+                          {formatTaka(c.netBill)}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono-num font-bold">
+                          {due > 0 ? (
+                            <span className="text-rose-600 dark:text-rose-400">
+                              -{formatTaka(due)}
+                            </span>
+                          ) : paid ? (
+                            <div>
+                              <span className="text-emerald-700 dark:text-emerald-400">Paid</span>
+                              {paymentAgo && (
+                                <p className="text-[11px] font-semibold text-teal-700 dark:text-teal-400 font-sans">
+                                  {paymentAgo.bengali}
+                                </p>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-rose-600 dark:text-rose-400">Expired</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4">
+                          <p className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                            {formatLongDate(c.expDate)}
+                          </p>
+                          <p
+                            className={`text-[11px] font-semibold ${
+                              rem.isExpired
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {rem.short}
+                          </p>
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="flex items-center justify-end gap-1.5">
+                            <a
+                              href={`tel:${sanitizePhoneForTel(c.mobile)}`}
+                              aria-label={`Call ${c.name}`}
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              <Phone className="h-3.5 w-3.5" />
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => openReminderForCustomer(c)}
+                              aria-label={`WhatsApp ${c.name}`}
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25"
+                            >
+                              <MessageCircle className="h-3.5 w-3.5" />
+                            </button>
+                            {canReceivePayment && (
+                              <button
+                                type="button"
+                                onClick={() => onQuickReceivePayment(c)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap"
+                              >
+                                <Banknote className="h-3.5 w-3.5" />
+                                Receive
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* Expiry Event Notifications (Expired + 0 to 5 Days Ahead) */}
+      <section className="glass-panel rounded-2xl p-4 sm:p-5">
+        <div className="flex items-center justify-between gap-3 mb-3.5">
+          <div className="flex items-center gap-2.5">
+            <BellRing className="h-5 w-5 text-amber-600 dark:text-amber-400 shrink-0" />
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                Expiry Notifications (Minimum 5 Days Ahead) · মেয়াদ শেষের নোটিফিকেশন
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Click any countdown category to open Due Alert with bulk reminders
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowNotifications((v) => !v)}
+            className="text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-emerald-700 dark:hover:text-emerald-400 whitespace-nowrap"
+          >
+            {showNotifications ? 'Hide Alerts' : 'Show Alerts'}
+          </button>
+        </div>
+
+        {showNotifications && (
+          <div className="flex overflow-x-auto no-scrollbar sm:grid sm:grid-cols-4 lg:grid-cols-7 gap-2.5 pb-0.5">
+            {ALERT_BUCKETS.map((bucket) => {
+              const count = metrics.bucketCounts[bucket.key];
+              const isExpiredBucket = bucket.key === 'expired';
+              const isTodayBucket = bucket.key === 'today';
+              return (
+                <button
+                  key={bucket.key}
+                  type="button"
+                  onClick={() => onNavigateDueBucket(bucket.key)}
+                  className={`min-w-[96px] sm:min-w-0 shrink-0 rounded-xl p-3 text-left border transition-all active:scale-95 hover:-translate-y-0.5 ${
+                    isExpiredBucket
+                      ? 'bg-rose-500/12 border-rose-500/35 text-rose-700 dark:text-rose-300 hover:bg-rose-500/18'
+                      : isTodayBucket
+                        ? 'bg-amber-500/12 border-amber-500/35 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20'
+                        : 'bg-white/65 dark:bg-slate-800/65 border-slate-200/80 dark:border-slate-700/70 text-slate-800 dark:text-slate-200 hover:border-emerald-500/50'
+                  }`}
+                >
+                  <p className="text-xs font-bold leading-tight">{bucket.label}</p>
+                  <p className="text-[11px] opacity-80">{bucket.bengali}</p>
+                  <p className="font-mono-num text-xl font-extrabold mt-1.5">{count}</p>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Upcoming Expiry List (শীঘ্রই মেয়াদ শেষ) */}
+      <section className="glass-panel rounded-2xl overflow-hidden">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-4 sm:px-5 py-4 border-b border-slate-200/70 dark:border-slate-800">
+          <div>
+            <h2 className="text-base font-extrabold text-slate-900 dark:text-white">
+              Upcoming Expiry List (শীঘ্রই মেয়াদ শেষ)
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Expired & next 5 days · Direct Call, WhatsApp & Receive Money
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigateDueBucket('all')}
+            className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap self-start sm:self-auto"
+          >
+            Open Due Alert & Bulk Messages
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {/* Native Mobile App Cards (< md) */}
+        <div className="md:hidden divide-y divide-slate-200/70 dark:divide-slate-800/80">
+          {upcomingExpiryCustomers.length === 0 ? (
+            <p className="py-10 px-4 text-center text-sm text-slate-500 dark:text-slate-400">
+              All customers are up to date — no upcoming expiries in the next 5 days.
+            </p>
+          ) : (
+            upcomingExpiryCustomers.map((c) => {
+              const cat = getExpiryCategory(c.expDate, referenceDate);
+              const rem = getExpiryRemainingLabel(c.expDate, referenceDate);
+              const due = getCustomerDueAmount(c);
+              const isExpired = cat === 'expired';
+              return (
+                <div
+                  key={c.id}
+                  className={`p-4 space-y-3 ${
+                    isExpired ? 'bg-rose-500/[0.08] dark:bg-rose-500/[0.12]' : ''
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p
+                        className={`font-extrabold text-sm truncate ${
+                          isExpired
+                            ? 'text-rose-700 dark:text-rose-300'
+                            : 'text-slate-900 dark:text-white'
+                        }`}
+                      >
+                        {c.name}
+                      </p>
+                      <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        ID: {c.custId} · {c.mobile} · {c.packageName}
+                      </p>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white">
+                        {formatTaka(due > 0 ? due : c.netBill)}
+                      </p>
+                      <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        {due > 0 ? 'Due' : 'Net Bill'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-600 dark:text-slate-300 font-medium">
+                      Exp: {formatLongDate(c.expDate)}
+                    </span>
+                    <span
+                      className={`font-bold ${
+                        isExpired
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : cat === 'today'
+                            ? 'text-amber-700 dark:text-amber-400'
+                            : 'text-sky-700 dark:text-sky-400'
+                      }`}
+                    >
+                      {rem.short} · {rem.bengali}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2 pt-0.5">
+                    <a
+                      href={`tel:${sanitizePhoneForTel(c.mobile)}`}
+                      aria-label={`Call ${c.name}`}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/85 dark:bg-slate-800/85 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 active:scale-95 transition-transform"
+                    >
+                      <Phone className="h-3.5 w-3.5" />
+                      Call
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => openReminderForCustomer(c)}
+                      aria-label={`Send WhatsApp reminder to ${c.name}`}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600/15 text-emerald-800 dark:text-emerald-300 py-2 text-xs font-bold active:scale-95 transition-transform"
+                    >
+                      <MessageCircle className="h-3.5 w-3.5" />
+                      WhatsApp
+                    </button>
+                    {canReceivePayment ? (
+                      <button
+                        type="button"
+                        onClick={() => onQuickReceivePayment(c)}
+                        aria-label={`Receive money for ${c.name}`}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 text-white py-2 text-xs font-bold shadow-xs active:scale-95 transition-transform"
+                      >
+                        <Banknote className="h-3.5 w-3.5" />
+                        Receive
+                      </button>
+                    ) : (
+                      <div />
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Desktop Table (>= md) */}
+        <div className="hidden md:block overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-200/70 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400 bg-slate-900/[0.02] dark:bg-white/[0.02]">
+                <th className="py-3 px-4">Customer</th>
+                <th className="py-3 px-4">Mobile & Package</th>
+                <th className="py-3 px-4 text-right">Bill / Due</th>
+                <th className="py-3 px-4">Expiry & Remaining</th>
+                <th className="py-3 px-4 text-right">Direct Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/80 text-sm">
+              {upcomingExpiryCustomers.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="py-10 text-center text-slate-500 dark:text-slate-400">
+                    All customers are up to date — no upcoming expiries in the next 5 days.
+                  </td>
+                </tr>
+              ) : (
+                upcomingExpiryCustomers.map((c) => {
+                  const cat = getExpiryCategory(c.expDate, referenceDate);
+                  const rem = getExpiryRemainingLabel(c.expDate, referenceDate);
+                  const due = getCustomerDueAmount(c);
+                  const isExpired = cat === 'expired';
+                  return (
+                    <tr
+                      key={c.id}
+                      className={
+                        isExpired
+                          ? 'bg-rose-500/[0.07] dark:bg-rose-500/[0.11] hover:bg-rose-500/[0.11]'
+                          : 'hover:bg-slate-900/[0.02] dark:hover:bg-white/[0.02]'
+                      }
+                    >
+                      <td className="py-3.5 px-4">
+                        <p
+                          className={`font-bold ${
+                            isExpired
+                              ? 'text-rose-700 dark:text-rose-300'
+                              : 'text-slate-900 dark:text-white'
+                          }`}
+                        >
+                          {c.name}
+                        </p>
+                        <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400">
+                          ID: {c.custId}
+                        </p>
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <p className="font-mono-num text-slate-800 dark:text-slate-200">
+                          {c.mobile}
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          {c.packageName}
+                        </p>
+                      </td>
+                      <td className="py-3.5 px-4 text-right">
+                        <p className="font-mono-num font-bold text-slate-900 dark:text-white">
+                          {formatTaka(due > 0 ? due : c.netBill)}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {due > 0 ? 'Due' : 'Net Bill'}
+                        </p>
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                          {formatLongDate(c.expDate)}
+                        </p>
+                        <p
+                          className={`text-xs font-bold mt-0.5 ${
+                            isExpired
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : cat === 'today'
+                                ? 'text-amber-700 dark:text-amber-400'
+                                : 'text-sky-700 dark:text-sky-400'
+                          }`}
+                        >
+                          {rem.short} · {rem.bengali}
+                        </p>
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <div className="flex flex-wrap items-center justify-end gap-1.5">
+                          <a
+                            href={`tel:${sanitizePhoneForTel(c.mobile)}`}
+                            aria-label={`Call ${c.name}`}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap"
+                          >
+                            <Phone className="h-3.5 w-3.5" />
+                            Call
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => openReminderForCustomer(c)}
+                            aria-label={`Send WhatsApp reminder to ${c.name}`}
+                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600/15 hover:bg-emerald-600/25 text-emerald-800 dark:text-emerald-300 px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap"
+                          >
+                            <MessageCircle className="h-3.5 w-3.5" />
+                            WhatsApp
+                          </button>
+                          {canReceivePayment && (
+                            <button
+                              type="button"
+                              onClick={() => onQuickReceivePayment(c)}
+                              aria-label={`Receive money for ${c.name}`}
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
+                            >
+                              <Banknote className="h-3.5 w-3.5" />
+                              Receive Money
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+}

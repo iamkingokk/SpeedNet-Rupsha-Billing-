@@ -1,0 +1,460 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { api, setAuthToken } from './api/client';
+import { AccountsView } from './components/AccountsView';
+import { AppsScriptView } from './components/AppsScriptView';
+import { CustomersView } from './components/CustomersView';
+import { DashboardView } from './components/DashboardView';
+import { DataUploadView } from './components/DataUploadView';
+import { DiscordView } from './components/DiscordView';
+import { DueAlertView } from './components/DueAlertView';
+import { EmployeesView } from './components/EmployeesView';
+import { HeaderBar } from './components/HeaderBar';
+import { InvoiceModal } from './components/InvoiceModal';
+import { LoginPage } from './components/LoginPage';
+import { MobileBottomNav } from './components/MobileBottomNav';
+import { PaidCustomersView } from './components/PaidCustomersView';
+import { QuickPaymentModal } from './components/QuickPaymentModal';
+import { NAV_ITEMS, Sidebar } from './components/Sidebar';
+import { WhatsAppModal, type WhatsAppModalPayload } from './components/WhatsAppModal';
+import type {
+  Customer,
+  EmployeePublic,
+  ExpiryCategory,
+  NavSection,
+  PaymentMethod,
+  PaymentReceipt,
+  UploadPreviewRow,
+} from './types/portal';
+import { getDaysUntilExpiry, getLocalISODate } from './utils/billing';
+
+export default function App() {
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('speednet_theme') === 'dark';
+    } catch {
+      return false;
+    }
+  });
+
+  const [authLoading, setAuthLoading] = useState(true);
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [adminMobileHint, setAdminMobileHint] = useState('01986068012');
+  const [employee, setEmployee] = useState<EmployeePublic | null>(null);
+
+  const [customers, setCustomers] = useState<Customer[]>([]);
+  const [receipts, setReceipts] = useState<PaymentReceipt[]>([]);
+  const [employees, setEmployees] = useState<EmployeePublic[]>([]);
+  const [referenceDate, setReferenceDate] = useState<string>(getLocalISODate());
+  const [refreshing, setRefreshing] = useState(false);
+
+  const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
+  const [dueBucketFilter, setDueBucketFilter] = useState<ExpiryCategory | 'all'>('all');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  // Modals
+  const [whatsAppPayload, setWhatsAppPayload] = useState<WhatsAppModalPayload | null>(null);
+  const [activeInvoice, setActiveInvoice] = useState<PaymentReceipt | null>(null);
+  const [quickPayCustomer, setQuickPayCustomer] = useState<Customer | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Sync Tailwind v4 .dark class on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (darkMode) {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    try {
+      localStorage.setItem('speednet_theme', darkMode ? 'dark' : 'light');
+    } catch {
+      // ignore storage restrictions
+    }
+  }, [darkMode]);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    window.setTimeout(() => {
+      setToast((prev) => (prev === message ? null : prev));
+    }, 3200);
+  }, []);
+
+  const loadAuthStatus = useCallback(async () => {
+    setAuthLoading(true);
+    try {
+      const status = await api.getAuthStatus();
+      setNeedsSetup(status.needsSetup);
+      setAdminMobileHint(status.adminMobileHint);
+    } catch {
+      setNeedsSetup(false);
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAuthStatus();
+  }, [loadAuthStatus]);
+
+  const loadPortalData = useCallback(
+    async (refreshFromSheets = false) => {
+      setRefreshing(true);
+      try {
+        const data = await api.getPortalData(refreshFromSheets);
+        setCustomers(data.customers);
+        setReceipts(data.receipts);
+        setEmployees(data.employees);
+        setReferenceDate(data.referenceDate || getLocalISODate());
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to refresh portal data');
+      } finally {
+        setRefreshing(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleAuthSuccess = useCallback(
+    (emp: EmployeePublic) => {
+      setEmployee(emp);
+      setNeedsSetup(false);
+      // Select first permitted section
+      const firstPermitted = NAV_ITEMS.find((item) => emp.permissions[item.id]);
+      setActiveSection(firstPermitted ? firstPermitted.id : 'dashboard');
+      void loadPortalData();
+    },
+    [loadPortalData]
+  );
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await api.logout();
+    } catch {
+      // ignore
+    }
+    setAuthToken(null);
+    setEmployee(null);
+    setCustomers([]);
+    setReceipts([]);
+    setEmployees([]);
+    void loadAuthStatus();
+  }, [loadAuthStatus]);
+
+  // Alert count for sidebar badge (expired + expiring within 5 days)
+  const alertCount = useMemo(() => {
+    return customers.filter(
+      (c) => c.status !== 'Disabled' && getDaysUntilExpiry(c.expDate, referenceDate) <= 5
+    ).length;
+  }, [customers, referenceDate]);
+
+  // Payment submission handler
+  const handleSubmitPayment = useCallback(
+    async (payload: {
+      customerId: string;
+      custId: string;
+      amount: number;
+      paymentDate: string;
+      extendDays: number;
+      method: PaymentMethod;
+    }): Promise<PaymentReceipt> => {
+      const res = await api.receivePayment(payload);
+      setReceipts((prev) => [res.receipt, ...prev]);
+      setCustomers((prev) => prev.map((c) => (c.id === res.customer.id ? res.customer : c)));
+      showToast(`Invoice ${res.receipt.invoiceNo} generated for ${res.customer.name}`);
+      return res.receipt;
+    },
+    [showToast]
+  );
+
+  // Customer CRUD handlers
+  const handleCreateCustomer = useCallback(
+    async (payload: Parameters<typeof api.createCustomer>[0]) => {
+      const res = await api.createCustomer(payload);
+      setCustomers((prev) => [res.customer, ...prev]);
+      showToast(`Customer ${res.customer.name} added.`);
+    },
+    [showToast]
+  );
+
+  const handleUpdateCustomer = useCallback(
+    async (id: string, payload: Parameters<typeof api.updateCustomer>[1]) => {
+      const res = await api.updateCustomer(id, payload);
+      setCustomers((prev) => prev.map((c) => (c.id === res.customer.id ? res.customer : c)));
+      showToast(`Customer ${res.customer.name} updated.`);
+    },
+    [showToast]
+  );
+
+  const handleDeleteCustomer = useCallback(
+    async (id: string) => {
+      await api.deleteCustomer(id);
+      setCustomers((prev) => prev.filter((c) => c.id !== id));
+      showToast('Customer removed.');
+    },
+    [showToast]
+  );
+
+  // Upload sync handler
+  const handleSyncRows = useCallback(
+    async (rows: UploadPreviewRow[]) => {
+      const res = await api.syncUploadRows(rows);
+      setCustomers(res.customers);
+      const paymentsDetected = res.paymentsDetected ?? 0;
+      showToast(
+        `Synced ${res.added} new and ${res.updated} updated customers${
+          paymentsDetected > 0 ? ` (${paymentsDetected} payment detected)` : ''
+        }${res.unchanged > 0 ? ` · ${res.unchanged} unchanged skipped` : ''}.`
+      );
+      return {
+        added: res.added,
+        updated: res.updated,
+        unchanged: res.unchanged ?? 0,
+        skipped: res.skipped,
+        paymentsDetected,
+      };
+    },
+    [showToast]
+  );
+
+  // Employee CRUD handlers
+  const handleCreateEmployee = useCallback(
+    async (payload: Parameters<typeof api.createEmployee>[0]) => {
+      const res = await api.createEmployee(payload);
+      setEmployees((prev) => [...prev, res.employee]);
+      showToast(`Employee ${res.employee.name} created.`);
+    },
+    [showToast]
+  );
+
+  const handleUpdateEmployee = useCallback(
+    async (id: string, payload: Parameters<typeof api.updateEmployee>[1]) => {
+      const res = await api.updateEmployee(id, payload);
+      setEmployees((prev) => prev.map((e) => (e.id === res.employee.id ? res.employee : e)));
+      if (employee && res.employee.id === employee.id) {
+        setEmployee(res.employee);
+      }
+      showToast(`Permissions updated for ${res.employee.name}.`);
+    },
+    [employee, showToast]
+  );
+
+  const handleDeleteEmployee = useCallback(
+    async (id: string) => {
+      await api.deleteEmployee(id);
+      setEmployees((prev) => prev.filter((e) => e.id !== id));
+      showToast('Employee removed.');
+    },
+    [showToast]
+  );
+
+  if (authLoading) {
+    return (
+      <div className="portal-canvas min-h-screen flex items-center justify-center p-6">
+        <div className="glass-panel rounded-2xl px-8 py-6 text-sm font-semibold text-slate-700 dark:text-slate-300">
+          Loading SpeedNet Rupsha Billing Portal...
+        </div>
+      </div>
+    );
+  }
+
+  if (!employee) {
+    return (
+      <LoginPage
+        needsSetup={needsSetup}
+        adminMobileHint={adminMobileHint}
+        darkMode={darkMode}
+        onToggleTheme={() => setDarkMode((d) => !d)}
+        onAuthSuccess={handleAuthSuccess}
+      />
+    );
+  }
+
+  const canAccessActive = employee.permissions[activeSection];
+
+  return (
+    <div className="portal-canvas min-h-screen flex text-slate-900 dark:text-slate-100">
+      <Sidebar
+        activeSection={activeSection}
+        onSelectSection={(sec) => {
+          setActiveSection(sec);
+          if (sec === 'dueAlert') setDueBucketFilter('all');
+        }}
+        employee={employee}
+        alertCount={alertCount}
+        mobileOpen={mobileNavOpen}
+        onCloseMobile={() => setMobileNavOpen(false)}
+      />
+
+      <div className="flex-1 flex flex-col min-w-0">
+        <HeaderBar
+          activeSection={activeSection}
+          employee={employee}
+          darkMode={darkMode}
+          refreshing={refreshing}
+          onToggleTheme={() => setDarkMode((d) => !d)}
+          onRefresh={() => void loadPortalData(true)}
+          onGoReceivePayment={() => setActiveSection('accounts')}
+          onLogout={() => void handleLogout()}
+          onOpenMobileMenu={() => setMobileNavOpen(true)}
+        />
+
+        <main className="flex-1 px-3.5 py-4 pb-28 sm:p-6 sm:pb-28 lg:px-6 lg:py-5 lg:pb-8 max-w-[1440px] w-full mx-auto">
+          {!canAccessActive ? (
+            <div className="glass-panel rounded-2xl p-10 text-center">
+              <h2 className="text-lg font-extrabold text-slate-900 dark:text-white">
+                Access Restricted
+              </h2>
+              <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
+                Your employee role does not have permission to view this section. Contact Admin.
+              </p>
+            </div>
+          ) : (
+            <>
+              {activeSection === 'dashboard' && (
+                <DashboardView
+                  customers={customers}
+                  receipts={receipts}
+                  referenceDate={referenceDate}
+                  canReceivePayment={employee.permissions.accounts}
+                  onOpenWhatsApp={setWhatsAppPayload}
+                  onQuickReceivePayment={setQuickPayCustomer}
+                  onNavigateDueBucket={(bucket) => {
+                    if (employee.permissions.dueAlert) {
+                      setDueBucketFilter(bucket);
+                      setActiveSection('dueAlert');
+                    }
+                  }}
+                />
+              )}
+
+              {activeSection === 'dueAlert' && (
+                <DueAlertView
+                  key={dueBucketFilter}
+                  customers={customers}
+                  referenceDate={referenceDate}
+                  initialBucket={dueBucketFilter}
+                  canReceivePayment={employee.permissions.accounts}
+                  onOpenWhatsApp={setWhatsAppPayload}
+                  onQuickReceivePayment={setQuickPayCustomer}
+                  onOpenDiscord={
+                    employee.permissions.discord
+                      ? () => setActiveSection('discord')
+                      : undefined
+                  }
+                />
+              )}
+
+              {activeSection === 'accounts' && (
+                <AccountsView
+                  customers={customers}
+                  receipts={receipts}
+                  referenceDate={referenceDate}
+                  onSubmitPayment={handleSubmitPayment}
+                  onOpenInvoice={setActiveInvoice}
+                  onOpenWhatsApp={setWhatsAppPayload}
+                />
+              )}
+
+              {activeSection === 'paidCustomers' && (
+                <PaidCustomersView
+                  customers={customers}
+                  receipts={receipts}
+                  referenceDate={referenceDate}
+                  onRefresh={() => void loadPortalData(true)}
+                  onOpenInvoice={setActiveInvoice}
+                  onOpenWhatsApp={setWhatsAppPayload}
+                />
+              )}
+
+              {activeSection === 'customers' && (
+                <CustomersView
+                  customers={customers}
+                  referenceDate={referenceDate}
+                  canReceivePayment={employee.permissions.accounts}
+                  onCreateCustomer={handleCreateCustomer}
+                  onUpdateCustomer={handleUpdateCustomer}
+                  onDeleteCustomer={handleDeleteCustomer}
+                  onOpenWhatsApp={setWhatsAppPayload}
+                  onQuickReceivePayment={setQuickPayCustomer}
+                />
+              )}
+
+              {activeSection === 'dataUpload' && (
+                <DataUploadView
+                  customers={customers}
+                  referenceDate={referenceDate}
+                  onSyncRows={handleSyncRows}
+                  onOpenAppsScript={
+                    employee.permissions.appsScript
+                      ? () => setActiveSection('appsScript')
+                      : undefined
+                  }
+                />
+              )}
+
+              {activeSection === 'appsScript' && (
+                <AppsScriptView
+                  customerCount={customers.length}
+                  receiptCount={receipts.length}
+                  employeeCount={employees.length}
+                  onDataSynced={() => loadPortalData(true)}
+                />
+              )}
+
+              {activeSection === 'discord' && (
+                <DiscordView customers={customers} referenceDate={referenceDate} />
+              )}
+
+              {activeSection === 'employees' && (
+                <EmployeesView
+                  employees={employees}
+                  currentEmployeeId={employee.id}
+                  onCreateEmployee={handleCreateEmployee}
+                  onUpdateEmployee={handleUpdateEmployee}
+                  onDeleteEmployee={handleDeleteEmployee}
+                />
+              )}
+            </>
+          )}
+        </main>
+      </div>
+
+      {/* Shared Modals */}
+      <WhatsAppModal payload={whatsAppPayload} onClose={() => setWhatsAppPayload(null)} />
+      <InvoiceModal
+        receipt={activeInvoice}
+        onClose={() => setActiveInvoice(null)}
+        onOpenWhatsApp={setWhatsAppPayload}
+      />
+      <QuickPaymentModal
+        customer={quickPayCustomer}
+        referenceDate={referenceDate}
+        onClose={() => setQuickPayCustomer(null)}
+        onSubmitPayment={handleSubmitPayment}
+        onPaymentSuccess={(receipt) => setActiveInvoice(receipt)}
+      />
+
+      {/* Mobile App Bottom Navigation */}
+      <MobileBottomNav
+        activeSection={activeSection}
+        employee={employee}
+        alertCount={alertCount}
+        onSelectSection={(sec) => {
+          setActiveSection(sec);
+          if (sec === 'dueAlert') setDueBucketFilter('all');
+        }}
+        onOpenDrawer={() => setMobileNavOpen(true)}
+      />
+
+      {/* Toast Feedback */}
+      {toast && (
+        <div
+          role="status"
+          className="fixed bottom-24 lg:bottom-5 left-4 right-4 sm:left-auto sm:right-5 z-50 glass-panel rounded-xl px-4 py-3 text-xs sm:text-sm font-bold text-emerald-800 dark:text-emerald-300 shadow-xl border-emerald-500/40 no-print"
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

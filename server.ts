@@ -1,0 +1,1674 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { createServer as createViteServer } from 'vite';
+import {
+  createSeedData,
+  ROLE_PERMISSION_PRESETS,
+  type PortalDatabase,
+  type StoredEmployee,
+} from './server/seedData';
+import {
+  DEFAULT_DISCORD_SEND_HOUR,
+  DEFAULT_DISCORD_SEND_MINUTE,
+  DEFAULT_DISCORD_TIMEZONE,
+  DEFAULT_EXPIRED_INTERVAL_DAYS,
+  formatSendTimeLabel,
+  getDiscordReminderTargets,
+  getExpiredDiscordTargets,
+  getNextIntervalSendDate,
+  getResolvedDiscordWebhook,
+  getResolvedExpiredDiscordWebhook,
+  getZonedClockParts,
+  maskDiscordWebhookUrl,
+  recordCustomersSentToDiscord,
+  sendDiscordReminderDigest,
+  sendExpiredDiscordReminderDigest,
+  shouldRunScheduledDiscordReminder,
+  shouldRunScheduledExpiredDiscordReminder,
+  validateDiscordWebhookUrl,
+} from './server/discordReminder';
+import {
+  fetchDatabaseFromSheets,
+  getConfiguredAppsScriptUrl,
+  hasAppsScriptSecretConfigured,
+  isSheetsDatabaseConfigured,
+  pushDatabaseToSheets,
+  readAppsScriptTemplate,
+  validateAppsScriptUrl,
+} from './server/sheetsStorage';
+import type {
+  Customer,
+  EmployeePublic,
+  EmployeeRole,
+  NavSection,
+  PaymentMethod,
+  PaymentReceipt,
+  SectionPermissions,
+} from './src/types/portal';
+import {
+  addDaysToISO,
+  fromBengaliDigits,
+  generateInvoiceNo,
+  getLocalISODate,
+  normalizeBdMobile,
+} from './src/utils/billing';
+import { inferPaymentDateFromUpload, mergeUploadedCustomers } from './src/utils/spreadsheet';
+
+const PORT = Number(process.env.PORT) || 3000;
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DB_FILE = path.resolve(DATA_DIR, 'speednet-db.json');
+
+// Confinement check
+if (!DB_FILE.startsWith(DATA_DIR + path.sep)) {
+  throw new Error('Database path escaped data directory');
+}
+
+function normalizeMobile(mobile: string): string {
+  return normalizeBdMobile(mobile);
+}
+
+function normalizePin(pin: string): string {
+  return fromBengaliDigits(pin).trim();
+}
+
+function hashPin(pin: string, salt?: string): { salt: string; hash: string } {
+  const actualSalt = salt || crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(pin, actualSalt, 32).toString('hex');
+  return { salt: actualSalt, hash };
+}
+
+function verifyPin(pin: string, salt: string, expectedHash: string): boolean {
+  if (!salt || !expectedHash) return false;
+  const computed = crypto.scryptSync(pin, salt, 32);
+  const expected = Buffer.from(expectedHash, 'hex');
+  if (computed.length !== expected.length) return false;
+  return crypto.timingSafeEqual(computed, expected);
+}
+
+function toPublicEmployee(emp: StoredEmployee): EmployeePublic {
+  return {
+    id: emp.id,
+    name: emp.name,
+    mobile: emp.mobile,
+    role: emp.role,
+    active: emp.active,
+    permissions: { ...emp.permissions },
+    createdAt: emp.createdAt,
+  };
+}
+
+function createInitialDatabase(): PortalDatabase {
+  const today = getLocalISODate();
+  const { customers, receipts } = createSeedData(today);
+  const defaultAdminMobile = normalizeMobile(process.env.ADMIN_MOBILE || '01986068012');
+
+  const envAdminPin = normalizePin(process.env.ADMIN_PIN || '');
+  const adminCreds = envAdminPin ? hashPin(envAdminPin) : { salt: '', hash: '' };
+
+  const adminEmployee: StoredEmployee = {
+    id: 'emp-admin',
+    name: 'আব্দুল কাদের (Admin)',
+    mobile: defaultAdminMobile,
+    role: 'Admin',
+    active: true,
+    permissions: { ...ROLE_PERMISSION_PRESETS.Admin },
+    pinSalt: adminCreds.salt,
+    pinHash: adminCreds.hash,
+    createdAt: new Date().toISOString(),
+  };
+
+  return {
+    adminClaimed: Boolean(envAdminPin),
+    customers,
+    receipts,
+    employees: [adminEmployee],
+  };
+}
+
+function syncEnvAdminOverrides(database: PortalDatabase): boolean {
+  let changed = false;
+  for (const emp of database.employees) {
+    if (typeof emp.permissions?.appsScript !== 'boolean') {
+      emp.permissions = {
+        ...emp.permissions,
+        appsScript: emp.role === 'Admin' || Boolean(emp.permissions?.dataUpload),
+      };
+      changed = true;
+    }
+    if (typeof emp.permissions?.discord !== 'boolean') {
+      emp.permissions = {
+        ...emp.permissions,
+        discord: emp.role === 'Admin',
+      };
+      changed = true;
+    }
+  }
+  const envMobileRaw = (process.env.ADMIN_MOBILE || '').trim();
+  const envPinRaw = normalizePin(process.env.ADMIN_PIN || '');
+  const admin = database.employees.find((e) => e.id === 'emp-admin');
+  if (admin) {
+    if (!admin.permissions.appsScript) {
+      admin.permissions.appsScript = true;
+      changed = true;
+    }
+    if (!admin.permissions.discord) {
+      admin.permissions.discord = true;
+      changed = true;
+    }
+    if (envMobileRaw) {
+      const normalizedEnvMobile = normalizeMobile(envMobileRaw);
+      if (normalizedEnvMobile.length >= 10 && admin.mobile !== normalizedEnvMobile) {
+        admin.mobile = normalizedEnvMobile;
+        changed = true;
+      }
+    }
+    if (envPinRaw) {
+      if (!database.adminClaimed) {
+        database.adminClaimed = true;
+        changed = true;
+      }
+      if (!admin.active) {
+        admin.active = true;
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+function loadDatabase(): PortalDatabase {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    if (!fs.existsSync(DB_FILE)) {
+      const initial = createInitialDatabase();
+      saveDatabase(initial);
+      return initial;
+    }
+    const raw = fs.readFileSync(DB_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as PortalDatabase;
+    if (!parsed || !Array.isArray(parsed.customers) || !Array.isArray(parsed.employees)) {
+      const initial = createInitialDatabase();
+      saveDatabase(initial);
+      return initial;
+    }
+    if (syncEnvAdminOverrides(parsed)) {
+      saveDatabase(parsed);
+    }
+    return parsed;
+  } catch {
+    const initial = createInitialDatabase();
+    saveDatabase(initial);
+    return initial;
+  }
+}
+
+function saveDatabase(database: PortalDatabase): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  const tmpFile = path.resolve(DATA_DIR, `speednet-db.${process.pid}.tmp`);
+  fs.writeFileSync(tmpFile, JSON.stringify(database, null, 2), 'utf-8');
+  fs.renameSync(tmpFile, DB_FILE);
+}
+
+let db: PortalDatabase = loadDatabase();
+let sheetsSyncQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Saves locally (write-through cache) and queues an immediate Google Sheets sync
+ * whenever GOOGLE_APPS_SCRIPT_URL is configured.
+ */
+function persistDatabase(database: PortalDatabase): void {
+  saveDatabase(database);
+  const activeUrl = database.appsScriptUrl;
+  if (!isSheetsDatabaseConfigured(activeUrl)) return;
+  const snapshot: PortalDatabase = JSON.parse(JSON.stringify(database)) as PortalDatabase;
+  sheetsSyncQueue = sheetsSyncQueue
+    .then(async () => {
+      const res = await pushDatabaseToSheets(snapshot, activeUrl);
+      if (!res.ok) {
+        console.warn('[Sheets Sync] Write warning:', res.error);
+      }
+    })
+    .catch((err) => {
+      console.warn('[Sheets Sync] Unexpected error:', err instanceof Error ? err.message : String(err));
+    });
+}
+
+async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
+  const activeUrl = db.appsScriptUrl;
+  if (!isSheetsDatabaseConfigured(activeUrl)) return false;
+  const result = await fetchDatabaseFromSheets(activeUrl);
+  if (!result.ok) {
+    console.warn('[Sheets Sync] Read warning:', result.error);
+    return false;
+  }
+  if (result.empty || !result.database) {
+    if (pushIfEmpty) {
+      await pushDatabaseToSheets(db, activeUrl);
+    }
+    return false;
+  }
+  const remote = result.database;
+  if (Array.isArray(remote.customers) && Array.isArray(remote.employees) && remote.employees.length > 0) {
+    db = {
+      adminClaimed: Boolean(remote.adminClaimed),
+      appsScriptUrl: db.appsScriptUrl,
+      discordWebhook: db.discordWebhook,
+      discordExpiredWebhook: db.discordExpiredWebhook,
+      customers: remote.customers,
+      receipts: Array.isArray(remote.receipts) ? remote.receipts : [],
+      employees: remote.employees,
+    };
+    syncEnvAdminOverrides(db);
+    saveDatabase(db);
+    return true;
+  }
+  if (pushIfEmpty) {
+    await pushDatabaseToSheets(db, activeUrl);
+  }
+  return false;
+}
+
+// In-memory session store: Bearer token -> { employeeId, expiresAt }
+interface SessionRecord {
+  employeeId: string;
+  expiresAt: number;
+}
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const sessions = new Map<string, SessionRecord>();
+
+function createSession(employeeId: string): string {
+  const token = crypto.randomBytes(32).toString('hex');
+  sessions.set(token, { employeeId, expiresAt: Date.now() + SESSION_TTL_MS });
+  return token;
+}
+
+function getAuthenticatedEmployee(req: Request): StoredEmployee | null {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) return null;
+  const token = header.slice(7).trim();
+  if (!token) return null;
+  const session = sessions.get(token);
+  if (!session) return null;
+  if (session.expiresAt < Date.now()) {
+    sessions.delete(token);
+    return null;
+  }
+  const emp = db.employees.find((e) => e.id === session.employeeId && e.active);
+  return emp || null;
+}
+
+interface AuthedRequest extends Request {
+  employee?: StoredEmployee;
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const emp = getAuthenticatedEmployee(req);
+  if (!emp) {
+    res.status(401).json({ error: 'Authentication required. Please log in.' });
+    return;
+  }
+  req.employee = emp;
+  next();
+}
+
+function requirePermission(section: NavSection) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    const emp = req.employee;
+    if (!emp || !emp.permissions[section]) {
+      res.status(403).json({ error: `Permission denied for section: ${section}` });
+      return;
+    }
+    next();
+  };
+}
+
+function isEnvAdminOverrideActive(): boolean {
+  return Boolean(normalizePin(process.env.ADMIN_PIN || ''));
+}
+
+function sanitizePermissions(input: unknown): SectionPermissions {
+  const obj = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  return {
+    dashboard: Boolean(obj.dashboard),
+    dueAlert: Boolean(obj.dueAlert),
+    accounts: Boolean(obj.accounts),
+    paidCustomers: Boolean(obj.paidCustomers),
+    customers: Boolean(obj.customers),
+    dataUpload: Boolean(obj.dataUpload),
+    appsScript: Boolean(obj.appsScript),
+    discord: Boolean(obj.discord),
+    employees: Boolean(obj.employees),
+  };
+}
+
+const VALID_METHODS: PaymentMethod[] = ['Cash', 'bKash', 'Nagad', 'Bank'];
+const VALID_ROLES: EmployeeRole[] = ['Admin', 'Accounts', 'Collector', 'Support', 'Custom'];
+
+async function startServer() {
+  await hydrateFromSheets(true);
+
+  const app = express();
+  app.use(express.json({ limit: '5mb' }));
+
+  // Auth status (public)
+  app.get('/api/auth/status', (_req, res) => {
+    const admin = db.employees.find((e) => e.id === 'emp-admin') || db.employees[0];
+    const envActive = isEnvAdminOverrideActive();
+    const needsSetup = !envActive && !db.adminClaimed;
+    res.json({
+      needsSetup,
+      adminMobileHint: admin?.mobile || '01986068012',
+    });
+  });
+
+  // One-time first-run admin claim setup (locks permanently once claimed or when ADMIN_PIN env is set)
+  app.post('/api/auth/setup', (req, res) => {
+    if (isEnvAdminOverrideActive() || db.adminClaimed) {
+      res.status(409).json({ error: 'Admin account is already configured. Please log in.' });
+      return;
+    }
+
+    const name = String(req.body?.name ?? 'আব্দুল কাদের (Admin)').trim().slice(0, 80);
+    const mobile = normalizeMobile(String(req.body?.mobile ?? ''));
+    const pin = normalizePin(String(req.body?.pin ?? ''));
+
+    if (mobile.length < 10) {
+      res.status(400).json({ error: 'Please enter a valid employee mobile number (11 digits).' });
+      return;
+    }
+    if (pin.length < 4 || pin.length > 32) {
+      res.status(400).json({ error: 'Admin PIN must be between 4 and 32 characters.' });
+      return;
+    }
+
+    const { salt, hash } = hashPin(pin);
+    const admin = db.employees.find((e) => e.id === 'emp-admin');
+    if (admin) {
+      admin.name = name || admin.name;
+      admin.mobile = mobile;
+      admin.pinSalt = salt;
+      admin.pinHash = hash;
+      admin.active = true;
+      admin.permissions = { ...ROLE_PERMISSION_PRESETS.Admin };
+    } else {
+      db.employees.unshift({
+        id: 'emp-admin',
+        name: name || 'আব্দুল কাদের (Admin)',
+        mobile,
+        role: 'Admin',
+        active: true,
+        permissions: { ...ROLE_PERMISSION_PRESETS.Admin },
+        pinSalt: salt,
+        pinHash: hash,
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    db.adminClaimed = true;
+    persistDatabase(db);
+
+    const target = db.employees.find((e) => e.id === 'emp-admin')!;
+    const token = createSession(target.id);
+    res.json({ token, employee: toPublicEmployee(target) });
+  });
+
+  // Employee mobile number + PIN login
+  app.post('/api/auth/login', (req, res) => {
+    const mobile = normalizeMobile(String(req.body?.mobile ?? ''));
+    const pin = normalizePin(String(req.body?.pin ?? ''));
+
+    if (!mobile || !pin) {
+      res.status(400).json({ error: 'মোবাইল নম্বর এবং পিন (PIN) উভয়ই প্রয়োজন।' });
+      return;
+    }
+
+    const emp = db.employees.find((e) => normalizeMobile(e.mobile) === mobile);
+    if (!emp || !emp.active) {
+      res.status(401).json({
+        error: 'এই মোবাইল নম্বরটি রেজিস্টার্ড নয় বা অ্যাকাউন্টটি নিষ্ক্রিয়। (Unregistered or inactive mobile number)',
+      });
+      return;
+    }
+
+    // If ADMIN_PIN env var is configured, it overrides the claimed fallback hash for the primary Admin
+    const envAdminPin = normalizePin(process.env.ADMIN_PIN || '');
+    let valid = false;
+    if (emp.id === 'emp-admin' && envAdminPin) {
+      const a = crypto.createHash('sha256').update(pin).digest();
+      const b = crypto.createHash('sha256').update(envAdminPin).digest();
+      valid = crypto.timingSafeEqual(a, b);
+    } else {
+      valid = verifyPin(pin, emp.pinSalt, emp.pinHash);
+    }
+
+    if (!valid) {
+      res.status(401).json({
+        error: 'ভুল পিন (PIN) দিয়েছেন। সঠিক পিন দিয়ে আবার চেষ্টা করুন। (Incorrect PIN)',
+      });
+      return;
+    }
+
+    const token = createSession(emp.id);
+    res.json({ token, employee: toPublicEmployee(emp) });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const header = req.headers.authorization || '';
+    if (header.startsWith('Bearer ')) {
+      sessions.delete(header.slice(7).trim());
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+    res.json({ employee: toPublicEmployee(req.employee!) });
+  });
+
+  // Main portal snapshot (filtered by employee permissions; pulls live Google Sheets on refresh when connected)
+  app.get('/api/portal-data', requireAuth, async (req: AuthedRequest, res) => {
+    if (req.query.refresh === '1' && isSheetsDatabaseConfigured(db.appsScriptUrl)) {
+      await hydrateFromSheets(false);
+    }
+    const emp = req.employee!;
+    const canSeeCustomers =
+      emp.permissions.dashboard ||
+      emp.permissions.dueAlert ||
+      emp.permissions.accounts ||
+      emp.permissions.paidCustomers ||
+      emp.permissions.customers ||
+      emp.permissions.dataUpload;
+    const canSeeReceipts =
+      emp.permissions.dashboard || emp.permissions.accounts || emp.permissions.paidCustomers;
+
+    res.json({
+      customers: canSeeCustomers ? db.customers : [],
+      receipts: canSeeReceipts ? db.receipts : [],
+      employees: emp.permissions.employees
+        ? db.employees.map(toPublicEmployee)
+        : [toPublicEmployee(emp)],
+      referenceDate: getLocalISODate(),
+    });
+  });
+
+  // Download ready-to-deploy Google Apps Script template (Code.gs)
+  app.get('/api/apps-script-template', requireAuth, (req: AuthedRequest, res) => {
+    const emp = req.employee!;
+    if (!emp.permissions.appsScript && !emp.permissions.dataUpload) {
+      res.status(403).json({ error: 'Permission denied for Apps Script template.' });
+      return;
+    }
+    const code = readAppsScriptTemplate();
+    if (!code) {
+      res.status(404).json({ error: 'Apps Script template not found.' });
+      return;
+    }
+    res.json({ code, filename: 'Code.gs' });
+  });
+
+  // Google Sheets Apps Script connection overview
+  app.get('/api/apps-script/status', requireAuth, requirePermission('appsScript'), (_req, res) => {
+    const resolved = getConfiguredAppsScriptUrl(db.appsScriptUrl);
+    const source = db.appsScriptUrl
+      ? 'portal'
+      : validateAppsScriptUrl(process.env.GOOGLE_APPS_SCRIPT_URL || '')
+        ? 'env'
+        : 'none';
+    res.json({
+      configured: Boolean(resolved),
+      url: db.appsScriptUrl || (source === 'env' ? resolved?.toString() || '' : ''),
+      source,
+      hasSecret: hasAppsScriptSecretConfigured(),
+      counts: {
+        customers: db.customers.length,
+        receipts: db.receipts.length,
+        employees: db.employees.length,
+      },
+    });
+  });
+
+  // Save & connect Google Apps Script Web App URL directly from the Apps Script page
+  app.post('/api/apps-script/config', requireAuth, requirePermission('appsScript'), async (req, res) => {
+    const rawUrl = String(req.body?.url ?? '').trim();
+    const validated = validateAppsScriptUrl(rawUrl);
+    if (!validated) {
+      res.status(400).json({
+        error:
+          'সঠিক Google Apps Script Web App URL দিন। URL-টি অবশ্যই https://script.google.com/macros/s/.../exec ফরম্যাটে হতে হবে।',
+      });
+      return;
+    }
+
+    const normalizedUrl = validated.toString();
+    db.appsScriptUrl = normalizedUrl;
+    saveDatabase(db);
+
+    // Immediately verify live connectivity and initialize empty Google Sheet with current data
+    const probe = await fetchDatabaseFromSheets(normalizedUrl);
+    if (!probe.ok) {
+      res.json({
+        ok: true,
+        connected: false,
+        url: normalizedUrl,
+        source: 'portal',
+        message: `URL সেভ হয়েছে, কিন্তু Google Sheet-এ কানেক্ট করা যায়নি: ${probe.error}`,
+        counts: {
+          customers: db.customers.length,
+          receipts: db.receipts.length,
+          employees: db.employees.length,
+        },
+      });
+      return;
+    }
+
+    if (probe.empty) {
+      const initPush = await pushDatabaseToSheets(db, normalizedUrl);
+      if (!initPush.ok) {
+        res.json({
+          ok: true,
+          connected: false,
+          url: normalizedUrl,
+          source: 'portal',
+          message: `URL সেভ হয়েছে, তবে প্রথম সিঙ্ক ব্যর্থ হয়েছে: ${initPush.error}`,
+          counts: {
+            customers: db.customers.length,
+            receipts: db.receipts.length,
+            employees: db.employees.length,
+          },
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        connected: true,
+        url: normalizedUrl,
+        source: 'portal',
+        syncedAt: initPush.syncedAt || new Date().toISOString(),
+        message:
+          'Google Apps Script URL সফলভাবে কানেক্ট হয়েছে এবং আপনার Google Sheet-এ সব ডাটা স্বয়ংক্রিয়ভাবে সিঙ্ক হয়েছে!',
+        counts: {
+          customers: db.customers.length,
+          receipts: db.receipts.length,
+          employees: db.employees.length,
+        },
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      connected: true,
+      url: normalizedUrl,
+      source: 'portal',
+      syncedAt: new Date().toISOString(),
+      message:
+        'Google Apps Script URL সফলভাবে কানেক্ট ও ভেরিফাই হয়েছে! এখন সব পরিবর্তন স্বয়ংক্রিয়ভাবে Google Sheet-এ সিঙ্ক হবে।',
+      counts: {
+        customers: db.customers.length,
+        receipts: db.receipts.length,
+        employees: db.employees.length,
+      },
+    });
+  });
+
+  // Disconnect saved portal Apps Script URL
+  app.delete('/api/apps-script/config', requireAuth, requirePermission('appsScript'), (_req, res) => {
+    delete db.appsScriptUrl;
+    saveDatabase(db);
+    const envFallback = validateAppsScriptUrl(process.env.GOOGLE_APPS_SCRIPT_URL || '');
+    res.json({
+      ok: true,
+      configured: Boolean(envFallback),
+      url: envFallback ? envFallback.toString() : '',
+      source: envFallback ? 'env' : 'none',
+    });
+  });
+
+  // Manual two-way sync with Google Sheets Apps Script Web App
+  app.post('/api/apps-script/sync', requireAuth, requirePermission('appsScript'), async (req, res) => {
+    const activeUrl = db.appsScriptUrl;
+    if (!isSheetsDatabaseConfigured(activeUrl)) {
+      res.status(400).json({
+        error:
+          'কোনো Google Apps Script URL সেট করা নেই। উপরে আপনার Web App URL (/exec) পেস্ট করে Save & Connect করুন।',
+      });
+      return;
+    }
+
+    const direction = req.body?.direction === 'pull' ? 'pull' : 'push';
+    if (direction === 'pull') {
+      const updated = await hydrateFromSheets(false);
+      res.json({
+        ok: true,
+        direction: 'pull',
+        message: updated
+          ? 'Google Sheet থেকে সর্বশেষ ডাটা সফলভাবে সিঙ্ক হয়েছে।'
+          : 'Google Sheet-এ কোনো নতুন রেকর্ড পাওয়া যায়নি বা শিটটি ফাঁকা রয়েছে।',
+        syncedAt: new Date().toISOString(),
+        counts: {
+          customers: db.customers.length,
+          receipts: db.receipts.length,
+          employees: db.employees.length,
+        },
+      });
+      return;
+    }
+
+    const pushResult = await pushDatabaseToSheets(db, activeUrl);
+    if (!pushResult.ok) {
+      res.status(502).json({
+        error: pushResult.error || 'Google Sheet-এ ডাটা পাঠাতে সমস্যা হয়েছে। Web App ডিপ্লয়মেন্ট ও পারমিশন যাচাই করুন।',
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      direction: 'push',
+      message: 'সকল গ্রাহক, পেমেন্ট ইনভয়েস ও কর্মচারী ডাটা Google Sheet-এ সফলভাবে সেভ হয়েছে।',
+      syncedAt: new Date().toISOString(),
+      counts: {
+        customers: db.customers.length,
+        receipts: db.receipts.length,
+        employees: db.employees.length,
+      },
+    });
+  });
+
+  // Discord Webhook Reminder status (never exposes raw webhook token)
+  app.get('/api/discord/status', requireAuth, requirePermission('discord'), (_req, res) => {
+    const resolved = getResolvedDiscordWebhook(db.discordWebhook);
+    const tz = db.discordWebhook?.timezone || DEFAULT_DISCORD_TIMEZONE;
+    const sendHour =
+      typeof db.discordWebhook?.sendHour === 'number'
+        ? db.discordWebhook.sendHour
+        : DEFAULT_DISCORD_SEND_HOUR;
+    const sendMinute =
+      typeof db.discordWebhook?.sendMinute === 'number'
+        ? db.discordWebhook.sendMinute
+        : DEFAULT_DISCORD_SEND_MINUTE;
+    const clock = getZonedClockParts(new Date(), tz);
+    const targets = getDiscordReminderTargets(
+      db.customers,
+      clock.isoDate,
+      db.discordWebhook?.sentKeys
+    );
+
+    // Channel 2: Dedicated Expired List Webhook (default every 3 days at 10:00 AM BD Time)
+    const expResolved = getResolvedExpiredDiscordWebhook(db.discordExpiredWebhook);
+    const expTz = db.discordExpiredWebhook?.timezone || DEFAULT_DISCORD_TIMEZONE;
+    const expSendHour =
+      typeof db.discordExpiredWebhook?.sendHour === 'number'
+        ? db.discordExpiredWebhook.sendHour
+        : DEFAULT_DISCORD_SEND_HOUR;
+    const expSendMinute =
+      typeof db.discordExpiredWebhook?.sendMinute === 'number'
+        ? db.discordExpiredWebhook.sendMinute
+        : DEFAULT_DISCORD_SEND_MINUTE;
+    const expIntervalDays = Math.max(
+      1,
+      Math.min(30, Math.floor(db.discordExpiredWebhook?.intervalDays ?? DEFAULT_EXPIRED_INTERVAL_DAYS))
+    );
+    const expClock = getZonedClockParts(new Date(), expTz);
+    const expTargets = getExpiredDiscordTargets(
+      db.customers,
+      expClock.isoDate,
+      db.discordExpiredWebhook?.sentKeys
+    );
+
+    res.json({
+      configured: Boolean(resolved.url),
+      maskedUrl: resolved.rawUrl ? maskDiscordWebhookUrl(resolved.rawUrl) : '',
+      source: resolved.source,
+      enabled: db.discordWebhook ? Boolean(db.discordWebhook.enabled) : Boolean(resolved.url),
+      sendHour,
+      sendMinute,
+      sendTime: formatSendTimeLabel(sendHour, sendMinute),
+      timezone: tz,
+      lastSentDate: db.discordWebhook?.lastSentDate || null,
+      lastSentAt: db.discordWebhook?.lastSentAt || null,
+      lastError: db.discordWebhook?.lastError || null,
+      todayDate: clock.isoDate,
+      tomorrowDate: targets.tomorrowDate,
+      counts: {
+        tomorrowExpiring: targets.tomorrowExpiring.length,
+        totalTargets: targets.totalTargets,
+        alreadySentCount: targets.alreadySentCount,
+        alreadySentCustIds: targets.alreadySentCustIds,
+      },
+      expiredChannel: {
+        configured: Boolean(expResolved.url),
+        maskedUrl: expResolved.rawUrl ? maskDiscordWebhookUrl(expResolved.rawUrl) : '',
+        source: expResolved.source,
+        enabled: db.discordExpiredWebhook
+          ? Boolean(db.discordExpiredWebhook.enabled)
+          : Boolean(expResolved.url),
+        sendHour: expSendHour,
+        sendMinute: expSendMinute,
+        sendTime: formatSendTimeLabel(expSendHour, expSendMinute),
+        intervalDays: expIntervalDays,
+        timezone: expTz,
+        lastSentDate: db.discordExpiredWebhook?.lastSentDate || null,
+        lastSentAt: db.discordExpiredWebhook?.lastSentAt || null,
+        lastError: db.discordExpiredWebhook?.lastError || null,
+        nextSendDate: getNextIntervalSendDate(
+          db.discordExpiredWebhook?.lastSentDate,
+          expIntervalDays,
+          expClock.isoDate
+        ),
+        expiredCount: expTargets.totalTargets,
+        alreadySentCount: expTargets.alreadySentCount,
+        alreadySentCustIds: expTargets.alreadySentCustIds,
+      },
+    });
+  });
+
+  // Save or update Discord Webhook URL and daily schedule (defaults to 10:00 AM Bangladesh Time)
+  app.post('/api/discord/config', requireAuth, requirePermission('discord'), (req, res) => {
+    const rawInputUrl = String(req.body?.webhookUrl ?? '').trim();
+    const enabled = req.body?.enabled === undefined ? true : Boolean(req.body.enabled);
+    const rawHour = Number(req.body?.sendHour ?? DEFAULT_DISCORD_SEND_HOUR);
+    const rawMinute = Number(req.body?.sendMinute ?? DEFAULT_DISCORD_SEND_MINUTE);
+
+    if (!Number.isInteger(rawHour) || rawHour < 0 || rawHour > 23) {
+      res.status(400).json({ error: 'সঠিক ঘণ্টা (0–23) নির্বাচন করুন।' });
+      return;
+    }
+    if (!Number.isInteger(rawMinute) || rawMinute < 0 || rawMinute > 59) {
+      res.status(400).json({ error: 'সঠিক মিনিট (0–59) নির্বাচন করুন।' });
+      return;
+    }
+
+    let finalUrl = db.discordWebhook?.webhookUrl || '';
+    if (rawInputUrl) {
+      const validated = validateDiscordWebhookUrl(rawInputUrl);
+      if (!validated) {
+        res.status(400).json({
+          error:
+            'সঠিক Discord Webhook URL দিন। URL-টি অবশ্যই https://discord.com/api/webhooks/... ফরম্যাটে হতে হবে।',
+        });
+        return;
+      }
+      finalUrl = validated.toString();
+    }
+
+    const envResolved = getResolvedDiscordWebhook(
+      finalUrl
+        ? {
+            webhookUrl: finalUrl,
+            enabled,
+            sendHour: rawHour,
+            sendMinute: rawMinute,
+            timezone: DEFAULT_DISCORD_TIMEZONE,
+          }
+        : undefined
+    );
+
+    if (!envResolved.url) {
+      res.status(400).json({
+        error: 'অনুগ্রহ করে প্রথমে আপনার Discord Webhook URL পেস্ট করুন।',
+      });
+      return;
+    }
+
+    db.discordWebhook = {
+      webhookUrl: finalUrl,
+      enabled,
+      sendHour: rawHour,
+      sendMinute: rawMinute,
+      timezone: DEFAULT_DISCORD_TIMEZONE,
+      lastSentDate: db.discordWebhook?.lastSentDate,
+      lastSentAt: db.discordWebhook?.lastSentAt,
+      lastError: undefined,
+      sentKeys: db.discordWebhook?.sentKeys,
+    };
+    saveDatabase(db);
+
+    const timeLabel = formatSendTimeLabel(rawHour, rawMinute);
+    res.json({
+      ok: true,
+      configured: true,
+      maskedUrl: maskDiscordWebhookUrl(envResolved.rawUrl),
+      source: finalUrl ? 'portal' : envResolved.source,
+      enabled,
+      sendHour: rawHour,
+      sendMinute: rawMinute,
+      sendTime: timeLabel,
+      timezone: DEFAULT_DISCORD_TIMEZONE,
+      message: enabled
+        ? `Discord Webhook সেভ হয়েছে! প্রতিদিন সকাল ${timeLabel} (Bangladesh Time) থেকে অটো রিমাইন্ডার পাঠানো হবে।`
+        : 'Discord Webhook সেভ হয়েছে (অটো শিডিউল সাময়িকভাবে বন্ধ আছে)।',
+    });
+  });
+
+  // Disconnect saved portal Discord Webhook URL
+  app.delete('/api/discord/config', requireAuth, requirePermission('discord'), (_req, res) => {
+    delete db.discordWebhook;
+    saveDatabase(db);
+    const resolved = getResolvedDiscordWebhook(undefined);
+    res.json({
+      ok: true,
+      configured: Boolean(resolved.url),
+      maskedUrl: resolved.rawUrl ? maskDiscordWebhookUrl(resolved.rawUrl) : '',
+      source: resolved.source,
+    });
+  });
+
+  // Manually send live Due & Expiry reminder digest to Discord right now
+  app.post('/api/discord/send-now', requireAuth, requirePermission('discord'), async (req, res) => {
+    const resolved = getResolvedDiscordWebhook(db.discordWebhook);
+    if (!resolved.url) {
+      res.status(400).json({
+        error: 'কোনো Discord Webhook URL সেট করা নেই। আগে Webhook URL সেভ করুন।',
+      });
+      return;
+    }
+
+    const isTest = Boolean(req.body?.isTest);
+    const tz = db.discordWebhook?.timezone || DEFAULT_DISCORD_TIMEZONE;
+    const sendHour =
+      typeof db.discordWebhook?.sendHour === 'number'
+        ? db.discordWebhook.sendHour
+        : DEFAULT_DISCORD_SEND_HOUR;
+    const sendMinute =
+      typeof db.discordWebhook?.sendMinute === 'number'
+        ? db.discordWebhook.sendMinute
+        : DEFAULT_DISCORD_SEND_MINUTE;
+    const clock = getZonedClockParts(new Date(), tz);
+
+    const result = await sendDiscordReminderDigest(resolved.url, db.customers, clock.isoDate, {
+      isTest,
+      sendTimeLabel: formatSendTimeLabel(sendHour, sendMinute),
+      sentKeys: isTest ? undefined : db.discordWebhook?.sentKeys,
+    });
+
+    if (!result.ok) {
+      if (db.discordWebhook) {
+        db.discordWebhook.lastError = result.error;
+        saveDatabase(db);
+      }
+      res.status(502).json({
+        error: result.error || 'Discord-এ মেসেজ পাঠানো যায়নি। Webhook URL যাচাই করুন।',
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    if (!isTest && result.sentMessages > 0 && result.sentCustomers.length > 0) {
+      if (!db.discordWebhook) {
+        db.discordWebhook = {
+          webhookUrl: '',
+          enabled: true,
+          sendHour,
+          sendMinute,
+          timezone: tz,
+        };
+      }
+      db.discordWebhook.sentKeys = recordCustomersSentToDiscord(
+        db.discordWebhook.sentKeys,
+        result.sentCustomers,
+        nowIso
+      );
+      db.discordWebhook.lastSentAt = nowIso;
+      db.discordWebhook.lastError = undefined;
+      saveDatabase(db);
+    } else if (db.discordWebhook && result.sentMessages > 0) {
+      db.discordWebhook.lastSentAt = nowIso;
+      db.discordWebhook.lastError = undefined;
+      saveDatabase(db);
+    }
+
+    res.json({
+      ok: true,
+      sentMessages: result.sentMessages,
+      customerCount: result.customerCount,
+      skippedAlreadySent: result.alreadySentCount,
+      sentAt: nowIso,
+      message:
+        result.customerCount > 0
+          ? `Discord-এ আগামীকাল মেয়াদ শেষ হতে যাওয়া ${result.customerCount} জন নতুন গ্রাহকের রিমাইন্ডার পাঠানো হয়েছে!${
+              result.alreadySentCount > 0
+                ? ` (ইতিমধ্যে পাঠানো ${result.alreadySentCount} জন বাদ দেওয়া হয়েছে)`
+                : ''
+            }`
+          : !isTest && result.alreadySentCount > 0
+            ? `আগামীকালের সব গ্রাহক (${result.alreadySentCount} জন) ইতিমধ্যেই Discord-এ পাঠানো হয়ে গেছে — একই ডাটা ২য় বার পাঠানো হয়নি।`
+            : 'আগামীকাল মেয়াদ শেষ হওয়ার মতো কোনো গ্রাহক নেই — টেস্ট কনফার্মেশন Discord-এ পাঠানো হয়েছে!',
+    });
+  });
+
+  // Channel 2: Save or update Dedicated Expired Users List Discord Webhook (default every 3 days at 10:00 AM BD Time)
+  app.post('/api/discord/expired/config', requireAuth, requirePermission('discord'), (req, res) => {
+    const rawInputUrl = String(req.body?.webhookUrl ?? '').trim();
+    const enabled = req.body?.enabled === undefined ? true : Boolean(req.body.enabled);
+    const rawHour = Number(req.body?.sendHour ?? DEFAULT_DISCORD_SEND_HOUR);
+    const rawMinute = Number(req.body?.sendMinute ?? DEFAULT_DISCORD_SEND_MINUTE);
+    const rawInterval = Number(req.body?.intervalDays ?? DEFAULT_EXPIRED_INTERVAL_DAYS);
+
+    if (!Number.isInteger(rawHour) || rawHour < 0 || rawHour > 23) {
+      res.status(400).json({ error: 'সঠিক ঘণ্টা (0–23) নির্বাচন করুন।' });
+      return;
+    }
+    if (!Number.isInteger(rawMinute) || rawMinute < 0 || rawMinute > 59) {
+      res.status(400).json({ error: 'সঠিক মিনিট (0–59) নির্বাচন করুন।' });
+      return;
+    }
+    if (!Number.isInteger(rawInterval) || rawInterval < 1 || rawInterval > 30) {
+      res.status(400).json({ error: 'সঠিক ব্যবধান (১ থেকে ৩০ দিন) নির্বাচন করুন।' });
+      return;
+    }
+
+    let finalUrl = db.discordExpiredWebhook?.webhookUrl || '';
+    if (rawInputUrl) {
+      const validated = validateDiscordWebhookUrl(rawInputUrl);
+      if (!validated) {
+        res.status(400).json({
+          error:
+            'সঠিক Discord Webhook URL দিন। URL-টি অবশ্যই https://discord.com/api/webhooks/... ফরম্যাটে হতে হবে।',
+        });
+        return;
+      }
+      finalUrl = validated.toString();
+    }
+
+    const envResolved = getResolvedExpiredDiscordWebhook(
+      finalUrl
+        ? {
+            webhookUrl: finalUrl,
+            enabled,
+            sendHour: rawHour,
+            sendMinute: rawMinute,
+            intervalDays: rawInterval,
+            timezone: DEFAULT_DISCORD_TIMEZONE,
+          }
+        : undefined
+    );
+
+    if (!envResolved.url) {
+      res.status(400).json({
+        error: 'অনুগ্রহ করে প্রথমে Expired List চ্যানেলের Discord Webhook URL পেস্ট করুন।',
+      });
+      return;
+    }
+
+    db.discordExpiredWebhook = {
+      webhookUrl: finalUrl,
+      enabled,
+      sendHour: rawHour,
+      sendMinute: rawMinute,
+      intervalDays: rawInterval,
+      timezone: DEFAULT_DISCORD_TIMEZONE,
+      lastSentDate: db.discordExpiredWebhook?.lastSentDate,
+      lastSentAt: db.discordExpiredWebhook?.lastSentAt,
+      lastError: undefined,
+      sentKeys: db.discordExpiredWebhook?.sentKeys,
+    };
+    saveDatabase(db);
+
+    const timeLabel = formatSendTimeLabel(rawHour, rawMinute);
+    const clock = getZonedClockParts(new Date(), DEFAULT_DISCORD_TIMEZONE);
+    const nextSendDate = getNextIntervalSendDate(
+      db.discordExpiredWebhook.lastSentDate,
+      rawInterval,
+      clock.isoDate
+    );
+
+    res.json({
+      ok: true,
+      configured: true,
+      maskedUrl: maskDiscordWebhookUrl(envResolved.rawUrl),
+      source: finalUrl ? 'portal' : envResolved.source,
+      enabled,
+      sendHour: rawHour,
+      sendMinute: rawMinute,
+      sendTime: timeLabel,
+      intervalDays: rawInterval,
+      timezone: DEFAULT_DISCORD_TIMEZONE,
+      nextSendDate,
+      message: enabled
+        ? `Expired List Webhook সেভ হয়েছে! আজ থেকে প্রতি ${rawInterval} দিন পর পর সকাল ${timeLabel} (Bangladesh Time)-এ সকল মেয়াদোত্তীর্ণ তালিকা পাঠানো হবে।`
+        : 'Expired List Webhook সেভ হয়েছে (অটো শিডিউল সাময়িকভাবে বন্ধ আছে)।',
+    });
+  });
+
+  // Channel 2: Disconnect saved portal Expired List Discord Webhook
+  app.delete('/api/discord/expired/config', requireAuth, requirePermission('discord'), (_req, res) => {
+    delete db.discordExpiredWebhook;
+    saveDatabase(db);
+    const resolved = getResolvedExpiredDiscordWebhook(undefined);
+    res.json({
+      ok: true,
+      configured: Boolean(resolved.url),
+      maskedUrl: resolved.rawUrl ? maskDiscordWebhookUrl(resolved.rawUrl) : '',
+      source: resolved.source,
+    });
+  });
+
+  // Channel 2: Manually send All-Expired / Off-line customer list to Discord right now
+  app.post('/api/discord/expired/send-now', requireAuth, requirePermission('discord'), async (req, res) => {
+    const resolved = getResolvedExpiredDiscordWebhook(db.discordExpiredWebhook);
+    if (!resolved.url) {
+      res.status(400).json({
+        error: 'Expired List-এর কোনো Discord Webhook URL সেট করা নেই। আগে Webhook URL সেভ করুন।',
+      });
+      return;
+    }
+
+    const isTest = Boolean(req.body?.isTest);
+    const tz = db.discordExpiredWebhook?.timezone || DEFAULT_DISCORD_TIMEZONE;
+    const sendHour =
+      typeof db.discordExpiredWebhook?.sendHour === 'number'
+        ? db.discordExpiredWebhook.sendHour
+        : DEFAULT_DISCORD_SEND_HOUR;
+    const sendMinute =
+      typeof db.discordExpiredWebhook?.sendMinute === 'number'
+        ? db.discordExpiredWebhook.sendMinute
+        : DEFAULT_DISCORD_SEND_MINUTE;
+    const intervalDays = Math.max(
+      1,
+      Math.min(30, Math.floor(db.discordExpiredWebhook?.intervalDays ?? DEFAULT_EXPIRED_INTERVAL_DAYS))
+    );
+    const clock = getZonedClockParts(new Date(), tz);
+
+    const result = await sendExpiredDiscordReminderDigest(
+      resolved.url,
+      db.customers,
+      clock.isoDate,
+      {
+        isTest,
+        sendTimeLabel: formatSendTimeLabel(sendHour, sendMinute),
+        intervalDays,
+        sentKeys: isTest ? undefined : db.discordExpiredWebhook?.sentKeys,
+      }
+    );
+
+    if (!result.ok) {
+      if (db.discordExpiredWebhook) {
+        db.discordExpiredWebhook.lastError = result.error;
+        saveDatabase(db);
+      }
+      res.status(502).json({
+        error: result.error || 'Expired List Discord-এ পাঠানো যায়নি। Webhook URL যাচাই করুন।',
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    if (!isTest && result.sentMessages > 0 && result.sentCustomers.length > 0) {
+      if (!db.discordExpiredWebhook) {
+        db.discordExpiredWebhook = {
+          webhookUrl: '',
+          enabled: true,
+          sendHour,
+          sendMinute,
+          intervalDays,
+          timezone: tz,
+        };
+      }
+      db.discordExpiredWebhook.sentKeys = recordCustomersSentToDiscord(
+        db.discordExpiredWebhook.sentKeys,
+        result.sentCustomers,
+        nowIso
+      );
+      db.discordExpiredWebhook.lastSentAt = nowIso;
+      db.discordExpiredWebhook.lastSentDate = clock.isoDate;
+      db.discordExpiredWebhook.lastError = undefined;
+      saveDatabase(db);
+    } else if (db.discordExpiredWebhook && result.sentMessages > 0) {
+      db.discordExpiredWebhook.lastSentAt = nowIso;
+      db.discordExpiredWebhook.lastError = undefined;
+      saveDatabase(db);
+    }
+
+    const nextSendDate = getNextIntervalSendDate(
+      db.discordExpiredWebhook?.lastSentDate,
+      intervalDays,
+      clock.isoDate
+    );
+
+    res.json({
+      ok: true,
+      sentMessages: result.sentMessages,
+      customerCount: result.customerCount,
+      skippedAlreadySent: result.alreadySentCount,
+      sentAt: nowIso,
+      lastSentDate: db.discordExpiredWebhook?.lastSentDate || null,
+      nextSendDate,
+      message:
+        result.customerCount > 0
+          ? `Expired List চ্যানেলে ${result.customerCount} জন নতুন মেয়াদোত্তীর্ণ গ্রাহকের তালিকা (${result.sentMessages}টি মেসেজ) পাঠানো হয়েছে!${
+              result.alreadySentCount > 0
+                ? ` (ইতিমধ্যে পাঠানো ${result.alreadySentCount} জন বাদ দেওয়া হয়েছে)`
+                : ''
+            }`
+          : !isTest && result.alreadySentCount > 0
+            ? `সব মেয়াদোত্তীর্ণ গ্রাহক (${result.alreadySentCount} জন) ইতিমধ্যেই Discord-এ পাঠানো হয়ে গেছে — একই ডাটা ২য় বার পাঠানো হয়নি।`
+            : 'বর্তমানে কোনো মেয়াদোত্তীর্ণ গ্রাহক নেই — টেস্ট কনফার্মেশন Discord-এ পাঠানো হয়েছে!',
+    });
+  });
+
+  // Customers CRUD
+  app.post('/api/customers', requireAuth, requirePermission('customers'), (req: AuthedRequest, res) => {
+    const custId = String(req.body?.custId ?? '').trim().slice(0, 40);
+    const name = String(req.body?.name ?? '').trim().slice(0, 100);
+    const mobile = normalizeMobile(String(req.body?.mobile ?? ''));
+    const packageName = String(req.body?.packageName ?? '30 Mbps').trim().slice(0, 60);
+    const netBill = Math.max(0, Math.round(Number(req.body?.netBill ?? 0)));
+    const balance = Math.round(Number(req.body?.balance ?? 0));
+    const expDate = String(req.body?.expDate ?? getLocalISODate()).trim();
+    const area = String(req.body?.area ?? '').trim().slice(0, 80);
+
+    if (!custId || !name || mobile.length < 10) {
+      res.status(400).json({ error: 'Cust ID, Name, and valid Mobile number are required.' });
+      return;
+    }
+    if (db.customers.some((c) => c.custId.toLowerCase() === custId.toLowerCase())) {
+      res.status(409).json({ error: `Customer ID ${custId} already exists.` });
+      return;
+    }
+
+    const today = getLocalISODate();
+    const status = req.body?.status === 'Disabled' ? 'Disabled' : expDate < today ? 'Expired' : 'Active';
+    const rawLastPay = String(req.body?.lastPaymentDate ?? '').trim();
+    const lastPaymentDate = /^\d{4}-\d{2}-\d{2}$/.test(rawLastPay) ? rawLastPay : undefined;
+
+    const customer: Customer = {
+      id: `cust-${crypto.randomUUID().slice(0, 8)}`,
+      custId,
+      name,
+      mobile,
+      packageName,
+      netBill,
+      balance,
+      expDate,
+      status,
+      area,
+      ...(lastPaymentDate ? { lastPaymentDate } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+
+    db.customers.unshift(customer);
+    persistDatabase(db);
+    res.status(201).json({ customer });
+  });
+
+  app.put('/api/customers/:id', requireAuth, requirePermission('customers'), (req: AuthedRequest, res) => {
+    const target = db.customers.find((c) => c.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'Customer not found.' });
+      return;
+    }
+
+    const custId = String(req.body?.custId ?? target.custId).trim().slice(0, 40);
+    const name = String(req.body?.name ?? target.name).trim().slice(0, 100);
+    const mobile = normalizeMobile(String(req.body?.mobile ?? target.mobile));
+    const packageName = String(req.body?.packageName ?? target.packageName).trim().slice(0, 60);
+    const netBill = Math.max(0, Math.round(Number(req.body?.netBill ?? target.netBill)));
+    const balance = Math.round(Number(req.body?.balance ?? target.balance));
+    const expDate = String(req.body?.expDate ?? target.expDate).trim();
+    const area = String(req.body?.area ?? target.area ?? '').trim().slice(0, 80);
+
+    if (!custId || !name || mobile.length < 10) {
+      res.status(400).json({ error: 'Cust ID, Name, and valid Mobile number are required.' });
+      return;
+    }
+    if (
+      db.customers.some(
+        (c) => c.id !== target.id && c.custId.toLowerCase() === custId.toLowerCase()
+      )
+    ) {
+      res.status(409).json({ error: `Customer ID ${custId} is already in use.` });
+      return;
+    }
+
+    const today = getLocalISODate();
+    const prevBalance = target.balance;
+    const prevExpDate = target.expDate;
+    const nextStatus =
+      req.body?.status === 'Disabled' ? 'Disabled' : expDate < today ? 'Expired' : 'Active';
+
+    target.custId = custId;
+    target.name = name;
+    target.mobile = mobile;
+    target.packageName = packageName;
+    target.netBill = netBill;
+    target.balance = balance;
+    target.expDate = expDate;
+    target.area = area;
+    target.status = nextStatus;
+
+    const rawLastPay = req.body?.lastPaymentDate;
+    if (rawLastPay !== undefined) {
+      const cleanedPay = String(rawLastPay ?? '').trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(cleanedPay)) {
+        target.lastPaymentDate = cleanedPay;
+      } else if (cleanedPay === '') {
+        delete target.lastPaymentDate;
+      }
+    } else if (
+      nextStatus !== 'Disabled' &&
+      ((prevBalance < 0 && balance >= 0) || (balance >= 0 && expDate > prevExpDate))
+    ) {
+      target.lastPaymentDate = inferPaymentDateFromUpload({
+        expDate,
+        referenceDate: today,
+        expExtended: expDate > prevExpDate,
+      });
+    }
+
+    target.updatedAt = new Date().toISOString();
+
+    persistDatabase(db);
+    res.json({ customer: target });
+  });
+
+  app.delete('/api/customers/:id', requireAuth, requirePermission('customers'), (req: AuthedRequest, res) => {
+    const idx = db.customers.findIndex((c) => c.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Customer not found.' });
+      return;
+    }
+    db.customers.splice(idx, 1);
+    persistDatabase(db);
+    res.json({ ok: true });
+  });
+
+  // Receive Payment & Generate Invoice
+  app.post('/api/payments', requireAuth, requirePermission('accounts'), (req: AuthedRequest, res) => {
+    const emp = req.employee!;
+    const customerId = String(req.body?.customerId ?? '').trim();
+    const custId = String(req.body?.custId ?? '').trim();
+    const amount = Math.round(Number(req.body?.amount ?? 0));
+    const paymentDate = String(req.body?.paymentDate ?? getLocalISODate()).trim();
+    const extendDays = Math.max(1, Math.min(730, Math.round(Number(req.body?.extendDays ?? 30))));
+    const methodRaw = String(req.body?.method ?? 'Cash') as PaymentMethod;
+    const method: PaymentMethod = VALID_METHODS.includes(methodRaw) ? methodRaw : 'Cash';
+
+    const customer = db.customers.find(
+      (c) => (customerId && c.id === customerId) || (custId && c.custId === custId)
+    );
+    if (!customer) {
+      res.status(404).json({ error: 'Selected customer not found.' });
+      return;
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      res.status(400).json({ error: 'Paid amount must be greater than 0.' });
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(paymentDate)) {
+      res.status(400).json({ error: 'Payment date must be in YYYY-MM-DD format.' });
+      return;
+    }
+
+    const existingNos = new Set(db.receipts.map((r) => r.invoiceNo));
+    const invoiceNo = generateInvoiceNo(paymentDate, existingNos);
+    const previousExpDate = customer.expDate;
+    const newExpDate = addDaysToISO(paymentDate, extendDays);
+
+    // Update customer ledger
+    customer.balance = customer.balance < 0 ? Math.min(0, customer.balance + amount) : 0;
+    if (amount >= Math.abs(customer.balance)) {
+      customer.balance = 0;
+    }
+    customer.expDate = newExpDate;
+    customer.status = 'Active';
+    customer.lastPaymentDate = paymentDate;
+    customer.lastInvoiceNo = invoiceNo;
+    customer.updatedAt = new Date().toISOString();
+
+    const receipt: PaymentReceipt = {
+      id: `rcpt-${crypto.randomUUID().slice(0, 8)}`,
+      invoiceNo,
+      custId: customer.custId,
+      customerName: customer.name,
+      customerMobile: customer.mobile,
+      packageName: customer.packageName,
+      amount,
+      method,
+      paymentDate,
+      extendDays,
+      previousExpDate,
+      newExpDate,
+      receivedBy: emp.name,
+      receivedById: emp.id,
+      createdAt: new Date().toISOString(),
+    };
+
+    db.receipts.unshift(receipt);
+    persistDatabase(db);
+    res.status(201).json({ receipt, customer });
+  });
+
+  // Bulk Data Upload Sync (29-column parsed rows)
+  app.post('/api/upload-sync', requireAuth, requirePermission('dataUpload'), (req: AuthedRequest, res) => {
+    const incoming = req.body?.rows;
+    if (!Array.isArray(incoming) || incoming.length === 0) {
+      res.status(400).json({ error: 'No valid rows provided for sync.' });
+      return;
+    }
+    if (incoming.length > 5000) {
+      res.status(400).json({ error: 'Maximum 5,000 rows per upload batch.' });
+      return;
+    }
+
+    const today = getLocalISODate();
+    const nowIso = new Date().toISOString();
+    const { added, updated, unchanged, skipped, paymentsDetected } = mergeUploadedCustomers(
+      db.customers,
+      incoming,
+      {
+        today,
+        nowIso,
+        createId: () => `cust-${crypto.randomUUID().slice(0, 8)}`,
+      }
+    );
+
+    if (added > 0 || updated > 0) {
+      persistDatabase(db);
+    }
+    res.json({ added, updated, unchanged, skipped, paymentsDetected, customers: db.customers });
+  });
+
+  // Employee Management & Per-Section RBAC
+  app.post('/api/employees', requireAuth, requirePermission('employees'), (req: AuthedRequest, res) => {
+    const name = String(req.body?.name ?? '').trim().slice(0, 80);
+    const mobile = normalizeMobile(String(req.body?.mobile ?? ''));
+    const pin = normalizePin(String(req.body?.pin ?? ''));
+    const roleRaw = String(req.body?.role ?? 'Collector') as EmployeeRole;
+    const role: EmployeeRole = VALID_ROLES.includes(roleRaw) ? roleRaw : 'Custom';
+    const permissions = sanitizePermissions(req.body?.permissions);
+
+    if (!name || mobile.length < 10) {
+      res.status(400).json({ error: 'Employee Name and valid 11-digit Mobile Number are required.' });
+      return;
+    }
+    if (pin.length < 4 || pin.length > 32) {
+      res.status(400).json({ error: 'Employee PIN must be at least 4 characters.' });
+      return;
+    }
+    if (db.employees.some((e) => normalizeMobile(e.mobile) === mobile)) {
+      res.status(409).json({ error: `Mobile number ${mobile} is already registered to an employee.` });
+      return;
+    }
+
+    const { salt, hash } = hashPin(pin);
+    const employee: StoredEmployee = {
+      id: `emp-${crypto.randomUUID().slice(0, 8)}`,
+      name,
+      mobile,
+      role,
+      active: req.body?.active !== false,
+      permissions,
+      pinSalt: salt,
+      pinHash: hash,
+      createdAt: new Date().toISOString(),
+    };
+
+    db.employees.push(employee);
+    persistDatabase(db);
+    res.status(201).json({ employee: toPublicEmployee(employee) });
+  });
+
+  app.put('/api/employees/:id', requireAuth, requirePermission('employees'), (req: AuthedRequest, res) => {
+    const target = db.employees.find((e) => e.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'Employee not found.' });
+      return;
+    }
+
+    const name = String(req.body?.name ?? target.name).trim().slice(0, 80);
+    const mobile = normalizeMobile(String(req.body?.mobile ?? target.mobile));
+    const roleRaw = String(req.body?.role ?? target.role) as EmployeeRole;
+    const role: EmployeeRole = VALID_ROLES.includes(roleRaw) ? roleRaw : 'Custom';
+    const permissions = sanitizePermissions(req.body?.permissions ?? target.permissions);
+    const active = req.body?.active !== undefined ? Boolean(req.body.active) : target.active;
+    const newPin = normalizePin(String(req.body?.pin ?? ''));
+
+    if (!name || mobile.length < 10) {
+      res.status(400).json({ error: 'Valid Employee Name and Mobile Number are required.' });
+      return;
+    }
+    if (
+      db.employees.some((e) => e.id !== target.id && normalizeMobile(e.mobile) === mobile)
+    ) {
+      res.status(409).json({ error: `Mobile number ${mobile} is already assigned.` });
+      return;
+    }
+
+    // Prevent removing employee management from the last active admin
+    const otherActiveAdmins = db.employees.filter(
+      (e) => e.id !== target.id && e.active && e.permissions.employees
+    );
+    if ((!active || !permissions.employees) && otherActiveAdmins.length === 0) {
+      res.status(400).json({ error: 'At least one active Admin with Employee access must remain.' });
+      return;
+    }
+
+    target.name = name;
+    target.mobile = mobile;
+    target.role = role;
+    target.permissions = permissions;
+    target.active = active;
+
+    if (newPin) {
+      if (newPin.length < 4 || newPin.length > 32) {
+        res.status(400).json({ error: 'New PIN must be between 4 and 32 characters.' });
+        return;
+      }
+      const { salt, hash } = hashPin(newPin);
+      target.pinSalt = salt;
+      target.pinHash = hash;
+    }
+
+    persistDatabase(db);
+    res.json({ employee: toPublicEmployee(target) });
+  });
+
+  app.delete('/api/employees/:id', requireAuth, requirePermission('employees'), (req: AuthedRequest, res) => {
+    const idx = db.employees.findIndex((e) => e.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Employee not found.' });
+      return;
+    }
+    const target = db.employees[idx];
+    if (target.id === req.employee!.id) {
+      res.status(400).json({ error: 'You cannot delete your own active account.' });
+      return;
+    }
+    const otherActiveAdmins = db.employees.filter(
+      (e) => e.id !== target.id && e.active && e.permissions.employees
+    );
+    if (target.permissions.employees && otherActiveAdmins.length === 0) {
+      res.status(400).json({ error: 'At least one active Admin must remain.' });
+      return;
+    }
+
+    db.employees.splice(idx, 1);
+    persistDatabase(db);
+    res.json({ ok: true });
+  });
+
+  // Vite dev middleware or production static assets
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  // Automated Discord reminder scheduler:
+  // 1) Daily 10:00 AM BD Time -> 1-day-before expiring customers
+  // 2) Every 3 days 10:00 AM BD Time -> All Expired (off-line) customers (separate webhook)
+  let discordScheduleInFlight = false;
+  async function runScheduledDiscordCheck() {
+    if (discordScheduleInFlight) return;
+    const now = new Date();
+    const resolved = getResolvedDiscordWebhook(db.discordWebhook);
+    const expResolved = getResolvedExpiredDiscordWebhook(db.discordExpiredWebhook);
+
+    const runUpcoming = shouldRunScheduledDiscordReminder(db.discordWebhook, now, resolved.url);
+    const runExpired = shouldRunScheduledExpiredDiscordReminder(
+      db.discordExpiredWebhook,
+      now,
+      expResolved.url
+    );
+
+    if (!runUpcoming && !runExpired) {
+      return;
+    }
+
+    discordScheduleInFlight = true;
+    try {
+      if (runUpcoming && resolved.url) {
+        const tz = db.discordWebhook?.timezone || DEFAULT_DISCORD_TIMEZONE;
+        const sendHour =
+          typeof db.discordWebhook?.sendHour === 'number'
+            ? db.discordWebhook.sendHour
+            : DEFAULT_DISCORD_SEND_HOUR;
+        const sendMinute =
+          typeof db.discordWebhook?.sendMinute === 'number'
+            ? db.discordWebhook.sendMinute
+            : DEFAULT_DISCORD_SEND_MINUTE;
+        const clock = getZonedClockParts(now, tz);
+
+        const result = await sendDiscordReminderDigest(resolved.url, db.customers, clock.isoDate, {
+          isTest: false,
+          sendTimeLabel: formatSendTimeLabel(sendHour, sendMinute),
+          skipIfEmpty: true,
+          sentKeys: db.discordWebhook?.sentKeys,
+        });
+
+        if (!db.discordWebhook) {
+          db.discordWebhook = {
+            webhookUrl: '',
+            enabled: true,
+            sendHour,
+            sendMinute,
+            timezone: tz,
+          };
+        }
+
+        if (result.ok) {
+          const sentNowIso = new Date().toISOString();
+          db.discordWebhook.lastSentDate = clock.isoDate;
+          if (result.sentMessages > 0) {
+            db.discordWebhook.lastSentAt = sentNowIso;
+            if (result.sentCustomers.length > 0) {
+              db.discordWebhook.sentKeys = recordCustomersSentToDiscord(
+                db.discordWebhook.sentKeys,
+                result.sentCustomers,
+                sentNowIso
+              );
+            }
+          }
+          db.discordWebhook.lastError = undefined;
+          saveDatabase(db);
+          console.log(
+            result.sentMessages > 0
+              ? `[Discord Reminder] Daily ${formatSendTimeLabel(sendHour, sendMinute)} (${tz}) 1-day-before reminder sent for ${result.customerCount} new customers (skipped ${result.alreadySentCount} already sent).`
+              : `[Discord Reminder] Daily ${formatSendTimeLabel(sendHour, sendMinute)} (${tz}) check: 0 unsent customers expiring tomorrow (skipped ${result.alreadySentCount} already sent).`
+          );
+        } else {
+          db.discordWebhook.lastError = result.error;
+          saveDatabase(db);
+          console.warn('[Discord Reminder] Scheduled send failed:', result.error);
+        }
+      }
+
+      if (runExpired && expResolved.url) {
+        const tz = db.discordExpiredWebhook?.timezone || DEFAULT_DISCORD_TIMEZONE;
+        const sendHour =
+          typeof db.discordExpiredWebhook?.sendHour === 'number'
+            ? db.discordExpiredWebhook.sendHour
+            : DEFAULT_DISCORD_SEND_HOUR;
+        const sendMinute =
+          typeof db.discordExpiredWebhook?.sendMinute === 'number'
+            ? db.discordExpiredWebhook.sendMinute
+            : DEFAULT_DISCORD_SEND_MINUTE;
+        const intervalDays = Math.max(
+          1,
+          Math.min(30, Math.floor(db.discordExpiredWebhook?.intervalDays ?? DEFAULT_EXPIRED_INTERVAL_DAYS))
+        );
+        const clock = getZonedClockParts(now, tz);
+
+        const result = await sendExpiredDiscordReminderDigest(
+          expResolved.url,
+          db.customers,
+          clock.isoDate,
+          {
+            isTest: false,
+            sendTimeLabel: formatSendTimeLabel(sendHour, sendMinute),
+            intervalDays,
+            skipIfEmpty: true,
+            sentKeys: db.discordExpiredWebhook?.sentKeys,
+          }
+        );
+
+        if (!db.discordExpiredWebhook) {
+          db.discordExpiredWebhook = {
+            webhookUrl: '',
+            enabled: true,
+            sendHour,
+            sendMinute,
+            intervalDays,
+            timezone: tz,
+          };
+        }
+
+        if (result.ok) {
+          const sentNowIso = new Date().toISOString();
+          db.discordExpiredWebhook.lastSentDate = clock.isoDate;
+          if (result.sentMessages > 0) {
+            db.discordExpiredWebhook.lastSentAt = sentNowIso;
+            if (result.sentCustomers.length > 0) {
+              db.discordExpiredWebhook.sentKeys = recordCustomersSentToDiscord(
+                db.discordExpiredWebhook.sentKeys,
+                result.sentCustomers,
+                sentNowIso
+              );
+            }
+          }
+          db.discordExpiredWebhook.lastError = undefined;
+          saveDatabase(db);
+          console.log(
+            result.sentMessages > 0
+              ? `[Discord Expired] Every-${intervalDays}-days ${formatSendTimeLabel(sendHour, sendMinute)} (${tz}) report sent for ${result.customerCount} new expired customers (skipped ${result.alreadySentCount} already sent).`
+              : `[Discord Expired] Every-${intervalDays}-days check: 0 unsent expired customers (skipped ${result.alreadySentCount} already sent).`
+          );
+        } else {
+          db.discordExpiredWebhook.lastError = result.error;
+          saveDatabase(db);
+          console.warn('[Discord Expired] Scheduled send failed:', result.error);
+        }
+      }
+    } catch (err) {
+      console.warn(
+        '[Discord Reminder] Unexpected error:',
+        err instanceof Error ? err.message : String(err)
+      );
+    } finally {
+      discordScheduleInFlight = false;
+    }
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`SpeedNet Rupsha Billing Portal running on http://localhost:${PORT}`);
+    // Run initial check shortly after boot, then check every 60 seconds
+    setTimeout(() => void runScheduledDiscordCheck(), 4000);
+    setInterval(() => void runScheduledDiscordCheck(), 60_000);
+  });
+}
+
+startServer();

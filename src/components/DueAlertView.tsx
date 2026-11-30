@@ -1,0 +1,595 @@
+import {
+  AlertTriangle,
+  Banknote,
+  BellRing,
+  Check,
+  Copy,
+  FileText,
+  MessageCircle,
+  Phone,
+  Send,
+  X,
+} from 'lucide-react';
+import { useMemo, useState } from 'react';
+import type { Customer, ExpiryCategory } from '../types/portal';
+import {
+  buildDueReminderMessage,
+  buildDueSummaryListMessage,
+  buildExpiredReminderMessage,
+  buildWhatsAppUrl,
+  formatLongDate,
+  formatTaka,
+  getCustomerDueAmount,
+  getDaysUntilExpiry,
+  getExpiryCategory,
+  getExpiryRemainingLabel,
+  HELPLINE_NUMBER,
+  sanitizePhoneForTel,
+} from '../utils/billing';
+import type { WhatsAppModalPayload } from './WhatsAppModal';
+
+interface DueAlertViewProps {
+  customers: Customer[];
+  referenceDate: string;
+  initialBucket: ExpiryCategory | 'all';
+  canReceivePayment: boolean;
+  onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
+  onQuickReceivePayment: (customer: Customer) => void;
+  onOpenDiscord?: () => void;
+}
+
+const CATEGORY_TABS: Array<{
+  id: 'all' | Exclude<ExpiryCategory, 'safe'>;
+  label: string;
+  bengali: string;
+}> = [
+  { id: 'all', label: 'All Alerts', bengali: 'সকল' },
+  { id: 'expired', label: 'Expired', bengali: 'মেয়াদোত্তীর্ণ' },
+  { id: 'today', label: 'Today', bengali: 'আজকে' },
+  { id: '1d', label: '1 Day', bengali: '১ দিন' },
+  { id: '2d', label: '2 Days', bengali: '২ দিন' },
+  { id: '3d', label: '3 Days', bengali: '৩ দিন' },
+  { id: '4d', label: '4 Days', bengali: '৪ দিন' },
+  { id: '5d', label: '5 Days', bengali: '৫ দিন' },
+];
+
+export function DueAlertView({
+  customers,
+  referenceDate,
+  initialBucket,
+  canReceivePayment,
+  onOpenWhatsApp,
+  onQuickReceivePayment,
+  onOpenDiscord,
+}: DueAlertViewProps) {
+  const [selectedTab, setSelectedTab] = useState<'all' | Exclude<ExpiryCategory, 'safe'>>(
+    initialBucket === 'safe' ? 'all' : initialBucket
+  );
+  const [bulkQueueOpen, setBulkQueueOpen] = useState(false);
+  const [copiedAllBulk, setCopiedAllBulk] = useState(false);
+
+  // Sync if user navigated from Dashboard bucket click
+  const alertCustomers = useMemo(() => {
+    return customers
+      .filter((c) => {
+        if (c.status === 'Disabled') return false;
+        const cat = getExpiryCategory(c.expDate, referenceDate);
+        return cat !== 'safe' || getCustomerDueAmount(c) > 0;
+      })
+      .sort(
+        (a, b) =>
+          getDaysUntilExpiry(a.expDate, referenceDate) -
+          getDaysUntilExpiry(b.expDate, referenceDate)
+      );
+  }, [customers, referenceDate]);
+
+  const bucketCounts = useMemo(() => {
+    const counts: Record<'all' | Exclude<ExpiryCategory, 'safe'>, number> = {
+      all: alertCustomers.length,
+      expired: 0,
+      today: 0,
+      '1d': 0,
+      '2d': 0,
+      '3d': 0,
+      '4d': 0,
+      '5d': 0,
+    };
+    for (const c of alertCustomers) {
+      const cat = getExpiryCategory(c.expDate, referenceDate);
+      if (cat !== 'safe') {
+        counts[cat] += 1;
+      }
+    }
+    return counts;
+  }, [alertCustomers, referenceDate]);
+
+  const filteredCustomers = useMemo(() => {
+    if (selectedTab === 'all') return alertCustomers;
+    return alertCustomers.filter(
+      (c) => getExpiryCategory(c.expDate, referenceDate) === selectedTab
+    );
+  }, [alertCustomers, referenceDate, selectedTab]);
+
+  const allDueCustomers = useMemo(
+    () => customers.filter((c) => getCustomerDueAmount(c) > 0),
+    [customers]
+  );
+
+  function getMessageForCustomer(c: Customer): string {
+    const isExpired = getDaysUntilExpiry(c.expDate, referenceDate) < 0;
+    return isExpired ? buildExpiredReminderMessage(c) : buildDueReminderMessage(c);
+  }
+
+  function handleOpenIndividualWhatsApp(c: Customer) {
+    const isExpired = getDaysUntilExpiry(c.expDate, referenceDate) < 0;
+    onOpenWhatsApp({
+      title: isExpired ? `Expired Reminder — ${c.name}` : `Due Reminder — ${c.name}`,
+      subtitle: `ID: ${c.custId} · Mobile: ${c.mobile} · Exp: ${formatLongDate(c.expDate)}`,
+      recipientMobile: c.mobile,
+      message: getMessageForCustomer(c),
+    });
+  }
+
+  function handleGenerateOwnerDueSummary() {
+    const summaryText = buildDueSummaryListMessage(allDueCustomers);
+    onOpenWhatsApp({
+      title: 'SpeedNet Rupsha Due Customer List (Owner Summary)',
+      subtitle: `${allDueCustomers.length} due customers consolidated with Name, Mobile & Due`,
+      recipientMobile: HELPLINE_NUMBER,
+      message: summaryText,
+    });
+  }
+
+  async function handleCopyAllBulkMessages() {
+    const combined = filteredCustomers
+      .map(
+        (c) =>
+          `=== ${c.name} (ID: ${c.custId} | ${c.mobile}) ===\n${getMessageForCustomer(c)}`
+      )
+      .join('\n\n----------------------------------------\n\n');
+    try {
+      await navigator.clipboard.writeText(combined);
+      setCopiedAllBulk(true);
+      setTimeout(() => setCopiedAllBulk(false), 2000);
+    } catch {
+      setCopiedAllBulk(false);
+    }
+  }
+
+  return (
+    <div className="space-y-5">
+      {/* Top Banner + Bulk Message Controls */}
+      <section className="glass-panel rounded-2xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-rose-500/15 text-rose-600 dark:text-rose-400">
+            <AlertTriangle className="h-5 w-5" />
+          </div>
+          <div>
+            <h2 className="text-lg font-extrabold text-slate-900 dark:text-white">
+              Due Alert & Expiry Center (বকেয়া ও মেয়াদ এলার্ট)
+            </h2>
+            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-0.5">
+              Track Expired (Red), Today, and 1–5 Days upcoming expiries · Send individual or bulk WhatsApp reminders.
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {onOpenDiscord && (
+            <button
+              type="button"
+              onClick={onOpenDiscord}
+              className="inline-flex items-center gap-2 rounded-xl border border-indigo-500/35 bg-indigo-500/12 hover:bg-indigo-500/20 px-3.5 py-2.5 text-xs sm:text-sm font-bold text-indigo-800 dark:text-indigo-200 transition-colors whitespace-nowrap"
+            >
+              <BellRing className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+              Discord Webhook
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleGenerateOwnerDueSummary}
+            className="inline-flex items-center gap-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-800/80 px-4 py-2.5 text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap"
+          >
+            <FileText className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+            Generate Due Summary List ({allDueCustomers.length})
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setBulkQueueOpen((v) => !v)}
+            className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-4 py-2.5 text-xs sm:text-sm font-bold text-white shadow-sm transition-colors whitespace-nowrap"
+          >
+            <Send className="h-4 w-4" />
+            Bulk WhatsApp Messages ({filteredCustomers.length})
+          </button>
+        </div>
+      </section>
+
+      {/* Notification Category Tabs (Expired + Today + 1..5 Days) */}
+      <section className="glass-panel rounded-2xl p-2.5 sm:p-3">
+        <div
+          role="tablist"
+          aria-label="Due alert expiry categories"
+          className="flex items-center gap-2 overflow-x-auto no-scrollbar sm:flex-wrap"
+        >
+          {CATEGORY_TABS.map((tab) => {
+            const isActive = selectedTab === tab.id;
+            const isExpiredTab = tab.id === 'expired';
+            const count = bucketCounts[tab.id];
+            return (
+              <button
+                key={tab.id}
+                role="tab"
+                type="button"
+                aria-selected={isActive}
+                onClick={() => setSelectedTab(tab.id)}
+                className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-bold transition-all whitespace-nowrap ${
+                  isActive
+                    ? isExpiredTab
+                      ? 'bg-rose-600 text-white shadow-sm'
+                      : 'bg-emerald-600 text-white shadow-sm'
+                    : isExpiredTab
+                      ? 'bg-rose-500/12 text-rose-700 dark:text-rose-300 border border-rose-500/30 hover:bg-rose-500/20'
+                      : 'bg-white/70 dark:bg-slate-800/70 text-slate-700 dark:text-slate-200 border border-slate-200/80 dark:border-slate-700/80 hover:border-emerald-500/40'
+                }`}
+              >
+                <span>{tab.label}</span>
+                <span className="opacity-75 font-medium hidden sm:inline">({tab.bengali})</span>
+                <span
+                  className={`font-mono-num ${
+                    isActive
+                      ? 'text-white'
+                      : isExpiredTab
+                        ? 'text-rose-700 dark:text-rose-300'
+                        : 'text-emerald-700 dark:text-emerald-400'
+                  }`}
+                >
+                  {count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Bulk WhatsApp Queue Drawer */}
+      {bulkQueueOpen && (
+        <section className="glass-panel rounded-2xl p-5 space-y-4 border-emerald-500/40">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                Bulk WhatsApp Reminder Queue ({filteredCustomers.length} Customers)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Auto-selects Bengali Expired Notice for expired accounts and Monthly Bill Reminder for upcoming accounts.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleCopyAllBulkMessages}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-slate-800 px-3.5 py-2 text-xs font-bold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+              >
+                {copiedAllBulk ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-emerald-600" />
+                    Copied All
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3.5 w-3.5" />
+                    Copy All Messages
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setBulkQueueOpen(false)}
+                aria-label="Close bulk queue"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/60 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {filteredCustomers.length === 0 ? (
+            <p className="text-sm text-slate-500 dark:text-slate-400 py-4 text-center">
+              No customers in this category to message.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-96 overflow-y-auto pr-1">
+              {filteredCustomers.map((c) => {
+                const msg = getMessageForCustomer(c);
+                const url = buildWhatsAppUrl(c.mobile, msg);
+                const isExpired = getDaysUntilExpiry(c.expDate, referenceDate) < 0;
+                return (
+                  <div
+                    key={c.id}
+                    className={`rounded-xl border p-3.5 flex items-center justify-between gap-3 ${
+                      isExpired
+                        ? 'bg-rose-500/[0.07] border-rose-500/30'
+                        : 'bg-white/70 dark:bg-slate-900/60 border-slate-200/80 dark:border-slate-800'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                        {c.name}{' '}
+                        <span className="font-mono-num text-xs text-slate-500">#{c.custId}</span>
+                      </p>
+                      <p className="text-xs font-mono-num text-slate-600 dark:text-slate-400">
+                        {c.mobile} · {isExpired ? 'Expired Notice' : 'Due Reminder'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenIndividualWhatsApp(c)}
+                        className="rounded-lg border border-slate-300/80 dark:border-slate-700 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        Preview
+                      </button>
+                      <a
+                        href={url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white"
+                      >
+                        <MessageCircle className="h-3.5 w-3.5" />
+                        Send
+                      </a>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Responsive Customer Alert Cards (Mobile) & Table (Desktop) */}
+      <section className="glass-panel rounded-2xl overflow-hidden">
+        <div className="md:hidden divide-y divide-slate-200/70 dark:divide-slate-800/80">
+          {filteredCustomers.length === 0 ? (
+            <p className="py-12 px-4 text-center text-sm text-slate-500 dark:text-slate-400">
+              No customers found in this expiry alert bucket.
+            </p>
+          ) : (
+            filteredCustomers.map((c) => {
+              const cat = getExpiryCategory(c.expDate, referenceDate);
+              const rem = getExpiryRemainingLabel(c.expDate, referenceDate);
+              const due = getCustomerDueAmount(c);
+              const isExpired = cat === 'expired';
+              return (
+                <div
+                  key={c.id}
+                  className={`p-4 space-y-3 ${
+                    isExpired ? 'bg-rose-600/[0.08] dark:bg-rose-500/[0.14]' : ''
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p
+                        className={`font-extrabold text-sm truncate ${
+                          isExpired
+                            ? 'text-rose-700 dark:text-rose-300'
+                            : 'text-slate-900 dark:text-white'
+                        }`}
+                      >
+                        {c.name}
+                      </p>
+                      <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        ID: {c.custId} · {c.mobile} · {c.packageName}
+                      </p>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <p
+                        className={`font-mono-num text-sm font-extrabold ${
+                          isExpired || due > 0
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-slate-900 dark:text-white'
+                        }`}
+                      >
+                        {formatTaka(due > 0 ? due : c.netBill)}
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Net: {formatTaka(c.netBill)}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-600 dark:text-slate-300 font-medium">
+                      {formatLongDate(c.expDate)}
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1 font-extrabold ${
+                        isExpired
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : cat === 'today'
+                            ? 'text-amber-700 dark:text-amber-400'
+                            : 'text-sky-700 dark:text-sky-400'
+                      }`}
+                    >
+                      {isExpired && <AlertTriangle className="h-3.5 w-3.5 shrink-0" />}
+                      {rem.short} · {rem.bengali}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2">
+                    <a
+                      href={`tel:${sanitizePhoneForTel(c.mobile)}`}
+                      aria-label={`Call ${c.name}`}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/85 dark:bg-slate-800/85 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 active:scale-95 transition-transform"
+                    >
+                      <Phone className="h-3.5 w-3.5" />
+                      Call
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenIndividualWhatsApp(c)}
+                      aria-label={`WhatsApp ${c.name}`}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 py-2 text-xs font-bold text-white shadow-xs active:scale-95 transition-transform"
+                    >
+                      <MessageCircle className="h-3.5 w-3.5" />
+                      WhatsApp
+                    </button>
+                    {canReceivePayment ? (
+                      <button
+                        type="button"
+                        onClick={() => onQuickReceivePayment(c)}
+                        aria-label={`Receive payment for ${c.name}`}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-600/40 bg-emerald-500/12 py-2 text-xs font-bold text-emerald-800 dark:text-emerald-300 active:scale-95 transition-transform"
+                      >
+                        <Banknote className="h-3.5 w-3.5" />
+                        Pay
+                      </button>
+                    ) : (
+                      <div />
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <div className="hidden md:block overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-200/70 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400 bg-slate-900/[0.02] dark:bg-white/[0.02]">
+                <th className="py-3.5 px-4">Customer & ID</th>
+                <th className="py-3.5 px-4">Mobile & Package</th>
+                <th className="py-3.5 px-4 text-right">Due / Net Bill</th>
+                <th className="py-3.5 px-4">Exp Date</th>
+                <th className="py-3.5 px-4">Remaining (অবশিষ্ট সময়)</th>
+                <th className="py-3.5 px-4 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/80 text-sm">
+              {filteredCustomers.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-12 text-center text-slate-500 dark:text-slate-400">
+                    No customers found in this expiry alert bucket.
+                  </td>
+                </tr>
+              ) : (
+                filteredCustomers.map((c) => {
+                  const cat = getExpiryCategory(c.expDate, referenceDate);
+                  const rem = getExpiryRemainingLabel(c.expDate, referenceDate);
+                  const due = getCustomerDueAmount(c);
+                  const isExpired = cat === 'expired';
+                  return (
+                    <tr
+                      key={c.id}
+                      className={
+                        isExpired
+                          ? 'bg-rose-600/[0.08] dark:bg-rose-500/[0.14] hover:bg-rose-600/[0.12]'
+                          : 'hover:bg-slate-900/[0.02] dark:hover:bg-white/[0.02]'
+                      }
+                    >
+                      <td className="py-3.5 px-4">
+                        <p
+                          className={`font-bold ${
+                            isExpired
+                              ? 'text-rose-700 dark:text-rose-300'
+                              : 'text-slate-900 dark:text-white'
+                          }`}
+                        >
+                          {c.name}
+                        </p>
+                        <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400">
+                          ID: {c.custId}
+                        </p>
+                      </td>
+
+                      <td className="py-3.5 px-4">
+                        <p className="font-mono-num text-slate-800 dark:text-slate-200">
+                          {c.mobile}
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          {c.packageName}
+                        </p>
+                      </td>
+
+                      <td className="py-3.5 px-4 text-right">
+                        <p
+                          className={`font-mono-num font-extrabold ${
+                            isExpired || due > 0
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-slate-900 dark:text-white'
+                          }`}
+                        >
+                          {formatTaka(due > 0 ? due : c.netBill)}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Net: {formatTaka(c.netBill)}
+                        </p>
+                      </td>
+
+                      <td className="py-3.5 px-4 font-medium text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                        {formatLongDate(c.expDate)}
+                      </td>
+
+                      <td className="py-3.5 px-4 whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center gap-1.5 text-xs font-extrabold ${
+                            isExpired
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : cat === 'today'
+                                ? 'text-amber-700 dark:text-amber-400'
+                                : 'text-sky-700 dark:text-sky-400'
+                          }`}
+                        >
+                          {isExpired && <AlertTriangle className="h-3.5 w-3.5 shrink-0" />}
+                          {rem.short}
+                        </span>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {rem.bengali}
+                        </p>
+                      </td>
+
+                      <td className="py-3.5 px-4">
+                        <div className="flex flex-wrap items-center justify-end gap-1.5">
+                          <a
+                            href={`tel:${sanitizePhoneForTel(c.mobile)}`}
+                            aria-label={`Call ${c.name}`}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+                          >
+                            <Phone className="h-3.5 w-3.5" />
+                            Call
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenIndividualWhatsApp(c)}
+                            aria-label={`WhatsApp ${c.name}`}
+                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white"
+                          >
+                            <MessageCircle className="h-3.5 w-3.5" />
+                            WhatsApp
+                          </button>
+                          {canReceivePayment && (
+                            <button
+                              type="button"
+                              onClick={() => onQuickReceivePayment(c)}
+                              aria-label={`Receive payment for ${c.name}`}
+                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/40 bg-emerald-500/12 hover:bg-emerald-500/20 px-2.5 py-1.5 text-xs font-bold text-emerald-800 dark:text-emerald-300"
+                            >
+                              <Banknote className="h-3.5 w-3.5" />
+                              Pay
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+}

@@ -1,0 +1,751 @@
+import {
+  Banknote,
+  Edit3,
+  MessageCircle,
+  Phone,
+  Plus,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useMemo, useState } from 'react';
+import type { Customer, CustomerStatus } from '../types/portal';
+import {
+  buildDueReminderMessage,
+  buildExpiredReminderMessage,
+  formatLongDate,
+  formatTaka,
+  getCustomerDueAmount,
+  getDaysUntilExpiry,
+  getEffectiveCustomerStatus,
+  getPaymentAgoLabel,
+  isCustomerPaid,
+  sanitizePhoneForTel,
+} from '../utils/billing';
+import type { WhatsAppModalPayload } from './WhatsAppModal';
+
+interface CustomersViewProps {
+  customers: Customer[];
+  referenceDate: string;
+  canReceivePayment: boolean;
+  onCreateCustomer: (payload: {
+    custId: string;
+    name: string;
+    mobile: string;
+    packageName: string;
+    netBill: number;
+    balance: number;
+    expDate: string;
+    status: CustomerStatus;
+    area?: string;
+    lastPaymentDate?: string;
+  }) => Promise<void>;
+  onUpdateCustomer: (
+    id: string,
+    payload: {
+      custId: string;
+      name: string;
+      mobile: string;
+      packageName: string;
+      netBill: number;
+      balance: number;
+      expDate: string;
+      status: CustomerStatus;
+      area?: string;
+      lastPaymentDate?: string;
+    }
+  ) => Promise<void>;
+  onDeleteCustomer: (id: string) => Promise<void>;
+  onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
+  onQuickReceivePayment: (customer: Customer) => void;
+}
+
+type StatusFilter = 'all' | 'Active' | 'Expiring Soon' | 'Expired' | 'Due';
+
+export function CustomersView({
+  customers,
+  referenceDate,
+  canReceivePayment,
+  onCreateCustomer,
+  onUpdateCustomer,
+  onDeleteCustomer,
+  onOpenWhatsApp,
+  onQuickReceivePayment,
+}: CustomersViewProps) {
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editing, setEditing] = useState<Customer | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  // Form state
+  const [custId, setCustId] = useState('');
+  const [name, setName] = useState('');
+  const [mobile, setMobile] = useState('');
+  const [packageName, setPackageName] = useState('50 Mbps');
+  const [netBill, setNetBill] = useState('525');
+  const [balance, setBalance] = useState('-525');
+  const [expDate, setExpDate] = useState(referenceDate);
+  const [status, setStatus] = useState<CustomerStatus>('Active');
+  const [area, setArea] = useState('');
+  const [lastPaymentDate, setLastPaymentDate] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const filteredCustomers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return customers.filter((c) => {
+      const effective = getEffectiveCustomerStatus(c, referenceDate);
+      if (statusFilter === 'Due' && getCustomerDueAmount(c) <= 0) return false;
+      if (statusFilter !== 'all' && statusFilter !== 'Due' && effective !== statusFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        c.custId.toLowerCase().includes(q) ||
+        c.name.toLowerCase().includes(q) ||
+        c.mobile.toLowerCase().includes(q) ||
+        c.packageName.toLowerCase().includes(q) ||
+        (c.area || '').toLowerCase().includes(q)
+      );
+    });
+  }, [customers, referenceDate, search, statusFilter]);
+
+  function openAddModal() {
+    setEditing(null);
+    setCustId('');
+    setName('');
+    setMobile('');
+    setPackageName('50 Mbps');
+    setNetBill('525');
+    setBalance('-525');
+    setExpDate(referenceDate);
+    setStatus('Active');
+    setArea('');
+    setLastPaymentDate('');
+    setFormError(null);
+    setModalOpen(true);
+  }
+
+  function openEditModal(c: Customer) {
+    setEditing(c);
+    setCustId(c.custId);
+    setName(c.name);
+    setMobile(c.mobile);
+    setPackageName(c.packageName);
+    setNetBill(String(c.netBill));
+    setBalance(String(c.balance));
+    setExpDate(c.expDate);
+    setStatus(c.status);
+    setArea(c.area || '');
+    setLastPaymentDate(c.lastPaymentDate || '');
+    setFormError(null);
+    setModalOpen(true);
+  }
+
+  async function handleSaveCustomer(e: React.FormEvent) {
+    e.preventDefault();
+    setFormError(null);
+    setSaving(true);
+    try {
+      const payload = {
+        custId: custId.trim(),
+        name: name.trim(),
+        mobile: mobile.trim(),
+        packageName: packageName.trim(),
+        netBill: Number(netBill) || 0,
+        balance: Number(balance) || 0,
+        expDate,
+        status,
+        area: area.trim(),
+        ...(lastPaymentDate.trim() ? { lastPaymentDate: lastPaymentDate.trim() } : {}),
+      };
+      if (editing) {
+        await onUpdateCustomer(editing.id, payload);
+      } else {
+        await onCreateCustomer(payload);
+      }
+      setModalOpen(false);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to save customer.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function handleWhatsApp(c: Customer) {
+    const isExpired = getDaysUntilExpiry(c.expDate, referenceDate) < 0;
+    onOpenWhatsApp({
+      title: isExpired ? `Expired Notice — ${c.name}` : `Due Reminder — ${c.name}`,
+      subtitle: `ID: ${c.custId} · Mobile: ${c.mobile}`,
+      recipientMobile: c.mobile,
+      message: isExpired ? buildExpiredReminderMessage(c) : buildDueReminderMessage(c),
+    });
+  }
+
+  return (
+    <div className="space-y-5">
+      {/* Toolbar */}
+      <section className="glass-panel rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 flex-1">
+          <div className="relative flex-1">
+            <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+            <input
+              type="search"
+              aria-label="Search customers"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search by Cust ID, Customer Name, Mobile, Package..."
+              className="glass-input w-full rounded-xl pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-white"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(['all', 'Active', 'Expiring Soon', 'Expired', 'Due'] as StatusFilter[]).map(
+              (sf) => (
+                <button
+                  key={sf}
+                  type="button"
+                  onClick={() => setStatusFilter(sf)}
+                  className={`rounded-xl px-3 py-2 text-xs font-bold transition-colors whitespace-nowrap ${
+                    statusFilter === sf
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-white/70 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-500/40'
+                  }`}
+                >
+                  {sf === 'all' ? `All (${customers.length})` : sf}
+                </button>
+              )
+            )}
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={openAddModal}
+          className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-4 py-2.5 text-xs sm:text-sm font-bold text-white shadow-sm whitespace-nowrap shrink-0"
+        >
+          <Plus className="h-4 w-4" />
+          Add Customer
+        </button>
+      </section>
+
+      {/* Customer Directory Cards (Mobile) & Table (Desktop) */}
+      <section className="glass-panel rounded-2xl overflow-hidden">
+        <div className="md:hidden divide-y divide-slate-200/70 dark:divide-slate-800/80">
+          {filteredCustomers.length === 0 ? (
+            <p className="py-10 px-4 text-center text-sm text-slate-500 dark:text-slate-400">
+              No customers match your current filter.
+            </p>
+          ) : (
+            filteredCustomers.map((c) => {
+              const effective = getEffectiveCustomerStatus(c, referenceDate);
+              const isExpired = effective === 'Expired';
+              const isExpiringSoon = effective === 'Expiring Soon';
+              const paid = isCustomerPaid(c, referenceDate);
+              const paymentAgo = paid ? getPaymentAgoLabel(c.lastPaymentDate, referenceDate) : null;
+              return (
+                <div key={c.id} className="p-4 space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-extrabold text-sm text-slate-900 dark:text-white truncate">
+                        {c.name}
+                      </p>
+                      <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400">
+                        ID: {c.custId} · {c.mobile} · {c.packageName}
+                      </p>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white">
+                        {formatTaka(c.netBill)}
+                      </p>
+                      <p
+                        className={`font-mono-num text-[11px] font-bold ${
+                          c.balance < 0
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : paid
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {c.balance < 0
+                          ? `Due ${formatTaka(Math.abs(c.balance))}`
+                          : paid
+                            ? 'Paid'
+                            : 'Expired'}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between text-xs gap-2">
+                    <span className="text-slate-600 dark:text-slate-300">
+                      Exp: {formatLongDate(c.expDate)}
+                    </span>
+                    <div className="text-right">
+                      <span
+                        className={`font-bold ${
+                          isExpired
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : isExpiringSoon
+                              ? 'text-amber-700 dark:text-amber-400'
+                              : effective === 'Disabled'
+                                ? 'text-slate-500'
+                                : 'text-emerald-700 dark:text-emerald-400'
+                        }`}
+                      >
+                        {effective}
+                      </span>
+                      {paymentAgo && (
+                        <p className="text-[11px] font-semibold text-teal-700 dark:text-teal-400">
+                          {paymentAgo.bengali}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <a
+                      href={`tel:${sanitizePhoneForTel(c.mobile)}`}
+                      aria-label={`Call ${c.name}`}
+                      className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/85 dark:bg-slate-800/85 py-2 text-xs font-bold text-slate-700 dark:text-slate-200"
+                    >
+                      <Phone className="h-3.5 w-3.5" />
+                      Call
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => handleWhatsApp(c)}
+                      aria-label={`WhatsApp ${c.name}`}
+                      className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600/15 py-2 text-xs font-bold text-emerald-800 dark:text-emerald-300"
+                    >
+                      <MessageCircle className="h-3.5 w-3.5" />
+                      WhatsApp
+                    </button>
+                    {canReceivePayment && (
+                      <button
+                        type="button"
+                        onClick={() => onQuickReceivePayment(c)}
+                        aria-label={`Receive payment for ${c.name}`}
+                        className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 py-2 text-xs font-bold text-white"
+                      >
+                        <Banknote className="h-3.5 w-3.5" />
+                        Pay
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => openEditModal(c)}
+                      aria-label={`Edit ${c.name}`}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-300/80 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <div className="hidden md:block overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-200/70 dark:border-slate-800 text-xs font-bold text-slate-500 dark:text-slate-400 bg-slate-900/[0.02] dark:bg-white/[0.02]">
+                <th className="py-3.5 px-4">Cust ID</th>
+                <th className="py-3.5 px-4">Customer Name</th>
+                <th className="py-3.5 px-4">Mobile</th>
+                <th className="py-3.5 px-4">Package</th>
+                <th className="py-3.5 px-4 text-right">Net Bill</th>
+                <th className="py-3.5 px-4 text-right">Balance</th>
+                <th className="py-3.5 px-4">Exp Date</th>
+                <th className="py-3.5 px-4">Status</th>
+                <th className="py-3.5 px-4 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/80 text-sm">
+              {filteredCustomers.length === 0 ? (
+                <tr>
+                  <td colSpan={9} className="py-12 text-center text-slate-500 dark:text-slate-400">
+                    No customers match your current filter.
+                  </td>
+                </tr>
+              ) : (
+                filteredCustomers.map((c) => {
+                  const effective = getEffectiveCustomerStatus(c, referenceDate);
+                  const isExpired = effective === 'Expired';
+                  const isExpiringSoon = effective === 'Expiring Soon';
+                  const paid = isCustomerPaid(c, referenceDate);
+                  const paymentAgo = paid
+                    ? getPaymentAgoLabel(c.lastPaymentDate, referenceDate)
+                    : null;
+                  return (
+                    <tr
+                      key={c.id}
+                      className="hover:bg-slate-900/[0.02] dark:hover:bg-white/[0.02]"
+                    >
+                      <td className="py-3.5 px-4 font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                        {c.custId}
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <p className="font-bold text-slate-900 dark:text-white">{c.name}</p>
+                        {c.area && (
+                          <p className="text-xs text-slate-500 dark:text-slate-400">{c.area}</p>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4 font-mono-num text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {c.mobile}
+                      </td>
+                      <td className="py-3.5 px-4 text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {c.packageName}
+                      </td>
+                      <td className="py-3.5 px-4 text-right font-mono-num font-semibold text-slate-900 dark:text-white whitespace-nowrap">
+                        {formatTaka(c.netBill)}
+                      </td>
+                      <td
+                        className={`py-3.5 px-4 text-right font-mono-num font-bold whitespace-nowrap ${
+                          c.balance < 0
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : paid
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {c.balance < 0 ? (
+                          <span>Due -{formatTaka(Math.abs(c.balance))}</span>
+                        ) : paid ? (
+                          <span>{formatTaka(c.balance)} · Paid</span>
+                        ) : (
+                          <span>{formatTaka(c.balance)}</span>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4 text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                        {formatLongDate(c.expDate)}
+                      </td>
+                      <td className="py-3.5 px-4 whitespace-nowrap">
+                        <span
+                          className={`text-xs font-bold ${
+                            isExpired
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : isExpiringSoon
+                                ? 'text-amber-700 dark:text-amber-400'
+                                : effective === 'Disabled'
+                                  ? 'text-slate-500'
+                                  : 'text-emerald-700 dark:text-emerald-400'
+                          }`}
+                        >
+                          {effective}
+                        </span>
+                        {paymentAgo && (
+                          <p
+                            title={`Payment Date: ${paymentAgo.dateFormatted}`}
+                            className="text-[11px] font-semibold text-teal-700 dark:text-teal-400 mt-0.5"
+                          >
+                            {paymentAgo.bengali}
+                          </p>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <div className="flex items-center justify-end gap-1.5">
+                          <a
+                            href={`tel:${sanitizePhoneForTel(c.mobile)}`}
+                            aria-label={`Call ${c.name}`}
+                            className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <Phone className="h-3.5 w-3.5" />
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => handleWhatsApp(c)}
+                            aria-label={`WhatsApp ${c.name}`}
+                            className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25"
+                          >
+                            <MessageCircle className="h-3.5 w-3.5" />
+                          </button>
+                          {canReceivePayment && (
+                            <button
+                              type="button"
+                              onClick={() => onQuickReceivePayment(c)}
+                              aria-label={`Receive payment for ${c.name}`}
+                              className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
+                            >
+                              <Banknote className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(c)}
+                            aria-label={`Edit ${c.name}`}
+                            className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                          </button>
+                          {confirmDeleteId === c.id ? (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await onDeleteCustomer(c.id);
+                                setConfirmDeleteId(null);
+                              }}
+                              className="rounded-lg bg-rose-600 hover:bg-rose-700 px-2.5 py-1.5 text-xs font-bold text-white"
+                            >
+                              Confirm
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(c.id)}
+                              aria-label={`Delete ${c.name}`}
+                              className="flex h-8 w-8 items-center justify-center rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Add / Edit Customer Modal */}
+      {modalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="customer-form-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4"
+          onClick={() => setModalOpen(false)}
+        >
+          <div
+            className="glass-panel w-full max-w-lg rounded-2xl overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200/80 dark:border-slate-800">
+              <h2
+                id="customer-form-title"
+                className="text-base font-extrabold text-slate-900 dark:text-white"
+              >
+                {editing ? `Edit Customer — ${editing.name}` : 'Add New Customer'}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setModalOpen(false)}
+                aria-label="Close customer form"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/60 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveCustomer} className="p-5 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label
+                    htmlFor="cust-id-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Cust ID
+                  </label>
+                  <input
+                    id="cust-id-input"
+                    type="text"
+                    value={custId}
+                    onChange={(e) => setCustId(e.target.value)}
+                    required
+                    placeholder="15050"
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="cust-name-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Customer Name
+                  </label>
+                  <input
+                    id="cust-name-input"
+                    type="text"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    required
+                    placeholder="Customer Full Name"
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="cust-mobile-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Mobile
+                  </label>
+                  <input
+                    id="cust-mobile-input"
+                    type="tel"
+                    value={mobile}
+                    onChange={(e) => setMobile(e.target.value)}
+                    required
+                    placeholder="017XXXXXXXX"
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="cust-pkg-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Package
+                  </label>
+                  <input
+                    id="cust-pkg-input"
+                    type="text"
+                    value={packageName}
+                    onChange={(e) => setPackageName(e.target.value)}
+                    required
+                    placeholder="50 Mbps"
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="cust-bill-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Net Bill (৳)
+                  </label>
+                  <input
+                    id="cust-bill-input"
+                    type="number"
+                    min={0}
+                    value={netBill}
+                    onChange={(e) => setNetBill(e.target.value)}
+                    required
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="cust-bal-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Balance (negative = due, e.g. -525)
+                  </label>
+                  <input
+                    id="cust-bal-input"
+                    type="number"
+                    value={balance}
+                    onChange={(e) => setBalance(e.target.value)}
+                    required
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="cust-exp-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Exp Date
+                  </label>
+                  <input
+                    id="cust-exp-input"
+                    type="date"
+                    value={expDate}
+                    onChange={(e) => setExpDate(e.target.value)}
+                    required
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="cust-status-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Status
+                  </label>
+                  <select
+                    id="cust-status-input"
+                    value={status}
+                    onChange={(e) => setStatus(e.target.value as CustomerStatus)}
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm"
+                  >
+                    <option value="Active">Active</option>
+                    <option value="Expired">Expired</option>
+                    <option value="Disabled">Disabled</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label
+                    htmlFor="cust-area-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Area (Optional)
+                  </label>
+                  <input
+                    id="cust-area-input"
+                    type="text"
+                    value={area}
+                    onChange={(e) => setArea(e.target.value)}
+                    placeholder="Rupsha East"
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="cust-lastpay-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Last Payment Date (Optional)
+                  </label>
+                  <input
+                    id="cust-lastpay-input"
+                    type="date"
+                    value={lastPaymentDate}
+                    onChange={(e) => setLastPaymentDate(e.target.value)}
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                  />
+                  {lastPaymentDate && (() => {
+                    const ago = getPaymentAgoLabel(lastPaymentDate, referenceDate);
+                    return ago ? (
+                      <p className="text-[11px] font-semibold text-teal-700 dark:text-teal-400 mt-1">
+                        {ago.bengali}
+                      </p>
+                    ) : null;
+                  })()}
+                </div>
+              </div>
+
+              {formError && (
+                <p role="alert" className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                  {formError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setModalOpen(false)}
+                  className="rounded-xl border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm font-semibold text-slate-700 dark:text-slate-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-5 py-2 text-sm font-bold text-white"
+                >
+                  {saving ? 'Saving...' : editing ? 'Save Changes' : 'Create Customer'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

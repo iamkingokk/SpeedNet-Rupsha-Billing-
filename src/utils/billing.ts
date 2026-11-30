@@ -1,0 +1,636 @@
+import type { Customer, ExpiryCategory, PaymentReceipt } from '../types/portal';
+
+const MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+];
+
+const SHORT_MONTHS: Record<string, number> = {
+  jan: 0,
+  feb: 1,
+  mar: 2,
+  apr: 3,
+  may: 4,
+  jun: 5,
+  jul: 6,
+  aug: 7,
+  sep: 8,
+  sept: 8,
+  oct: 9,
+  nov: 10,
+  dec: 11,
+};
+
+export const MERCHANT_NUMBER = '01400003080';
+export const HELPLINE_NUMBER = '01986068012';
+export const BRAND_NAME = 'SpeedNet Rupsha';
+
+/**
+ * Returns local calendar YYYY-MM-DD for a Date (defaults to today).
+ */
+export function getLocalISODate(date: Date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Parses an ISO YYYY-MM-DD date into UTC midnight ms for exact calendar day math.
+ */
+function isoToUtcDayMs(iso: string): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  const dt = Date.UTC(year, month, day);
+  return Number.isNaN(dt) ? null : dt;
+}
+
+/**
+ * Parses common ISP spreadsheet date formats into YYYY-MM-DD.
+ * Handles: YYYY-MM-DD, DD-MM-YYYY, DD/MM/YYYY, "28 November 2026", "28-Nov-2026", Excel serial numbers.
+ */
+export function parseFlexibleDate(input: unknown): string | null {
+  if (input === null || input === undefined) return null;
+
+  // Excel numeric date serial (days since 1899-12-30)
+  if (typeof input === 'number' && Number.isFinite(input) && input > 20000 && input < 80000) {
+    const utcMs = Date.UTC(1899, 11, 30) + Math.round(input) * 86400000;
+    const d = new Date(utcMs);
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+  }
+
+  if (input instanceof Date && !Number.isNaN(input.getTime())) {
+    return getLocalISODate(input);
+  }
+
+  const raw = String(input).trim();
+  if (!raw) return null;
+
+  // Strip time suffix if present (e.g., "2026-11-28 23:59:59" or "28-11-2026 10:00")
+  const datePart = raw.split(/[T ]/)[0].trim();
+
+  // YYYY-MM-DD or YYYY/MM/DD
+  const isoMatch = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(datePart);
+  if (isoMatch) {
+    const [, y, m, d] = isoMatch;
+    const mNum = Number(m);
+    const dNum = Number(d);
+    if (mNum >= 1 && mNum <= 12 && dNum >= 1 && dNum <= 31) {
+      return `${y}-${String(mNum).padStart(2, '0')}-${String(dNum).padStart(2, '0')}`;
+    }
+  }
+
+  // DD-MM-YYYY or DD/MM/YYYY
+  const dmyMatch = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.exec(datePart);
+  if (dmyMatch) {
+    const [, d, m, y] = dmyMatch;
+    const dNum = Number(d);
+    const mNum = Number(m);
+    if (mNum >= 1 && mNum <= 12 && dNum >= 1 && dNum <= 31) {
+      return `${y}-${String(mNum).padStart(2, '0')}-${String(dNum).padStart(2, '0')}`;
+    }
+  }
+
+  // "28 November 2026" or "28-Nov-2026" or "28 Nov 2026"
+  const textMatch = /^(\d{1,2})[\s-]+([A-Za-z]+)[\s,-]+(\d{4})/.exec(raw);
+  if (textMatch) {
+    const day = Number(textMatch[1]);
+    const monthKey = textMatch[2].slice(0, 3).toLowerCase();
+    const year = Number(textMatch[3]);
+    if (monthKey in SHORT_MONTHS && day >= 1 && day <= 31) {
+      return `${year}-${String(SHORT_MONTHS[monthKey] + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+
+  // "Nov 28, 2026"
+  const mdyTextMatch = /^([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})/.exec(raw);
+  if (mdyTextMatch) {
+    const monthKey = mdyTextMatch[1].slice(0, 3).toLowerCase();
+    const day = Number(mdyTextMatch[2]);
+    const year = Number(mdyTextMatch[3]);
+    if (monthKey in SHORT_MONTHS && day >= 1 && day <= 31) {
+      return `${year}-${String(SHORT_MONTHS[monthKey] + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Formats YYYY-MM-DD as "28 November 2026" (matching WhatsApp templates & Paid Customers view).
+ */
+export function formatLongDate(iso: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || '');
+  if (!match) return iso || '—';
+  const year = Number(match[1]);
+  const monthIdx = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  if (monthIdx < 0 || monthIdx > 11) return iso;
+  return `${day} ${MONTH_NAMES[monthIdx]} ${year}`;
+}
+
+/**
+ * Formats YYYY-MM-DD as "25-11-2026" (matching Accounts Desk receipt table).
+ */
+export function formatDDMMYYYY(iso: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || '');
+  if (!match) return iso || '—';
+  return `${match[3]}-${match[2]}-${match[1]}`;
+}
+
+/**
+ * Adds exact calendar days to an ISO YYYY-MM-DD date string.
+ */
+export function addDaysToISO(iso: string, days: number): string {
+  const ms = isoToUtcDayMs(iso);
+  if (ms === null) return iso;
+  const target = new Date(ms + days * 86400000);
+  return `${target.getUTCFullYear()}-${String(target.getUTCMonth() + 1).padStart(2, '0')}-${String(target.getUTCDate()).padStart(2, '0')}`;
+}
+
+/**
+ * Signed integer days from referenceDate to expDate.
+ * < 0 => expired; 0 => expires today; 1..5 => expiring in 1..5 days.
+ */
+export function getDaysUntilExpiry(expDate: string, referenceDate: string): number {
+  const expMs = isoToUtcDayMs(expDate);
+  const refMs = isoToUtcDayMs(referenceDate);
+  if (expMs === null || refMs === null) return 999;
+  return Math.round((expMs - refMs) / 86400000);
+}
+
+export function getExpiryCategory(expDate: string, referenceDate: string): ExpiryCategory {
+  const diff = getDaysUntilExpiry(expDate, referenceDate);
+  if (diff < 0) return 'expired';
+  if (diff === 0) return 'today';
+  if (diff === 1) return '1d';
+  if (diff === 2) return '2d';
+  if (diff === 3) return '3d';
+  if (diff === 4) return '4d';
+  if (diff === 5) return '5d';
+  return 'safe';
+}
+
+const BENGALI_DIGITS = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
+
+export function toBengaliDigits(input: number | string): string {
+  return String(input).replace(/\d/g, (d) => BENGALI_DIGITS[Number(d)] ?? d);
+}
+
+export function fromBengaliDigits(input: string): string {
+  return input.replace(/[০-৯]/g, (ch) => {
+    const idx = BENGALI_DIGITS.indexOf(ch);
+    return idx >= 0 ? String(idx) : ch;
+  });
+}
+
+/**
+ * Normalizes Bangladeshi mobile numbers across Bengali digits, spaces/dashes, +880/880 prefix, or 10-digit 1XXXXXXXXX.
+ */
+export function normalizeBdMobile(mobile: string): string {
+  const ascii = fromBengaliDigits(mobile);
+  let digits = ascii.replace(/\D/g, '');
+  if (digits.startsWith('8801') && digits.length === 13) {
+    digits = digits.slice(2);
+  } else if (digits.startsWith('1') && digits.length === 10) {
+    digits = `0${digits}`;
+  }
+  return digits.slice(0, 15);
+}
+
+export function getExpiryRemainingLabel(expDate: string, referenceDate: string): {
+  short: string;
+  bengali: string;
+  isExpired: boolean;
+  days: number;
+} {
+  const diff = getDaysUntilExpiry(expDate, referenceDate);
+  if (diff < 0) {
+    const overdue = Math.abs(diff);
+    return {
+      short: `Expired (${overdue}d ago)`,
+      bengali: `${toBengaliDigits(overdue)} দিন আগে শেষ`,
+      isExpired: true,
+      days: diff,
+    };
+  }
+  if (diff === 0) {
+    return { short: 'Today', bengali: 'আজকে মেয়াদ শেষ', isExpired: false, days: 0 };
+  }
+  if (diff === 1) {
+    return { short: '1 Day Left', bengali: 'শেষ হতে ১ দিন বাকি', isExpired: false, days: 1 };
+  }
+  return {
+    short: `${diff} Days Left`,
+    bengali: `শেষ হতে ${toBengaliDigits(diff)} দিন বাকি`,
+    isExpired: false,
+    days: diff,
+  };
+}
+
+/**
+ * Formats the Bengali expiry status label specifically for Discord Webhook reminders.
+ */
+export function getDiscordExpiryStatusLabel(expDate: string, referenceDate: string): string {
+  const diff = getDaysUntilExpiry(expDate, referenceDate);
+  if (diff < 0) {
+    return `মেয়াদ শেষ (${toBengaliDigits(Math.abs(diff))} দিন আগে)`;
+  }
+  if (diff === 0) {
+    return 'আজ মেয়াদ শেষ হবে';
+  }
+  return `আসন্ন মেয়াদ শেষ হবে ${toBengaliDigits(diff)} দিন পরে`;
+}
+
+/**
+ * Signed integer calendar days from fromIso to toIso (toIso - fromIso).
+ * Returns null if either date is invalid.
+ */
+export function getDaysBetweenISO(fromIso: string, toIso: string): number | null {
+  const fromMs = isoToUtcDayMs(fromIso);
+  const toMs = isoToUtcDayMs(toIso);
+  if (fromMs === null || toMs === null) return null;
+  return Math.round((toMs - fromMs) / 86400000);
+}
+
+/**
+ * Subtracts exact calendar months from an ISO YYYY-MM-DD date (clamping end-of-month safely).
+ * Example: 2026-12-27 minus 1 month => 2026-11-27.
+ */
+export function subtractCalendarMonths(iso: string, months: number): string | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec((iso || '').trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const monthIdx = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  const totalMonths = year * 12 + monthIdx - Math.max(0, Math.round(months));
+  const targetYear = Math.floor(totalMonths / 12);
+  const targetMonthIdx = ((totalMonths % 12) + 12) % 12;
+  const daysInTargetMonth = new Date(Date.UTC(targetYear, targetMonthIdx + 1, 0)).getUTCDate();
+  const clampedDay = Math.min(day, daysInTargetMonth);
+  return `${targetYear}-${String(targetMonthIdx + 1).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+}
+
+export interface PaymentAgoLabel {
+  daysAgo: number;
+  bengali: string;
+  short: string;
+  dateFormatted: string;
+}
+
+/**
+ * Returns a Bengali + short English payment-age status label from lastPaymentDate to referenceDate.
+ * Example: paid on 2026-11-27, viewed/updated on 2026-11-30 => "পেমেন্ট করেছে ৩ দিন আগে" ("Paid 3d ago").
+ */
+export function getPaymentAgoLabel(
+  lastPaymentDate: string | undefined,
+  referenceDate: string
+): PaymentAgoLabel | null {
+  if (!lastPaymentDate || !referenceDate) return null;
+  const daysAgo = getDaysBetweenISO(lastPaymentDate, referenceDate);
+  if (daysAgo === null) return null;
+  const dateFormatted = formatLongDate(lastPaymentDate);
+  if (daysAgo < 0) {
+    return {
+      daysAgo,
+      bengali: `পেমেন্ট তারিখ: ${dateFormatted}`,
+      short: `Paid ${dateFormatted}`,
+      dateFormatted,
+    };
+  }
+  if (daysAgo === 0) {
+    return {
+      daysAgo: 0,
+      bengali: 'আজ পেমেন্ট করেছে',
+      short: 'Paid today',
+      dateFormatted,
+    };
+  }
+  return {
+    daysAgo,
+    bengali: `পেমেন্ট করেছে ${toBengaliDigits(daysAgo)} দিন আগে`,
+    short: `Paid ${daysAgo}d ago`,
+    dateFormatted,
+  };
+}
+
+/**
+ * Computes customer due amount.
+ * Per MikroTik/Radius spec: negative balance (e.g. -525) means 525 Taka due.
+ * If balance is 0 and customer is already expired/expiring within 5 days without paying,
+ * their payable amount for reminder/collection is netBill if balance < 0 else 0 for due ledger.
+ */
+export function getCustomerDueAmount(customer: Pick<Customer, 'balance' | 'netBill'>): number {
+  if (customer.balance < 0) {
+    return Math.abs(Math.round(customer.balance));
+  }
+  return 0;
+}
+
+/**
+ * Amount to show in WhatsApp reminder (uses due if negative balance, otherwise netBill).
+ */
+export function getReminderBillAmount(customer: Pick<Customer, 'balance' | 'netBill'>): number {
+  const due = getCustomerDueAmount(customer);
+  return due > 0 ? due : Math.max(0, Math.round(customer.netBill));
+}
+
+/**
+ * A customer is considered Paid when balance >= 0 (e.g. 0), status is not Disabled,
+ * and their connection has not expired yet (expDate >= referenceDate).
+ * Negative balance (e.g. -525) is strictly Due, never Paid.
+ */
+export function isCustomerPaid(
+  customer: Pick<Customer, 'balance' | 'status' | 'expDate'>,
+  referenceDate?: string
+): boolean {
+  if (customer.status === 'Disabled') return false;
+  if (customer.balance < 0) return false;
+  if (referenceDate) {
+    return getDaysUntilExpiry(customer.expDate, referenceDate) >= 0;
+  }
+  return true;
+}
+
+export function getEffectiveCustomerStatus(
+  customer: Pick<Customer, 'expDate' | 'status'>,
+  referenceDate: string
+): 'Active' | 'Expiring Soon' | 'Expired' | 'Disabled' {
+  if (customer.status === 'Disabled') return 'Disabled';
+  const diff = getDaysUntilExpiry(customer.expDate, referenceDate);
+  if (diff < 0) return 'Expired';
+  if (diff <= 5) return 'Expiring Soon';
+  return 'Active';
+}
+
+export function formatTaka(amount: number): string {
+  const rounded = Math.round(amount);
+  return `৳ ${rounded.toLocaleString('en-US')}`;
+}
+
+export const REVENUE_SHARE_RATE = 0.5;
+
+export interface DashboardMetrics {
+  totalCustomers: number;
+  /** Full 100% net bill sum across all customers */
+  totalNetBill: number;
+  /** Target 50% revenue on totalNetBill (e.g., 20,000 net bill => 10,000) */
+  myRevenue: number;
+  /** Full 100% gross amount from paid customers */
+  receivedGrossMoney: number;
+  /** Merged My Revenue / Received Money (50% share of paid customers' bill) */
+  receivedMoney: number;
+  receivedCustomerCount: number;
+  /** Full 100% due balance across all due customers */
+  totalDue: number;
+  dueCustomerCount: number;
+  expiredCount: number;
+  expiringSoonCount: number;
+  bucketCounts: Record<Exclude<ExpiryCategory, 'safe'>, number>;
+}
+
+export function calculateDashboardMetrics(
+  customers: Customer[],
+  receipts: PaymentReceipt[],
+  referenceDate: string
+): DashboardMetrics {
+  const bucketCounts: Record<Exclude<ExpiryCategory, 'safe'>, number> = {
+    expired: 0,
+    today: 0,
+    '1d': 0,
+    '2d': 0,
+    '3d': 0,
+    '4d': 0,
+    '5d': 0,
+  };
+
+  let totalNetBill = 0;
+  let totalDue = 0;
+  let dueCustomerCount = 0;
+  let paidCustomerBillSum = 0;
+  let receivedCustomerCount = 0;
+
+  const receiptCustIds = new Set(receipts.map((r) => r.custId));
+
+  for (const c of customers) {
+    totalNetBill += Math.max(0, Math.round(c.netBill));
+    const due = getCustomerDueAmount(c);
+    if (due > 0) {
+      totalDue += due;
+      dueCustomerCount += 1;
+    } else if (isCustomerPaid(c, referenceDate)) {
+      paidCustomerBillSum += Math.max(0, Math.round(c.netBill));
+      receivedCustomerCount += 1;
+    } else if (c.status === 'Disabled' && receiptCustIds.has(c.custId)) {
+      receivedCustomerCount += 1;
+    }
+
+    const cat = getExpiryCategory(c.expDate, referenceDate);
+    if (cat !== 'safe') {
+      bucketCounts[cat] += 1;
+    }
+  }
+
+  const expiringSoonCount =
+    bucketCounts.today +
+    bucketCounts['1d'] +
+    bucketCounts['2d'] +
+    bucketCounts['3d'] +
+    bucketCounts['4d'] +
+    bucketCounts['5d'];
+
+  const myRevenue = Math.round(totalNetBill * REVENUE_SHARE_RATE);
+  const receivedMoney = Math.round(paidCustomerBillSum * REVENUE_SHARE_RATE);
+
+  return {
+    totalCustomers: customers.length,
+    totalNetBill,
+    myRevenue,
+    receivedGrossMoney: paidCustomerBillSum,
+    receivedMoney,
+    receivedCustomerCount,
+    totalDue,
+    dueCustomerCount,
+    expiredCount: bucketCounts.expired,
+    expiringSoonCount,
+    bucketCounts,
+  };
+}
+
+export interface PaidMetrics {
+  paidCustomersCount: number;
+  paidBillsTotal: number;
+  totalReceiptsCount: number;
+  todayCollectedAmount: number;
+  todayTransactionsCount: number;
+}
+
+export function calculatePaidMetrics(
+  customers: Customer[],
+  receipts: PaymentReceipt[],
+  referenceDate: string
+): PaidMetrics {
+  const paidCustomers = customers.filter((c) => isCustomerPaid(c, referenceDate));
+  const paidBillsTotal = paidCustomers.reduce((sum, c) => sum + Math.max(0, Math.round(c.netBill)), 0);
+
+  const todayReceipts = receipts.filter((r) => r.paymentDate === referenceDate);
+  const todayCollectedAmount = todayReceipts.reduce((sum, r) => sum + Math.round(r.amount), 0);
+
+  return {
+    paidCustomersCount: paidCustomers.length,
+    paidBillsTotal,
+    totalReceiptsCount: receipts.length,
+    todayCollectedAmount,
+    todayTransactionsCount: todayReceipts.length,
+  };
+}
+
+/**
+ * Generates an invoice number matching screenshot pattern: SPNET-YYMM-XXXX
+ */
+export function generateInvoiceNo(paymentDate: string, existingNos: Set<string>): string {
+  const match = /^(\d{4})-(\d{2})/.exec(paymentDate);
+  const yy = match ? match[1].slice(2) : '26';
+  const mm = match ? match[2] : '11';
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const suffix = String(Math.floor(1000 + Math.random() * 9000));
+    const candidate = `SPNET-${yy}${mm}-${suffix}`;
+    if (!existingNos.has(candidate)) return candidate;
+  }
+  return `SPNET-${yy}${mm}-${Date.now().toString().slice(-4)}`;
+}
+
+/**
+ * Normalizes Bangladeshi mobile numbers for WhatsApp wa.me links (8801XXXXXXXXX).
+ */
+export function normalizeBdMobileForWhatsApp(mobile: string): string {
+  const digits = mobile.replace(/\D/g, '');
+  if (digits.startsWith('880') && digits.length >= 13) return digits;
+  if (digits.startsWith('01') && digits.length === 11) return `88${digits}`;
+  if (digits.startsWith('1') && digits.length === 10) return `880${digits}`;
+  return digits;
+}
+
+export function sanitizePhoneForTel(mobile: string): string {
+  return mobile.replace(/[^\d+]/g, '');
+}
+
+export function buildWhatsAppUrl(mobile: string, message: string): string {
+  const phone = normalizeBdMobileForWhatsApp(mobile);
+  const encoded = encodeURIComponent(message);
+  return phone ? `https://wa.me/${phone}?text=${encoded}` : `https://wa.me/?text=${encoded}`;
+}
+
+/**
+ * Exact Bengali Due Reminder WhatsApp template requested by user.
+ */
+export function buildDueReminderMessage(customer: Pick<Customer, 'name' | 'custId' | 'expDate' | 'netBill' | 'balance'>): string {
+  const expFormatted = formatLongDate(customer.expDate);
+  const amount = getReminderBillAmount(customer);
+
+  return `🔔 স্পিডনেট রূপসা — মাসিক বিল রিমাইন্ডার
+
+👤 গ্রাহকের নাম: ${customer.name}
+🆔 ইন্টারনেট আইডি: ${customer.custId}
+📅 মেয়াদ শেষের তারিখ: (${expFormatted})
+💰 বিলের পরিমাণ: ${amount}/-
+
+⚠️ আগামী (${expFormatted}) তারিখের মধ্যে বিল পরিশোধ না করলে আপনার সংযোগটি স্বয়ংক্রিয়ভাবে বিচ্ছিন্ন হয়ে যাবে।
+
+💳 বিল পরিশোধের নিয়ম (বিকাশ / নগদ):
+১. অ্যাপ থেকে Payment অপশনে যান
+২. মার্চেন্ট নম্বর দিন: ${MERCHANT_NUMBER}
+৩. টাকার পরিমাণ দিন: ${amount}
+৪. রেফারেন্সে লিখুন: ${customer.custId}
+৫. পিন দিয়ে পেমেন্ট সম্পন্ন করুন
+
+📞 হেল্পলাইন: ${HELPLINE_NUMBER}
+🌐 ${BRAND_NAME}`;
+}
+
+/**
+ * Exact Bengali Expired Reminder WhatsApp template requested by user.
+ */
+export function buildExpiredReminderMessage(customer: Pick<Customer, 'name' | 'custId' | 'expDate' | 'netBill' | 'balance'>): string {
+  const expFormatted = formatLongDate(customer.expDate);
+  const amount = getReminderBillAmount(customer);
+
+  return `🚫 স্পিডনেট রূপসা — সংযোগ বিচ্ছিন্নকরণ বিজ্ঞপ্তি
+
+👤 গ্রাহকের নাম: ${customer.name}
+🆔 ইন্টারনেট আইডি: ${customer.custId}
+📅 মেয়াদ শেষ হবেঃ (${expFormatted})
+
+⚠️ নির্ধারিত সময়ের মধ্যে মাসিক বিল পরিশোধ না করায় আপনার ইন্টারনেট সংযোগটি সাময়িকভাবে বিচ্ছিন্ন করা হবে। সংযোগটি  সচল রাখতে অনুগ্রহ করে (${amount}/-) বিল পরিশোধ করুন।
+
+💳 বিল পরিশোধের নিয়ম (বিকাশ / নগদ):
+১. অ্যাপ থেকে Payment অপশনে যান
+২. মার্চেন্ট নম্বর দিন: ${MERCHANT_NUMBER}
+৩. টাকার পরিমাণ দিন: ${amount}
+৪. রেফারেন্সে লিখুন: ${customer.custId}
+৫. পিন দিয়ে পেমেন্ট সম্পন্ন করুন
+
+📞 হেল্পলাইন: ${HELPLINE_NUMBER}
+🌐 ${BRAND_NAME}`;
+}
+
+/**
+ * Exact Bengali Payment Confirmation WhatsApp template requested by user.
+ */
+export function buildPaymentConfirmationMessage(params: {
+  name: string;
+  custId: string;
+  amount: number;
+  newExpDate: string;
+}): string {
+  const expFormatted = formatLongDate(params.newExpDate);
+  const roundedAmount = Math.round(params.amount);
+
+  return `✅ স্পিডনেট রূপসা — বিল পরিশোধের নিশ্চিতকরণ
+----------------------------------------
+👤 গ্রাহকের নাম: ${params.name}
+🆔 ইন্টারনেট আইডি: ${params.custId}
+💰 পরিশোধিত বিল: ${roundedAmount}/-
+📅 পরবর্তী মেয়াদ শেষ: (${expFormatted})
+
+🎉 আপনার মাসিক ইন্টারনেট বিল সফলভাবে গৃহীত হয়েছে। নিরবচ্ছিন্ন ইন্টারনেট সেবা উপভোগ করার জন্য আন্তরিক ধন্যবাদ।
+
+📌 দ্রষ্টব্য: আপনার সংযোগটি পূর্বের ন্যায় সচল রয়েছে। পরবর্তী বিলের মেয়াদ শেষ হওয়ার পূর্বেই আপনাকে পুনরায় অবহিত করা হবে।`;
+}
+
+/**
+ * Exact consolidated Due Customer Summary List requested by user:
+ * SpeedNet Rupsha Due customer list (Total)
+ * Name: ...
+ * Mobile: ...
+ * Due: ...
+ */
+export function buildDueSummaryListMessage(dueCustomers: Customer[]): string {
+  const eligible = dueCustomers.filter((c) => getCustomerDueAmount(c) > 0);
+  const totalDue = eligible.reduce((sum, c) => sum + getCustomerDueAmount(c), 0);
+
+  if (eligible.length === 0) {
+    return `${BRAND_NAME} Due customer list (Total: 0 | ৳ 0)\n\nNo due customers found.`;
+  }
+
+  const header = `${BRAND_NAME} Due customer list (Total: ${eligible.length} | ৳ ${totalDue.toLocaleString('en-US')})`;
+  const entries = eligible.map((c) => {
+    const due = getCustomerDueAmount(c);
+    return `Name: ${c.name}\nMobile: ${c.mobile}\nDue: ${due}/-`;
+  });
+
+  return `${header}\n\n${entries.join('\n\n')}`;
+}

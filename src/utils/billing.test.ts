@@ -1,0 +1,339 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  addDaysToISO,
+  buildDueReminderMessage,
+  buildDueSummaryListMessage,
+  buildExpiredReminderMessage,
+  buildPaymentConfirmationMessage,
+  buildWhatsAppUrl,
+  calculateDashboardMetrics,
+  calculatePaidMetrics,
+  formatDDMMYYYY,
+  formatLongDate,
+  fromBengaliDigits,
+  getCustomerDueAmount,
+  getExpiryCategory,
+  getExpiryRemainingLabel,
+  getPaymentAgoLabel,
+  isCustomerPaid,
+  normalizeBdMobile,
+  parseFlexibleDate,
+  subtractCalendarMonths,
+} from './billing';
+import type { Customer, PaymentReceipt } from '../types/portal';
+
+const REF_DATE = '2026-11-28';
+
+test('mobile and PIN normalization handles Bengali digits, +880 prefixes, and dashes', () => {
+  assert.equal(normalizeBdMobile('+8801986068012'), '01986068012');
+  assert.equal(normalizeBdMobile('8801986068012'), '01986068012');
+  assert.equal(normalizeBdMobile('01986-068-012'), '01986068012');
+  assert.equal(normalizeBdMobile('০১৯৮৬০৬৮০১২'), '01986068012');
+  assert.equal(normalizeBdMobile('1986068012'), '01986068012');
+  assert.equal(fromBengaliDigits('১২৩৪'), '1234');
+});
+
+test('date parsing and formatting handle ISO, DD-MM-YYYY, and text dates', () => {
+  assert.equal(parseFlexibleDate('2026-11-28'), '2026-11-28');
+  assert.equal(parseFlexibleDate('28-11-2026'), '2026-11-28');
+  assert.equal(parseFlexibleDate('28 November 2026'), '2026-11-28');
+  assert.equal(formatLongDate('2026-11-28'), '28 November 2026');
+  assert.equal(formatDDMMYYYY('2026-11-25'), '25-11-2026');
+  assert.equal(addDaysToISO('2026-11-28', 30), '2026-12-28');
+});
+
+test('expiry categories map expired and 0..5 days accurately', () => {
+  assert.equal(getExpiryCategory('2026-11-27', REF_DATE), 'expired');
+  assert.equal(getExpiryCategory('2026-11-28', REF_DATE), 'today');
+  assert.equal(getExpiryCategory('2026-11-29', REF_DATE), '1d');
+  assert.equal(getExpiryCategory('2026-11-30', REF_DATE), '2d');
+  assert.equal(getExpiryCategory('2026-12-01', REF_DATE), '3d');
+  assert.equal(getExpiryCategory('2026-12-02', REF_DATE), '4d');
+  assert.equal(getExpiryCategory('2026-12-03', REF_DATE), '5d');
+  assert.equal(getExpiryCategory('2026-12-04', REF_DATE), 'safe');
+  assert.equal(getExpiryRemainingLabel('2026-11-29', REF_DATE).bengali, 'শেষ হতে ১ দিন বাকি');
+  assert.equal(getExpiryRemainingLabel('2026-12-01', REF_DATE).bengali, 'শেষ হতে ৩ দিন বাকি');
+});
+
+test('due calculation treats negative balance as positive due amount', () => {
+  assert.equal(getCustomerDueAmount({ balance: -525, netBill: 525 }), 525);
+  assert.equal(getCustomerDueAmount({ balance: 0, netBill: 525 }), 0);
+  assert.equal(getCustomerDueAmount({ balance: 100, netBill: 525 }), 0);
+});
+
+test('Bengali WhatsApp templates match exact SpeedNet Rupsha wording', () => {
+  const dueMsg = buildDueReminderMessage({
+    name: 'Jakir Munsi',
+    custId: '15011',
+    expDate: '2026-11-28',
+    netBill: 525,
+    balance: -525,
+  });
+  assert.ok(dueMsg.includes('🔔 স্পিডনেট রূপসা — মাসিক বিল রিমাইন্ডার'));
+  assert.ok(dueMsg.includes('👤 গ্রাহকের নাম: Jakir Munsi'));
+  assert.ok(dueMsg.includes('🆔 ইন্টারনেট আইডি: 15011'));
+  assert.ok(dueMsg.includes('📅 মেয়াদ শেষের তারিখ: (28 November 2026)'));
+  assert.ok(dueMsg.includes('💰 বিলের পরিমাণ: 525/-'));
+  assert.ok(dueMsg.includes('২. মার্চেন্ট নম্বর দিন: 01400003080'));
+  assert.ok(dueMsg.includes('📞 হেল্পলাইন: 01986068012'));
+
+  const expMsg = buildExpiredReminderMessage({
+    name: 'Jakir Munsi',
+    custId: '15011',
+    expDate: '2026-11-28',
+    netBill: 525,
+    balance: -525,
+  });
+  assert.ok(expMsg.includes('🚫 স্পিডনেট রূপসা — সংযোগ বিচ্ছিন্নকরণ বিজ্ঞপ্তি'));
+  assert.ok(expMsg.includes('📅 মেয়াদ শেষ হবেঃ (28 November 2026)'));
+  assert.ok(expMsg.includes('(525/-)'));
+
+  const confMsg = buildPaymentConfirmationMessage({
+    name: 'Seam',
+    custId: '15000',
+    amount: 400,
+    newExpDate: '2027-01-24',
+  });
+  assert.ok(confMsg.includes('✅ স্পিডনেট রূপসা — বিল পরিশোধের নিশ্চিতকরণ'));
+  assert.ok(confMsg.includes('👤 গ্রাহকের নাম: Seam'));
+  assert.ok(confMsg.includes('💰 পরিশোধিত বিল: 400/-'));
+  assert.ok(confMsg.includes('📅 পরবর্তী মেয়াদ শেষ: (24 January 2027)'));
+
+  const url = buildWhatsAppUrl('01744755095', 'Test');
+  assert.equal(url, 'https://wa.me/8801744755095?text=Test');
+});
+
+test('consolidated due customer summary list formats Name, Mobile, Due entries', () => {
+  const customers: Customer[] = [
+    {
+      id: '1',
+      custId: '15011',
+      name: 'Jakir Munsi',
+      mobile: '01711223344',
+      packageName: '50 Mbps',
+      netBill: 525,
+      balance: -525,
+      expDate: '2026-11-28',
+      status: 'Active',
+      updatedAt: '2026-11-28T00:00:00Z',
+    },
+    {
+      id: '2',
+      custId: '15000',
+      name: 'Seam',
+      mobile: '01744755095',
+      packageName: '30 Mbps',
+      netBill: 400,
+      balance: 0,
+      expDate: '2026-12-25',
+      status: 'Active',
+      updatedAt: '2026-11-28T00:00:00Z',
+    },
+  ];
+  const summary = buildDueSummaryListMessage(customers);
+  assert.ok(summary.includes('SpeedNet Rupsha Due customer list (Total: 1 | ৳ 525)'));
+  assert.ok(summary.includes('Name: Jakir Munsi\nMobile: 01711223344\nDue: 525/-'));
+  assert.ok(!summary.includes('Seam'));
+});
+
+test('dashboard and paid metrics aggregate totals and buckets correctly', () => {
+  const customers: Customer[] = [
+    {
+      id: '1',
+      custId: '15000',
+      name: 'Seam',
+      mobile: '01744755095',
+      packageName: '30Mbps',
+      netBill: 400,
+      balance: 0,
+      expDate: '2026-12-25',
+      status: 'Active',
+      updatedAt: '2026-11-25T00:00:00Z',
+    },
+    {
+      id: '2',
+      custId: '15011',
+      name: 'Jakir Munsi',
+      mobile: '01711223344',
+      packageName: '50 Mbps',
+      netBill: 525,
+      balance: -525,
+      expDate: '2026-11-28',
+      status: 'Active',
+      updatedAt: '2026-11-25T00:00:00Z',
+    },
+    {
+      id: '3',
+      custId: '15012',
+      name: 'Rashed Khan',
+      mobile: '01812345678',
+      packageName: '50 Mbps',
+      netBill: 600,
+      balance: -600,
+      expDate: '2026-11-26',
+      status: 'Expired',
+      updatedAt: '2026-11-25T00:00:00Z',
+    },
+  ];
+  const receipts: PaymentReceipt[] = [
+    {
+      id: 'r1',
+      invoiceNo: 'SPNET-2611-2276',
+      custId: '15000',
+      customerName: 'Seam',
+      customerMobile: '01744755095',
+      packageName: '30Mbps',
+      amount: 400,
+      method: 'Cash',
+      paymentDate: REF_DATE,
+      extendDays: 30,
+      previousExpDate: '2026-11-25',
+      newExpDate: '2026-12-25',
+      receivedBy: 'Abdul Kader',
+      receivedById: 'emp-admin',
+      createdAt: '2026-11-28T09:00:00Z',
+    },
+  ];
+
+  const dash = calculateDashboardMetrics(customers, receipts, REF_DATE);
+  assert.equal(dash.totalNetBill, 1525);
+  assert.equal(dash.myRevenue, 763);
+  assert.equal(dash.receivedGrossMoney, 400);
+  assert.equal(dash.receivedMoney, 200);
+  assert.equal(dash.totalDue, 1125);
+  assert.equal(dash.dueCustomerCount, 2);
+  assert.equal(dash.expiredCount, 1);
+  assert.equal(dash.bucketCounts.today, 1);
+
+  const paid = calculatePaidMetrics(customers, receipts, REF_DATE);
+  assert.equal(paid.paidCustomersCount, 1);
+  assert.equal(paid.paidBillsTotal, 400);
+  assert.equal(paid.totalReceiptsCount, 1);
+  assert.equal(paid.todayCollectedAmount, 400);
+});
+
+test('merged receivedMoney is exact 50% of collected paid bills while totalDue stays 100% full count', () => {
+  const customers: Customer[] = [
+    {
+      id: 'c1',
+      custId: '20001',
+      name: 'Paid User',
+      mobile: '01700000001',
+      packageName: '50 Mbps',
+      netBill: 12000,
+      balance: 0,
+      expDate: '2026-12-25',
+      status: 'Active',
+      updatedAt: '2026-11-28T00:00:00Z',
+    },
+    {
+      id: 'c2',
+      custId: '20002',
+      name: 'Due User',
+      mobile: '01700000002',
+      packageName: '50 Mbps',
+      netBill: 8000,
+      balance: -8000,
+      expDate: '2026-11-27',
+      status: 'Expired',
+      updatedAt: '2026-11-28T00:00:00Z',
+    },
+  ];
+  const dash = calculateDashboardMetrics(customers, [], REF_DATE);
+  assert.equal(dash.totalNetBill, 20000);
+  assert.equal(dash.myRevenue, 10000);
+  assert.equal(dash.receivedGrossMoney, 12000);
+  assert.equal(dash.receivedMoney, 6000);
+  assert.equal(dash.totalDue, 8000);
+
+  // When full 20,000 net bill is received (extended expiry), merged revenue/receivedMoney is exactly 10,000 (50%)
+  const allPaidDash = calculateDashboardMetrics(
+    customers.map((c) => ({ ...c, balance: 0, expDate: '2026-12-28', status: 'Active' })),
+    [],
+    REF_DATE
+  );
+  assert.equal(allPaidDash.totalNetBill, 20000);
+  assert.equal(allPaidDash.receivedGrossMoney, 20000);
+  assert.equal(allPaidDash.receivedMoney, 10000);
+  assert.equal(allPaidDash.totalDue, 0);
+});
+
+test('balance 0 shows as Paid until expiry date, while negative balance (-525) shows as Due', () => {
+  const paidBeforeExpiry: Customer = {
+    id: 'p1',
+    custId: '15050',
+    name: 'Active Paid',
+    mobile: '01700000050',
+    packageName: '50 Mbps',
+    netBill: 525,
+    balance: 0,
+    expDate: '2026-12-10',
+    status: 'Active',
+    updatedAt: '2026-11-28T00:00:00Z',
+  };
+  const paidOnExpiryDay: Customer = {
+    ...paidBeforeExpiry,
+    id: 'p2',
+    custId: '15051',
+    expDate: REF_DATE,
+  };
+  const expiredZeroBalance: Customer = {
+    ...paidBeforeExpiry,
+    id: 'p3',
+    custId: '15052',
+    expDate: '2026-11-27',
+  };
+  const dueNegativeBalance: Customer = {
+    ...paidBeforeExpiry,
+    id: 'p4',
+    custId: '15053',
+    balance: -525,
+    expDate: '2026-12-10',
+  };
+
+  assert.equal(isCustomerPaid(paidBeforeExpiry, REF_DATE), true);
+  assert.equal(getCustomerDueAmount(paidBeforeExpiry), 0);
+
+  assert.equal(isCustomerPaid(paidOnExpiryDay, REF_DATE), true);
+  assert.equal(getCustomerDueAmount(paidOnExpiryDay), 0);
+
+  // Once expiry passes, balance 0 is no longer counted as Paid
+  assert.equal(isCustomerPaid(expiredZeroBalance, REF_DATE), false);
+  assert.equal(getCustomerDueAmount(expiredZeroBalance), 0);
+
+  // Negative balance (-525) is strictly Due, never Paid
+  assert.equal(isCustomerPaid(dueNegativeBalance, REF_DATE), false);
+  assert.equal(getCustomerDueAmount(dueNegativeBalance), 525);
+
+  const paidMetrics = calculatePaidMetrics(
+    [paidBeforeExpiry, paidOnExpiryDay, expiredZeroBalance, dueNegativeBalance],
+    [],
+    REF_DATE
+  );
+  assert.equal(paidMetrics.paidCustomersCount, 2);
+  assert.equal(paidMetrics.paidBillsTotal, 1050);
+});
+
+test('getPaymentAgoLabel formats Bengali payment-age status (e.g. paid 27 Nov, updated 30 Nov => ৩ দিন আগে)', () => {
+  const threeDaysAgo = getPaymentAgoLabel('2026-11-27', '2026-11-30');
+  assert.ok(threeDaysAgo);
+  assert.equal(threeDaysAgo.daysAgo, 3);
+  assert.equal(threeDaysAgo.bengali, 'পেমেন্ট করেছে ৩ দিন আগে');
+  assert.equal(threeDaysAgo.short, 'Paid 3d ago');
+  assert.equal(threeDaysAgo.dateFormatted, '27 November 2026');
+
+  const today = getPaymentAgoLabel('2026-11-30', '2026-11-30');
+  assert.ok(today);
+  assert.equal(today.daysAgo, 0);
+  assert.equal(today.bengali, 'আজ পেমেন্ট করেছে');
+
+  const yesterday = getPaymentAgoLabel('2026-11-29', '2026-11-30');
+  assert.ok(yesterday);
+  assert.equal(yesterday.daysAgo, 1);
+  assert.equal(yesterday.bengali, 'পেমেন্ট করেছে ১ দিন আগে');
+
+  assert.equal(getPaymentAgoLabel(undefined, '2026-11-30'), null);
+  assert.equal(subtractCalendarMonths('2026-12-27', 1), '2026-11-27');
+  assert.equal(subtractCalendarMonths('2026-03-31', 1), '2026-02-28');
+});
