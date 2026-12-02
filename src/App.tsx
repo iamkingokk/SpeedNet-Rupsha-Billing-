@@ -38,7 +38,6 @@ export default function App() {
 
   const [authLoading, setAuthLoading] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
-  const [adminMobileHint, setAdminMobileHint] = useState('01986068012');
   const [employee, setEmployee] = useState<EmployeePublic | null>(null);
 
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -84,7 +83,6 @@ export default function App() {
     try {
       const status = await api.getAuthStatus();
       setNeedsSetup(status.needsSetup);
-      setAdminMobileHint(status.adminMobileHint);
     } catch {
       setNeedsSetup(false);
     } finally {
@@ -261,7 +259,6 @@ export default function App() {
     return (
       <LoginPage
         needsSetup={needsSetup}
-        adminMobileHint={adminMobileHint}
         darkMode={darkMode}
         onToggleTheme={() => setDarkMode((d) => !d)}
         onAuthSuccess={handleAuthSuccess}

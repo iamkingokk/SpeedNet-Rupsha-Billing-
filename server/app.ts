@@ -116,9 +116,8 @@ function toPublicEmployee(emp: StoredEmployee): EmployeePublic {
 }
 
 function createInitialDatabase(): PortalDatabase {
-  const today = getLocalISODate();
-  const { customers, receipts } = createSeedData(today);
-  const defaultAdminMobile = normalizeMobile(process.env.ADMIN_MOBILE || '01986068012');
+  const { customers, receipts } = createSeedData();
+  const defaultAdminMobile = normalizeMobile(process.env.ADMIN_MOBILE || '');
 
   const envAdminPin = normalizePin(process.env.ADMIN_PIN || '');
   const adminCreds = envAdminPin ? hashPin(envAdminPin) : { salt: '', hash: '' };
@@ -604,16 +603,14 @@ export function createApiApp(): express.Express {
     });
   });
 
-  // Auth status (public) — hydrates from Google Sheet first so serverless cold starts see claimed admin
+  // Auth status (public) — hydrates from Google Sheet first; never exposes private mobile numbers
   app.get('/api/auth/status', async (_req, res, next) => {
     try {
       await ensureHydrated({ pushIfEmpty: false });
-      const admin = db.employees.find((e) => e.id === 'emp-admin') || db.employees[0];
       const envActive = isEnvAdminOverrideActive();
       const needsSetup = !envActive && !db.adminClaimed;
       res.json({
         needsSetup,
-        adminMobileHint: admin?.mobile || '01986068012',
         sheetsConnected: isSheetsDatabaseConfigured(db.appsScriptUrl),
       });
     } catch (err) {

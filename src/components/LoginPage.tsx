@@ -1,12 +1,11 @@
 import { Eye, EyeOff, KeyRound, Moon, Phone, ShieldCheck, Sun, User, Wifi } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { api, setAuthToken } from '../api/client';
 import type { EmployeePublic } from '../types/portal';
-import { fromBengaliDigits, HELPLINE_NUMBER, normalizeBdMobile } from '../utils/billing';
+import { fromBengaliDigits, normalizeBdMobile } from '../utils/billing';
 
 interface LoginPageProps {
   needsSetup: boolean;
-  adminMobileHint: string;
   darkMode: boolean;
   onToggleTheme: () => void;
   onAuthSuccess: (employee: EmployeePublic) => void;
@@ -14,23 +13,16 @@ interface LoginPageProps {
 
 export function LoginPage({
   needsSetup,
-  adminMobileHint,
   darkMode,
   onToggleTheme,
   onAuthSuccess,
 }: LoginPageProps) {
-  const [name, setName] = useState('আব্দুল কাদের (Admin)');
-  const [mobile, setMobile] = useState(adminMobileHint || '01986068012');
+  const [name, setName] = useState('');
+  const [mobile, setMobile] = useState('');
   const [pin, setPin] = useState('');
   const [showPin, setShowPin] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (adminMobileHint) {
-      setMobile(adminMobileHint);
-    }
-  }, [adminMobileHint]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -39,7 +31,7 @@ export function LoginPage({
     const cleanedPin = fromBengaliDigits(pin).trim();
 
     if (cleanedMobile.length < 10) {
-      setError('সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন (যেমন: 01986068012)।');
+      setError('সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন।');
       return;
     }
     if (needsSetup && cleanedPin.length < 4) {
@@ -127,7 +119,7 @@ export function LoginPage({
                     onChange={(e) => setName(e.target.value)}
                     required
                     className="glass-input w-full rounded-xl pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-white"
-                    placeholder="আব্দুল কাদের (Admin)"
+                    placeholder="আপনার নাম লিখুন"
                   />
                 </div>
               </div>
@@ -146,23 +138,15 @@ export function LoginPage({
                   id="login-mobile"
                   type="tel"
                   inputMode="tel"
+                  autoFocus
                   autoComplete="tel"
                   value={mobile}
                   onChange={(e) => setMobile(e.target.value)}
                   required
                   className="glass-input w-full rounded-xl pl-10 pr-4 py-2.5 text-sm font-mono-num text-slate-900 dark:text-white"
-                  placeholder="01986068012"
+                  placeholder="01XXXXXXXXX"
                 />
               </div>
-              {!needsSetup && adminMobileHint && (
-                <button
-                  type="button"
-                  onClick={() => setMobile(adminMobileHint)}
-                  className="mt-1.5 text-xs text-emerald-700 dark:text-emerald-400 hover:underline font-medium"
-                >
-                  Use Admin Mobile: <span className="font-mono-num">{adminMobileHint}</span>
-                </button>
-              )}
             </div>
 
             <div>
@@ -177,14 +161,13 @@ export function LoginPage({
                 <input
                   id="login-pin"
                   type={showPin ? 'text' : 'password'}
-                  autoFocus
                   autoComplete={needsSetup ? 'new-password' : 'current-password'}
                   value={pin}
                   onChange={(e) => setPin(e.target.value)}
                   required
                   minLength={needsSetup ? 4 : 1}
                   className="glass-input w-full rounded-xl pl-10 pr-11 py-2.5 text-sm font-mono-num text-slate-900 dark:text-white"
-                  placeholder={needsSetup ? 'Set 4+ digit PIN (e.g. 1234)' : 'Enter your PIN'}
+                  placeholder={needsSetup ? 'Set 4+ digit PIN' : 'Enter your PIN'}
                 />
                 <button
                   type="button"
@@ -220,9 +203,8 @@ export function LoginPage({
             </button>
           </form>
 
-          <div className="mt-6 pt-4 border-t border-slate-200/70 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+          <div className="mt-6 pt-4 border-t border-slate-200/70 dark:border-slate-800 flex items-center justify-center text-xs text-slate-500 dark:text-slate-400">
             <span>Role-based section access</span>
-            <span className="font-mono-num">Helpline: {HELPLINE_NUMBER}</span>
           </div>
         </div>
       </main>
