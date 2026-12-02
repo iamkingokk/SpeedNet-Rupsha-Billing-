@@ -1,5 +1,5 @@
 import type { Customer, EmployeeRole, PaymentReceipt, SectionPermissions } from '../src/types/portal';
-import { addDaysToISO, getLocalISODate } from '../src/utils/billing';
+import { addDaysToISO, getLocalISODate } from '../src/utils/billing.js';
 
 export interface StoredEmployee {
   id: string;

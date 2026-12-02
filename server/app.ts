@@ -8,7 +8,7 @@ import {
   ROLE_PERMISSION_PRESETS,
   type PortalDatabase,
   type StoredEmployee,
-} from './seedData';
+} from './seedData.js';
 import {
   DEFAULT_DISCORD_SEND_HOUR,
   DEFAULT_DISCORD_SEND_MINUTE,
@@ -28,12 +28,12 @@ import {
   shouldRunScheduledDiscordReminder,
   shouldRunScheduledExpiredDiscordReminder,
   validateDiscordWebhookUrl,
-} from './discordReminder';
+} from './discordReminder.js';
 import {
   createSessionToken,
   revokeSessionToken,
   verifySessionToken,
-} from './session';
+} from './session.js';
 import {
   fetchDatabaseFromSheets,
   getConfiguredAppsScriptUrl,
@@ -42,7 +42,7 @@ import {
   pushDatabaseToSheets,
   readAppsScriptTemplate,
   validateAppsScriptUrl,
-} from './sheetsStorage';
+} from './sheetsStorage.js';
 import type {
   Customer,
   EmployeePublic,
@@ -58,11 +58,11 @@ import {
   generateInvoiceNo,
   getLocalISODate,
   normalizeBdMobile,
-} from '../src/utils/billing';
-import { inferPaymentDateFromUpload, mergeUploadedCustomers } from '../src/utils/spreadsheet';
+} from '../src/utils/billing.js';
+import { inferPaymentDateFromUpload, mergeUploadedCustomers } from '../src/utils/uploadMerge.js';
 
 export const IS_SERVERLESS = Boolean(
-  process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME
+  process.env.VERCEL || process.env.VERCEL_ENV || process.env.AWS_LAMBDA_FUNCTION_NAME
 );
 
 const DATA_DIR = IS_SERVERLESS
@@ -89,12 +89,18 @@ function hashPin(pin: string, salt?: string): { salt: string; hash: string } {
   return { salt: actualSalt, hash };
 }
 
-function verifyPin(pin: string, salt: string, expectedHash: string): boolean {
-  if (!salt || !expectedHash) return false;
-  const computed = crypto.scryptSync(pin, salt, 32);
-  const expected = Buffer.from(expectedHash, 'hex');
-  if (computed.length !== expected.length) return false;
-  return crypto.timingSafeEqual(computed, expected);
+function verifyPin(pin: string, salt: unknown, expectedHash: unknown): boolean {
+  const saltStr = String(salt ?? '').trim();
+  const hashStr = String(expectedHash ?? '').trim();
+  if (!saltStr || !hashStr) return false;
+  try {
+    const computed = crypto.scryptSync(pin, saltStr, 32);
+    const expected = Buffer.from(hashStr, 'hex');
+    if (computed.length !== expected.length) return false;
+    return crypto.timingSafeEqual(computed, expected);
+  } catch {
+    return false;
+  }
 }
 
 function toPublicEmployee(emp: StoredEmployee): EmployeePublic {
@@ -376,19 +382,23 @@ async function requireAuth(
   res: Response,
   next: NextFunction
 ): Promise<void> {
-  await ensureHydrated();
-  let emp = getAuthenticatedEmployee(req);
-  if (!emp && isSheetsDatabaseConfigured(db.appsScriptUrl)) {
-    // Re-check once against live Google Sheet in case employee was added on another instance
-    await ensureHydrated({ force: true, pushIfEmpty: false });
-    emp = getAuthenticatedEmployee(req);
+  try {
+    await ensureHydrated();
+    let emp = getAuthenticatedEmployee(req);
+    if (!emp && isSheetsDatabaseConfigured(db.appsScriptUrl)) {
+      // Re-check once against live Google Sheet in case employee was added on another instance
+      await ensureHydrated({ force: true, pushIfEmpty: false });
+      emp = getAuthenticatedEmployee(req);
+    }
+    if (!emp) {
+      res.status(401).json({ error: 'Authentication required. Please log in.' });
+      return;
+    }
+    req.employee = emp;
+    next();
+  } catch (err) {
+    next(err);
   }
-  if (!emp) {
-    res.status(401).json({ error: 'Authentication required. Please log in.' });
-    return;
-  }
-  req.employee = emp;
-  next();
 }
 
 function requirePermission(section: NavSection) {
@@ -586,126 +596,146 @@ export function createApiApp(): express.Express {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
 
-  // Auth status (public) — hydrates from Google Sheet first so serverless cold starts see claimed admin
-  app.get('/api/auth/status', async (_req, res) => {
-    await ensureHydrated({ pushIfEmpty: false });
-    const admin = db.employees.find((e) => e.id === 'emp-admin') || db.employees[0];
-    const envActive = isEnvAdminOverrideActive();
-    const needsSetup = !envActive && !db.adminClaimed;
+  app.get('/api/health', (_req, res) => {
     res.json({
-      needsSetup,
-      adminMobileHint: admin?.mobile || '01986068012',
-      sheetsConnected: isSheetsDatabaseConfigured(db.appsScriptUrl),
+      ok: true,
+      runtime: IS_SERVERLESS ? 'serverless' : 'node',
+      sheetsConfigured: isSheetsDatabaseConfigured(db.appsScriptUrl),
     });
   });
 
-  // One-time first-run admin claim setup (locks permanently once claimed or when ADMIN_PIN env is set)
-  app.post('/api/auth/setup', async (req, res) => {
-    await ensureHydrated({ force: true, pushIfEmpty: false });
-
-    if (isEnvAdminOverrideActive() || db.adminClaimed) {
-      res.status(409).json({ error: 'Admin account is already configured. Please log in.' });
-      return;
-    }
-
-    const name = String(req.body?.name ?? 'আব্দুল কাদের (Admin)').trim().slice(0, 80);
-    const mobile = normalizeMobile(String(req.body?.mobile ?? ''));
-    const pin = normalizePin(String(req.body?.pin ?? ''));
-
-    if (mobile.length < 10) {
-      res.status(400).json({ error: 'Please enter a valid employee mobile number (11 digits).' });
-      return;
-    }
-    if (pin.length < 4 || pin.length > 32) {
-      res.status(400).json({ error: 'Admin PIN must be between 4 and 32 characters.' });
-      return;
-    }
-
-    const { salt, hash } = hashPin(pin);
-    const admin = db.employees.find((e) => e.id === 'emp-admin');
-    if (admin) {
-      admin.name = name || admin.name;
-      admin.mobile = mobile;
-      admin.pinSalt = salt;
-      admin.pinHash = hash;
-      admin.active = true;
-      admin.permissions = { ...ROLE_PERMISSION_PRESETS.Admin };
-    } else {
-      db.employees.unshift({
-        id: 'emp-admin',
-        name: name || 'আব্দুল কাদের (Admin)',
-        mobile,
-        role: 'Admin',
-        active: true,
-        permissions: { ...ROLE_PERMISSION_PRESETS.Admin },
-        pinSalt: salt,
-        pinHash: hash,
-        createdAt: new Date().toISOString(),
+  // Auth status (public) — hydrates from Google Sheet first so serverless cold starts see claimed admin
+  app.get('/api/auth/status', async (_req, res, next) => {
+    try {
+      await ensureHydrated({ pushIfEmpty: false });
+      const admin = db.employees.find((e) => e.id === 'emp-admin') || db.employees[0];
+      const envActive = isEnvAdminOverrideActive();
+      const needsSetup = !envActive && !db.adminClaimed;
+      res.json({
+        needsSetup,
+        adminMobileHint: admin?.mobile || '01986068012',
+        sheetsConnected: isSheetsDatabaseConfigured(db.appsScriptUrl),
       });
+    } catch (err) {
+      next(err);
     }
+  });
 
-    db.adminClaimed = true;
-    await persistDatabase(db);
+  // One-time first-run admin claim setup (locks permanently once claimed or when ADMIN_PIN env is set)
+  app.post('/api/auth/setup', async (req, res, next) => {
+    try {
+      await ensureHydrated({ force: true, pushIfEmpty: false });
 
-    const target = db.employees.find((e) => e.id === 'emp-admin')!;
-    const token = createSessionToken(target.id);
-    res.json({ token, employee: toPublicEmployee(target) });
+      if (isEnvAdminOverrideActive() || db.adminClaimed) {
+        res.status(409).json({ error: 'Admin account is already configured. Please log in.' });
+        return;
+      }
+
+      const name = String(req.body?.name ?? 'আব্দুল কাদের (Admin)').trim().slice(0, 80);
+      const mobile = normalizeMobile(String(req.body?.mobile ?? ''));
+      const pin = normalizePin(String(req.body?.pin ?? ''));
+
+      if (mobile.length < 10) {
+        res.status(400).json({ error: 'Please enter a valid employee mobile number (11 digits).' });
+        return;
+      }
+      if (pin.length < 4 || pin.length > 32) {
+        res.status(400).json({ error: 'Admin PIN must be between 4 and 32 characters.' });
+        return;
+      }
+
+      const { salt, hash } = hashPin(pin);
+      const admin = db.employees.find((e) => e.id === 'emp-admin');
+      if (admin) {
+        admin.name = name || admin.name;
+        admin.mobile = mobile;
+        admin.pinSalt = salt;
+        admin.pinHash = hash;
+        admin.active = true;
+        admin.permissions = { ...ROLE_PERMISSION_PRESETS.Admin };
+      } else {
+        db.employees.unshift({
+          id: 'emp-admin',
+          name: name || 'আব্দুল কাদের (Admin)',
+          mobile,
+          role: 'Admin',
+          active: true,
+          permissions: { ...ROLE_PERMISSION_PRESETS.Admin },
+          pinSalt: salt,
+          pinHash: hash,
+          createdAt: new Date().toISOString(),
+        });
+      }
+
+      db.adminClaimed = true;
+      await persistDatabase(db);
+
+      const target = db.employees.find((e) => e.id === 'emp-admin')!;
+      const token = createSessionToken(target.id);
+      res.json({ token, employee: toPublicEmployee(target) });
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Employee mobile number + PIN login
-  app.post('/api/auth/login', async (req, res) => {
-    await ensureHydrated({ pushIfEmpty: false });
+  app.post('/api/auth/login', async (req, res, next) => {
+    try {
+      await ensureHydrated({ pushIfEmpty: false });
 
-    const mobile = normalizeMobile(String(req.body?.mobile ?? ''));
-    const pin = normalizePin(String(req.body?.pin ?? ''));
+      const mobile = normalizeMobile(String(req.body?.mobile ?? ''));
+      const pin = normalizePin(String(req.body?.pin ?? ''));
 
-    if (!mobile || !pin) {
-      res.status(400).json({ error: 'মোবাইল নম্বর এবং পিন (PIN) উভয়ই প্রয়োজন।' });
-      return;
-    }
-
-    const checkCredentials = (): { emp: StoredEmployee | null; valid: boolean } => {
-      const candidate = db.employees.find((e) => normalizeMobile(e.mobile) === mobile);
-      if (!candidate || !candidate.active) {
-        return { emp: null, valid: false };
+      if (!mobile || !pin) {
+        res.status(400).json({ error: 'মোবাইল নম্বর এবং পিন (PIN) উভয়ই প্রয়োজন।' });
+        return;
       }
 
-      const envAdminPin = normalizePin(process.env.ADMIN_PIN || '');
-      let valid = false;
-      if (candidate.id === 'emp-admin' && envAdminPin) {
-        const a = crypto.createHash('sha256').update(pin).digest();
-        const b = crypto.createHash('sha256').update(envAdminPin).digest();
-        valid = crypto.timingSafeEqual(a, b);
-      } else {
-        valid = verifyPin(pin, candidate.pinSalt, candidate.pinHash);
+      const checkCredentials = (): { emp: StoredEmployee | null; valid: boolean } => {
+        const candidate = db.employees.find((e) => normalizeMobile(e.mobile) === mobile);
+        if (!candidate || !candidate.active) {
+          return { emp: null, valid: false };
+        }
+
+        const envAdminPin = normalizePin(process.env.ADMIN_PIN || '');
+        let valid = false;
+        if (candidate.id === 'emp-admin' && envAdminPin) {
+          const a = crypto.createHash('sha256').update(pin).digest();
+          const b = crypto.createHash('sha256').update(envAdminPin).digest();
+          valid = crypto.timingSafeEqual(a, b);
+        } else {
+          valid = verifyPin(pin, candidate.pinSalt, candidate.pinHash);
+        }
+        return { emp: candidate, valid };
+      };
+
+      let result = checkCredentials();
+      if ((!result.emp || !result.valid) && isSheetsDatabaseConfigured(db.appsScriptUrl)) {
+        // Force-refresh from Google Sheets once before rejecting login (handles fresh Sheet updates)
+        await ensureHydrated({ force: true, pushIfEmpty: false });
+        result = checkCredentials();
       }
-      return { emp: candidate, valid };
-    };
 
-    let result = checkCredentials();
-    if ((!result.emp || !result.valid) && isSheetsDatabaseConfigured(db.appsScriptUrl)) {
-      // Force-refresh from Google Sheets once before rejecting login (handles fresh Sheet updates)
-      await ensureHydrated({ force: true, pushIfEmpty: false });
-      result = checkCredentials();
+      if (!result.emp) {
+        res.status(401).json({
+          error:
+            'এই মোবাইল নম্বরটি রেজিস্টার্ড নয় বা অ্যাকাউন্টটি নিষ্ক্রিয়। (Unregistered or inactive mobile number)',
+        });
+        return;
+      }
+
+      if (!result.valid) {
+        res.status(401).json({
+          error: 'ভুল পিন (PIN) দিয়েছেন। সঠিক পিন দিয়ে আবার চেষ্টা করুন। (Incorrect PIN)',
+        });
+        return;
+      }
+
+      const token = createSessionToken(result.emp.id);
+      res.json({ token, employee: toPublicEmployee(result.emp) });
+    } catch (err) {
+      next(err);
     }
-
-    if (!result.emp) {
-      res.status(401).json({
-        error:
-          'এই মোবাইল নম্বরটি রেজিস্টার্ড নয় বা অ্যাকাউন্টটি নিষ্ক্রিয়। (Unregistered or inactive mobile number)',
-      });
-      return;
-    }
-
-    if (!result.valid) {
-      res.status(401).json({
-        error: 'ভুল পিন (PIN) দিয়েছেন। সঠিক পিন দিয়ে আবার চেষ্টা করুন। (Incorrect PIN)',
-      });
-      return;
-    }
-
-    const token = createSessionToken(result.emp.id);
-    res.json({ token, employee: toPublicEmployee(result.emp) });
   });
 
   app.post('/api/auth/logout', (req, res) => {
@@ -1819,6 +1849,14 @@ export function createApiApp(): express.Express {
       res.json({ ok: true });
     }
   );
+
+  // Express JSON error fallback so serverless routes never return opaque blank 500 HTML
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[API Error]', err);
+    if (res.headersSent) return;
+    const message = err instanceof Error ? err.message : 'Internal server error';
+    res.status(500).json({ error: `সার্ভার ত্রুটি: ${message}` });
+  });
 
   return app;
 }

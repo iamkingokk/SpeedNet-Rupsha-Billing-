@@ -6,7 +6,7 @@ import {
   createApiApp,
   hydrateFromSheets,
   runScheduledDiscordCheck,
-} from './server/app';
+} from './server/app.js';
 
 const PORT = Number(process.env.PORT) || 3000;
 

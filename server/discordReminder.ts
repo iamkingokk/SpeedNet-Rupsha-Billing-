@@ -9,7 +9,7 @@ import {
   HELPLINE_NUMBER,
   MERCHANT_NUMBER,
   toBengaliDigits,
-} from '../src/utils/billing';
+} from '../src/utils/billing.js';
 import type { DiscordWebhookConfig } from './seedData';
 
 const ALLOWED_DISCORD_HOSTS = new Set([
