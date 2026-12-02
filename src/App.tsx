@@ -38,6 +38,7 @@ export default function App() {
 
   const [authLoading, setAuthLoading] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
+  const [sheetsWarning, setSheetsWarning] = useState<string | null>(null);
   const [employee, setEmployee] = useState<EmployeePublic | null>(null);
 
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -83,6 +84,7 @@ export default function App() {
     try {
       const status = await api.getAuthStatus();
       setNeedsSetup(status.needsSetup);
+      setSheetsWarning(status.sheetsWarning || null);
     } catch {
       setNeedsSetup(false);
     } finally {
@@ -259,6 +261,7 @@ export default function App() {
     return (
       <LoginPage
         needsSetup={needsSetup}
+        sheetsWarning={sheetsWarning}
         darkMode={darkMode}
         onToggleTheme={() => setDarkMode((d) => !d)}
         onAuthSuccess={handleAuthSuccess}

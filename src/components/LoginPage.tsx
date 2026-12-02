@@ -6,6 +6,7 @@ import { fromBengaliDigits, normalizeBdMobile } from '../utils/billing';
 
 interface LoginPageProps {
   needsSetup: boolean;
+  sheetsWarning?: string | null;
   darkMode: boolean;
   onToggleTheme: () => void;
   onAuthSuccess: (employee: EmployeePublic) => void;
@@ -13,6 +14,7 @@ interface LoginPageProps {
 
 export function LoginPage({
   needsSetup,
+  sheetsWarning,
   darkMode,
   onToggleTheme,
   onAuthSuccess,
@@ -100,6 +102,15 @@ export function LoginPage({
                 : 'আপনার রেজিস্টার্ড কর্মচারী মোবাইল নম্বর ও পিন দিয়ে বিলিং ড্যাশবোর্ডে প্রবেশ করুন।'}
             </p>
           </div>
+
+          {sheetsWarning && (
+            <div
+              role="status"
+              className="mb-4 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs font-medium text-amber-800 dark:text-amber-200 leading-relaxed"
+            >
+              {sheetsWarning}
+            </div>
+          )}
 
           <form onSubmit={handleSubmit} className="space-y-4">
             {needsSetup && (

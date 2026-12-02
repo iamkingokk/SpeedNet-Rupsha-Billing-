@@ -39,7 +39,11 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
 
 export const api = {
   getAuthStatus: () =>
-    apiFetch<{ needsSetup: boolean; sheetsConnected?: boolean }>('/api/auth/status'),
+    apiFetch<{
+      needsSetup: boolean;
+      sheetsConnected?: boolean;
+      sheetsWarning?: string | null;
+    }>('/api/auth/status'),
 
   setupAdmin: (payload: { name: string; mobile: string; pin: string }) =>
     apiFetch<{ token: string; employee: EmployeePublic }>('/api/auth/setup', {

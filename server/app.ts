@@ -248,6 +248,8 @@ let sheetsSyncQueue: Promise<void> = Promise.resolve();
 let hasHydratedFromSheets = false;
 let lastHydratedAt = 0;
 let hydrationInFlight: Promise<boolean> | null = null;
+let lastSheetsReadError: string | null = null;
+let lastSheetsWriteError: string | null = null;
 
 const SERVERLESS_HYDRATE_TTL_MS = 10_000;
 
@@ -256,31 +258,42 @@ const SERVERLESS_HYDRATE_TTL_MS = 10_000;
  * whenever GOOGLE_APPS_SCRIPT_URL is configured.
  * Awaits the Sheets write so serverless invocations (e.g. Vercel) never freeze mid-sync.
  */
-async function persistDatabase(database: PortalDatabase): Promise<void> {
+async function persistDatabase(
+  database: PortalDatabase
+): Promise<{ ok: boolean; error?: string }> {
   saveDatabase(database);
   const activeUrl = database.appsScriptUrl;
-  if (!isSheetsDatabaseConfigured(activeUrl)) return;
+  if (!isSheetsDatabaseConfigured(activeUrl)) {
+    return { ok: true };
+  }
   const snapshot: PortalDatabase = JSON.parse(JSON.stringify(database)) as PortalDatabase;
+  let writeResult: { ok: boolean; error?: string } = { ok: true };
 
   const task = sheetsSyncQueue.then(async () => {
     const res = await pushDatabaseToSheets(snapshot, activeUrl);
     if (!res.ok) {
-      console.warn('[Sheets Sync] Write warning:', res.error);
+      lastSheetsWriteError = res.error || 'Failed to sync to Google Sheets.';
+      writeResult = { ok: false, error: lastSheetsWriteError };
+      console.warn('[Sheets Sync] Write warning:', lastSheetsWriteError);
     } else {
+      lastSheetsWriteError = null;
       lastHydratedAt = Date.now();
+      writeResult = { ok: true };
     }
   });
 
   sheetsSyncQueue = task.catch((err) => {
-    console.warn(
-      '[Sheets Sync] Unexpected error:',
-      err instanceof Error ? err.message : String(err)
-    );
+    const msg = err instanceof Error ? err.message : String(err);
+    lastSheetsWriteError = msg;
+    writeResult = { ok: false, error: msg };
+    console.warn('[Sheets Sync] Unexpected error:', msg);
   });
 
   await task.catch(() => {
-    // Warning already logged above; do not crash response
+    // Error already captured in writeResult & logged above
   });
+
+  return writeResult;
 }
 
 export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
@@ -289,10 +302,12 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
 
   const result = await fetchDatabaseFromSheets(activeUrl);
   if (!result.ok) {
-    console.warn('[Sheets Sync] Read warning:', result.error);
+    lastSheetsReadError = result.error || 'Unable to read from Google Sheets.';
+    console.warn('[Sheets Sync] Read warning:', lastSheetsReadError);
     return false;
   }
 
+  lastSheetsReadError = null;
   hasHydratedFromSheets = true;
   lastHydratedAt = Date.now();
 
@@ -309,8 +324,11 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
     Array.isArray(remote.employees) &&
     remote.employees.length > 0
   ) {
+    const hasConfiguredEmployee = remote.employees.some(
+      (e) => e.active && Boolean(String(e.pinHash || '').trim())
+    );
     db = {
-      adminClaimed: Boolean(remote.adminClaimed),
+      adminClaimed: Boolean(remote.adminClaimed) || hasConfiguredEmployee,
       appsScriptUrl: db.appsScriptUrl,
       discordWebhook: db.discordWebhook,
       discordExpiredWebhook: db.discordExpiredWebhook,
@@ -600,23 +618,46 @@ export function createApiApp(): express.Express {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
 
-  app.get('/api/health', (_req, res) => {
-    res.json({
-      ok: true,
-      runtime: IS_SERVERLESS ? 'serverless' : 'node',
-      sheetsConfigured: isSheetsDatabaseConfigured(db.appsScriptUrl),
-    });
+  app.get('/api/health', async (_req, res, next) => {
+    try {
+      await ensureHydrated({ pushIfEmpty: false });
+      res.json({
+        ok: true,
+        runtime: IS_SERVERLESS ? 'serverless' : 'node',
+        sheetsConfigured: isSheetsDatabaseConfigured(db.appsScriptUrl),
+        adminClaimed: db.adminClaimed,
+        counts: {
+          customers: db.customers.length,
+          employees: db.employees.length,
+        },
+        sheetsError: lastSheetsReadError || lastSheetsWriteError || null,
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Auth status (public) — hydrates from Google Sheet first; never exposes private mobile numbers
   app.get('/api/auth/status', async (_req, res, next) => {
     try {
+      const sheetsConfigured = isSheetsDatabaseConfigured(db.appsScriptUrl);
       await ensureHydrated({ pushIfEmpty: false });
       const envActive = isEnvAdminOverrideActive();
-      const needsSetup = !envActive && !db.adminClaimed;
+      const hasConfiguredEmployee = db.employees.some(
+        (e) => e.active && Boolean(String(e.pinHash || '').trim())
+      );
+      const isClaimed = envActive || db.adminClaimed || hasConfiguredEmployee;
+      // If Sheets is configured on serverless but the initial read failed, do NOT falsely prompt Create Admin Access
+      const readFailedOnSheets = sheetsConfigured && !hasHydratedFromSheets && Boolean(lastSheetsReadError);
+      const needsSetup = !isClaimed && !readFailedOnSheets;
       res.json({
         needsSetup,
-        sheetsConnected: isSheetsDatabaseConfigured(db.appsScriptUrl),
+        sheetsConnected: sheetsConfigured && !readFailedOnSheets,
+        sheetsWarning: readFailedOnSheets
+          ? `Google Sheet থেকে ডেটা লোড করা যায়নি: ${lastSheetsReadError}`
+          : IS_SERVERLESS && !sheetsConfigured
+            ? 'Vercel-এ GOOGLE_APPS_SCRIPT_URL এনভায়রনমেন্ট ভ্যারিয়েবল সেট করা নেই—তাই প্রতিবার রিলোড হলে নতুন সেটআপ দেখাতে পারে।'
+            : null,
       });
     } catch (err) {
       next(err);
@@ -626,7 +667,15 @@ export function createApiApp(): express.Express {
   // One-time first-run admin claim setup (locks permanently once claimed or when ADMIN_PIN env is set)
   app.post('/api/auth/setup', async (req, res, next) => {
     try {
+      const sheetsConfigured = isSheetsDatabaseConfigured(db.appsScriptUrl);
       await ensureHydrated({ force: true, pushIfEmpty: false });
+
+      if (sheetsConfigured && lastSheetsReadError && !hasHydratedFromSheets) {
+        res.status(503).json({
+          error: `Google Sheet-এ কানেক্ট করা যায়নি (${lastSheetsReadError})। Apps Script URL, Secret এবং "Who has access: Anyone" যাচাই করুন।`,
+        });
+        return;
+      }
 
       if (isEnvAdminOverrideActive() || db.adminClaimed) {
         res.status(409).json({ error: 'Admin account is already configured. Please log in.' });
@@ -670,7 +719,13 @@ export function createApiApp(): express.Express {
       }
 
       db.adminClaimed = true;
-      await persistDatabase(db);
+      const syncRes = await persistDatabase(db);
+      if (sheetsConfigured && !syncRes.ok) {
+        res.status(502).json({
+          error: `Google Sheet-এ অ্যাডমিন সেভ করা যায়নি: ${syncRes.error || 'Unknown error'}। Apps Script Deployment ("Who has access: Anyone") ও GOOGLE_APPS_SCRIPT_SECRET যাচাই করুন।`,
+        });
+        return;
+      }
 
       const target = db.employees.find((e) => e.id === 'emp-admin')!;
       const token = createSessionToken(target.id);

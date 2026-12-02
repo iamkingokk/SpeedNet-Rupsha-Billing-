@@ -49,10 +49,21 @@ export function validateAppsScriptRedirectUrl(rawUrl: string, base: URL): URL | 
   }
 }
 
+function stripOuterQuotes(value: string): string {
+  const trimmed = String(value || '').trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 export function getConfiguredAppsScriptUrl(overrideUrl?: string): URL | null {
-  const portalUrl = validateAppsScriptUrl(overrideUrl || '');
+  const portalUrl = validateAppsScriptUrl(stripOuterQuotes(overrideUrl || ''));
   if (portalUrl) return portalUrl;
-  return validateAppsScriptUrl(process.env.GOOGLE_APPS_SCRIPT_URL || '');
+  return validateAppsScriptUrl(stripOuterQuotes(process.env.GOOGLE_APPS_SCRIPT_URL || ''));
 }
 
 export function isSheetsDatabaseConfigured(overrideUrl?: string): boolean {
@@ -60,11 +71,11 @@ export function isSheetsDatabaseConfigured(overrideUrl?: string): boolean {
 }
 
 export function hasAppsScriptSecretConfigured(): boolean {
-  return Boolean((process.env.GOOGLE_APPS_SCRIPT_SECRET || '').trim());
+  return Boolean(stripOuterQuotes(process.env.GOOGLE_APPS_SCRIPT_SECRET || ''));
 }
 
 function getAppsScriptSecret(): string {
-  return (process.env.GOOGLE_APPS_SCRIPT_SECRET || '').trim();
+  return stripOuterQuotes(process.env.GOOGLE_APPS_SCRIPT_SECRET || '');
 }
 
 /**
@@ -155,7 +166,7 @@ export async function fetchDatabaseFromSheets(overrideUrl?: string): Promise<She
         action: 'readAll',
         secret: getAppsScriptSecret(),
       },
-      12000
+      18000
     );
 
     if (!res.ok) {
