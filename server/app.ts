@@ -31,6 +31,7 @@ import {
 } from './discordReminder.js';
 import {
   createSessionToken,
+  hasStableSessionKey,
   revokeSessionToken,
   verifySessionToken,
 } from './session.js';
@@ -390,7 +391,11 @@ async function requireAuth(
       emp = getAuthenticatedEmployee(req);
     }
     if (!emp) {
-      res.status(401).json({ error: 'Authentication required. Please log in.' });
+      const errorMsg =
+        IS_SERVERLESS && !hasStableSessionKey()
+          ? 'সেশন বিচ্ছিন্ন হয়েছে। Vercel-এ স্থায়ী লগইন ও Google Sheet কানেকশনের জন্য Vercel Project Settings -> Environment Variables-এ GOOGLE_APPS_SCRIPT_URL যোগ করে Redeploy করুন।'
+          : 'Authentication required. Please log in.';
+      res.status(401).json({ error: errorMsg });
       return;
     }
     req.employee = emp;
@@ -802,6 +807,7 @@ export function createApiApp(): express.Express {
       url: db.appsScriptUrl || (source === 'env' ? resolved?.toString() || '' : ''),
       source,
       hasSecret: hasAppsScriptSecretConfigured(),
+      isServerless: IS_SERVERLESS,
       counts: {
         customers: db.customers.length,
         receipts: db.receipts.length,
@@ -815,48 +821,31 @@ export function createApiApp(): express.Express {
     '/api/apps-script/config',
     requireAuth,
     requirePermission('appsScript'),
-    async (req, res) => {
-      const rawUrl = String(req.body?.url ?? '').trim();
-      const validated = validateAppsScriptUrl(rawUrl);
-      if (!validated) {
-        res.status(400).json({
-          error:
-            'সঠিক Google Apps Script Web App URL দিন। URL-টি অবশ্যই https://script.google.com/macros/s/.../exec ফরম্যাটে হতে হবে।',
-        });
-        return;
-      }
+    async (req, res, next) => {
+      try {
+        const rawUrl = String(req.body?.url ?? '').trim();
+        const validated = validateAppsScriptUrl(rawUrl);
+        if (!validated) {
+          res.status(400).json({
+            error:
+              'সঠিক Google Apps Script Web App URL দিন। URL-টি অবশ্যই https://script.google.com/macros/s/.../exec ফরম্যাটে হতে হবে।',
+          });
+          return;
+        }
 
-      const normalizedUrl = validated.toString();
-      db.appsScriptUrl = normalizedUrl;
-      saveDatabase(db);
+        const normalizedUrl = validated.toString();
+        db.appsScriptUrl = normalizedUrl;
+        saveDatabase(db);
 
-      // Immediately verify live connectivity and initialize empty Google Sheet with current data
-      const probe = await fetchDatabaseFromSheets(normalizedUrl);
-      if (!probe.ok) {
-        res.json({
-          ok: true,
-          connected: false,
-          url: normalizedUrl,
-          source: 'portal',
-          message: `URL সেভ হয়েছে, কিন্তু Google Sheet-এ কানেক্ট করা যায়নি: ${probe.error}`,
-          counts: {
-            customers: db.customers.length,
-            receipts: db.receipts.length,
-            employees: db.employees.length,
-          },
-        });
-        return;
-      }
-
-      if (probe.empty) {
-        const initPush = await pushDatabaseToSheets(db, normalizedUrl);
-        if (!initPush.ok) {
+        // Immediately verify live connectivity and initialize empty Google Sheet with current data
+        const probe = await fetchDatabaseFromSheets(normalizedUrl);
+        if (!probe.ok) {
           res.json({
             ok: true,
             connected: false,
             url: normalizedUrl,
             source: 'portal',
-            message: `URL সেভ হয়েছে, তবে প্রথম সিঙ্ক ব্যর্থ হয়েছে: ${initPush.error}`,
+            message: `URL সেভ হয়েছে, কিন্তু Google Sheet-এ কানেক্ট করা যায়নি: ${probe.error}`,
             counts: {
               customers: db.customers.length,
               receipts: db.receipts.length,
@@ -865,37 +854,72 @@ export function createApiApp(): express.Express {
           });
           return;
         }
+
+        if (probe.empty) {
+          const initPush = await pushDatabaseToSheets(db, normalizedUrl);
+          if (!initPush.ok) {
+            res.json({
+              ok: true,
+              connected: false,
+              url: normalizedUrl,
+              source: 'portal',
+              message: `URL সেভ হয়েছে, তবে প্রথম সিঙ্ক ব্যর্থ হয়েছে: ${initPush.error}`,
+              counts: {
+                customers: db.customers.length,
+                receipts: db.receipts.length,
+                employees: db.employees.length,
+              },
+            });
+            return;
+          }
+          res.json({
+            ok: true,
+            connected: true,
+            url: normalizedUrl,
+            source: 'portal',
+            syncedAt: initPush.syncedAt || new Date().toISOString(),
+            message:
+              'Google Apps Script URL সফলভাবে কানেক্ট হয়েছে এবং আপনার Google Sheet-এ সব ডাটা স্বয়ংক্রিয়ভাবে সিঙ্ক হয়েছে!',
+            counts: {
+              customers: db.customers.length,
+              receipts: db.receipts.length,
+              employees: db.employees.length,
+            },
+          });
+          return;
+        }
+
+        // Hydrate live customers, receipts & employees from existing Google Sheet immediately
+        if (probe.database && Array.isArray(probe.database.customers)) {
+          db.customers = probe.database.customers;
+          db.receipts = Array.isArray(probe.database.receipts) ? probe.database.receipts : [];
+          if (Array.isArray(probe.database.employees) && probe.database.employees.length > 0) {
+            db.employees = probe.database.employees;
+            db.adminClaimed = Boolean(probe.database.adminClaimed);
+            syncEnvAdminOverrides(db);
+          }
+          hasHydratedFromSheets = true;
+          lastHydratedAt = Date.now();
+          saveDatabase(db);
+        }
+
         res.json({
           ok: true,
           connected: true,
           url: normalizedUrl,
           source: 'portal',
-          syncedAt: initPush.syncedAt || new Date().toISOString(),
+          syncedAt: new Date().toISOString(),
           message:
-            'Google Apps Script URL সফলভাবে কানেক্ট হয়েছে এবং আপনার Google Sheet-এ সব ডাটা স্বয়ংক্রিয়ভাবে সিঙ্ক হয়েছে!',
+            'Google Apps Script URL সফলভাবে কানেক্ট হয়েছে এবং আপনার Google Sheet থেকে সব ডাটা লোড হয়েছে!',
           counts: {
             customers: db.customers.length,
             receipts: db.receipts.length,
             employees: db.employees.length,
           },
         });
-        return;
+      } catch (err) {
+        next(err);
       }
-
-      res.json({
-        ok: true,
-        connected: true,
-        url: normalizedUrl,
-        source: 'portal',
-        syncedAt: new Date().toISOString(),
-        message:
-          'Google Apps Script URL সফলভাবে কানেক্ট ও ভেরিফাই হয়েছে! এখন সব পরিবর্তন স্বয়ংক্রিয়ভাবে Google Sheet-এ সিঙ্ক হবে।',
-        counts: {
-          customers: db.customers.length,
-          receipts: db.receipts.length,
-          employees: db.employees.length,
-        },
-      });
     }
   );
 

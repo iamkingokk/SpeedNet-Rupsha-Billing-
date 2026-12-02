@@ -85,6 +85,7 @@ export function AppsScriptView({
   const [loadingCode, setLoadingCode] = useState(true);
   const [configured, setConfigured] = useState<boolean>(false);
   const [source, setSource] = useState<'portal' | 'env' | 'none'>('none');
+  const [isServerless, setIsServerless] = useState<boolean>(false);
   const [urlInput, setUrlInput] = useState<string>('');
   const [savedUrl, setSavedUrl] = useState<string>('');
   const [savingUrl, setSavingUrl] = useState(false);
@@ -109,6 +110,7 @@ export function AppsScriptView({
         setCode(tpl.code);
         setConfigured(status.configured);
         setSource(status.source);
+        setIsServerless(Boolean(status.isServerless));
         setSavedUrl(status.url || '');
         setUrlInput(status.url || '');
       } catch (err) {
@@ -296,6 +298,23 @@ export function AppsScriptView({
             </button>
           </div>
         </div>
+
+        {isServerless && source !== 'env' && (
+          <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3.5 text-xs sm:text-sm text-amber-900 dark:text-amber-200 flex items-start gap-2.5 leading-relaxed">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+            <div>
+              <p className="font-bold">Vercel Serverless-এ স্থায়ী Google Sheet কানেকশনের জন্য:</p>
+              <p className="mt-0.5">
+                পোর্টালের ভেতর URL পেস্ট করলে serverless সার্ভার রিস্টার্ট হলে সেটি মুছে যায় এবং সেশন বিচ্ছিন্ন হতে পারে। স্থায়ী কানেকশনের জন্য{' '}
+                <strong>Vercel Dashboard → Project Settings → Environment Variables</strong>-এ{' '}
+                <code className="font-mono-num px-1.5 py-0.5 rounded bg-amber-500/20 font-bold">
+                  GOOGLE_APPS_SCRIPT_URL
+                </code>{' '}
+                বসিয়ে <strong>Redeploy</strong> করুন।
+              </p>
+            </div>
+          </div>
+        )}
 
         {/* Direct Apps Script Web App URL Submit Form */}
         <form

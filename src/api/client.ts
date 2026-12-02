@@ -67,6 +67,7 @@ export const api = {
       url: string;
       source: 'portal' | 'env' | 'none';
       hasSecret: boolean;
+      isServerless?: boolean;
       counts: { customers: number; receipts: number; employees: number };
     }>('/api/apps-script/status'),
 

@@ -29,6 +29,16 @@ function pruneRevoked(nowMs: number): void {
  *   server-side secrets (GOOGLE_APPS_SCRIPT_SECRET / ADMIN_PIN / GOOGLE_APPS_SCRIPT_URL).
  * - Falls back to an in-memory crypto.randomBytes(32) key for local dev without env vars.
  */
+export function hasStableSessionKey(): boolean {
+  const explicit = (process.env.SESSION_SECRET || '').trim();
+  if (explicit.length >= 16) return true;
+  return Boolean(
+    (process.env.GOOGLE_APPS_SCRIPT_SECRET || '').trim() ||
+      (process.env.ADMIN_PIN || '').trim() ||
+      (process.env.GOOGLE_APPS_SCRIPT_URL || '').trim()
+  );
+}
+
 function getSigningKey(): Buffer {
   const explicit = (process.env.SESSION_SECRET || '').trim();
   if (explicit.length >= 16) {
