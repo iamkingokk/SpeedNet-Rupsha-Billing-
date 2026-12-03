@@ -40,6 +40,7 @@ import {
   getConfiguredAppsScriptUrl,
   hasAppsScriptSecretConfigured,
   isSheetsDatabaseConfigured,
+  normalizeDatabaseDates,
   pushDatabaseToSheets,
   readAppsScriptTemplate,
   validateAppsScriptUrl,
@@ -57,8 +58,9 @@ import {
   addDaysToISO,
   fromBengaliDigits,
   generateInvoiceNo,
-  getLocalISODate,
+  getBangladeshISODate as getLocalISODate,
   normalizeBdMobile,
+  parseFlexibleDate,
 } from '../src/utils/billing.js';
 import { inferPaymentDateFromUpload, mergeUploadedCustomers } from '../src/utils/uploadMerge.js';
 
@@ -226,13 +228,14 @@ function loadDatabase(): PortalDatabase {
       return initial;
     }
     const raw = fs.readFileSync(DB_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as PortalDatabase;
+    const parsed = normalizeDatabaseDates(JSON.parse(raw) as PortalDatabase);
     if (!parsed || !Array.isArray(parsed.customers) || !Array.isArray(parsed.employees)) {
       const initial = createInitialDatabase();
       saveDatabase(initial);
       return initial;
     }
-    if (syncEnvAdminOverrides(parsed)) {
+    const hadNonIsoDate = raw.includes('GMT+');
+    if (syncEnvAdminOverrides(parsed) || hadNonIsoDate) {
       saveDatabase(parsed);
     }
     return parsed;
@@ -1548,7 +1551,8 @@ export function createApiApp(): express.Express {
       const packageName = String(req.body?.packageName ?? '30 Mbps').trim().slice(0, 60);
       const netBill = Math.max(0, Math.round(Number(req.body?.netBill ?? 0)));
       const balance = Math.round(Number(req.body?.balance ?? 0));
-      const expDate = String(req.body?.expDate ?? getLocalISODate()).trim();
+      const rawExpDate = String(req.body?.expDate ?? getLocalISODate()).trim();
+      const expDate = parseFlexibleDate(rawExpDate) || rawExpDate;
       const area = String(req.body?.area ?? '').trim().slice(0, 80);
 
       if (!custId || !name || mobile.length < 10) {

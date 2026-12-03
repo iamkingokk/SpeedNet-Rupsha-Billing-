@@ -98,10 +98,29 @@ function ensureSheet(ss, name, headers) {
 
 function formatDateCell(val) {
   if (!val) return '';
-  if (val instanceof Date && !isNaN(val.getTime())) {
-    return Utilities.formatDate(val, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  if (
+    val instanceof Date ||
+    Object.prototype.toString.call(val) === '[object Date]' ||
+    (typeof val === 'object' && typeof val.getTime === 'function')
+  ) {
+    if (!isNaN(val.getTime())) {
+      return Utilities.formatDate(val, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+    }
   }
-  return String(val).trim();
+  var str = String(val).trim().replace(/^'+/, '');
+  var jsMatch = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+([A-Za-z]{3})\s+(\d{1,2})\s+(\d{4})\b/i.exec(str);
+  if (jsMatch) {
+    var months = {
+      jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
+      jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12',
+    };
+    var mm = months[jsMatch[1].toLowerCase()];
+    if (mm) {
+      var dd = ('0' + jsMatch[2]).slice(-2);
+      return jsMatch[3] + '-' + mm + '-' + dd;
+    }
+  }
+  return str;
 }
 
 function readAllData() {
@@ -238,10 +257,10 @@ function writeAllData(db) {
         c.packageName || '',
         Number(c.netBill) || 0,
         Number(c.balance) || 0,
-        c.expDate || '',
+        c.expDate ? "'" + String(c.expDate) : '',
         c.status || 'Active',
         c.area || '',
-        c.lastPaymentDate || '',
+        c.lastPaymentDate ? "'" + String(c.lastPaymentDate) : '',
         c.lastInvoiceNo || '',
         c.updatedAt || new Date().toISOString(),
       ];
@@ -252,7 +271,7 @@ function writeAllData(db) {
       return [
         r.id || '',
         r.invoiceNo || '',
-        r.paymentDate || '',
+        r.paymentDate ? "'" + String(r.paymentDate) : '',
         r.custId || '',
         r.customerName || '',
         "'" + String(r.customerMobile || ''),
@@ -260,8 +279,8 @@ function writeAllData(db) {
         Number(r.amount) || 0,
         r.method || 'Cash',
         Number(r.extendDays) || 30,
-        r.previousExpDate || '',
-        r.newExpDate || '',
+        r.previousExpDate ? "'" + String(r.previousExpDate) : '',
+        r.newExpDate ? "'" + String(r.newExpDate) : '',
         r.receivedBy || '',
         r.receivedById || '',
         r.createdAt || new Date().toISOString(),

@@ -34,10 +34,30 @@ test('mobile and PIN normalization handles Bengali digits, +880 prefixes, and da
   assert.equal(fromBengaliDigits('১২৩৪'), '1234');
 });
 
-test('date parsing and formatting handle ISO, DD-MM-YYYY, and text dates', () => {
+test('date parsing and formatting handle ISO, DD-MM-YYYY, text dates, and Google Sheets JS Date strings', () => {
   assert.equal(parseFlexibleDate('2026-11-28'), '2026-11-28');
   assert.equal(parseFlexibleDate('28-11-2026'), '2026-11-28');
   assert.equal(parseFlexibleDate('28 November 2026'), '2026-11-28');
+  assert.equal(
+    parseFlexibleDate('Mon Jan 04 2027 00:00:00 GMT+0600 (孟加拉標準時間)'),
+    '2027-01-04'
+  );
+  assert.equal(
+    parseFlexibleDate('Sat Nov 28 2026 00:00:00 GMT+0600 (Bangladesh Standard Time)'),
+    '2026-11-28'
+  );
+  assert.equal(
+    formatLongDate('Mon Jan 04 2027 00:00:00 GMT+0600 (孟加拉標準時間)'),
+    '4 January 2027'
+  );
+  assert.equal(
+    getExpiryCategory('Sat Nov 28 2026 00:00:00 GMT+0600 (孟加拉標準時間)', '2026-12-03'),
+    'expired'
+  );
+  assert.equal(
+    getExpiryCategory('Tue Dec 08 2026 00:00:00 GMT+0600 (孟加拉標準時間)', '2026-12-03'),
+    '5d'
+  );
   assert.equal(formatLongDate('2026-11-28'), '28 November 2026');
   assert.equal(formatDDMMYYYY('2026-11-25'), '25-11-2026');
   assert.equal(addDaysToISO('2026-11-28', 30), '2026-12-28');

@@ -1,6 +1,30 @@
 import fs from 'fs';
 import path from 'path';
 import type { PortalDatabase } from './seedData';
+import { parseFlexibleDate } from '../src/utils/billing.js';
+
+function normalizeSheetDate(value: unknown): string {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  return parseFlexibleDate(raw) || raw;
+}
+
+export function normalizeDatabaseDates(database: PortalDatabase): PortalDatabase {
+  return {
+    ...database,
+    customers: (database.customers || []).map((c) => ({
+      ...c,
+      expDate: normalizeSheetDate(c.expDate),
+      lastPaymentDate: c.lastPaymentDate ? normalizeSheetDate(c.lastPaymentDate) : undefined,
+    })),
+    receipts: (database.receipts || []).map((r) => ({
+      ...r,
+      paymentDate: normalizeSheetDate(r.paymentDate),
+      previousExpDate: normalizeSheetDate(r.previousExpDate),
+      newExpDate: normalizeSheetDate(r.newExpDate),
+    })),
+  };
+}
 
 const ALLOWED_APPS_SCRIPT_HOSTS = new Set([
   'script.google.com',
@@ -181,7 +205,7 @@ export async function fetchDatabaseFromSheets(overrideUrl?: string): Promise<She
     return {
       ok: true,
       empty: Boolean(data.empty),
-      database: data.database,
+      database: data.database ? normalizeDatabaseDates(data.database) : undefined,
     };
   } catch (err) {
     return {

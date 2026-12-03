@@ -46,21 +46,34 @@ export function getLocalISODate(date: Date = new Date()): string {
 }
 
 /**
- * Parses an ISO YYYY-MM-DD date into UTC midnight ms for exact calendar day math.
+ * Returns current Bangladesh (Asia/Dhaka, UTC+6) calendar date as YYYY-MM-DD,
+ * preventing off-by-one day bugs when deployed on UTC serverless platforms like Vercel.
  */
-function isoToUtcDayMs(iso: string): number | null {
-  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso.trim());
-  if (!match) return null;
-  const year = Number(match[1]);
-  const month = Number(match[2]) - 1;
-  const day = Number(match[3]);
-  const dt = Date.UTC(year, month, day);
-  return Number.isNaN(dt) ? null : dt;
+export function getBangladeshISODate(date: Date = new Date()): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Dhaka',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(date);
+    const year = parts.find((p) => p.type === 'year')?.value;
+    const month = parts.find((p) => p.type === 'month')?.value;
+    const day = parts.find((p) => p.type === 'day')?.value;
+    if (year && month && day) {
+      return `${year}-${month}-${day}`;
+    }
+  } catch {
+    // Fallback to fixed UTC+6 offset
+  }
+  const bd = new Date(date.getTime() + 6 * 60 * 60 * 1000);
+  return `${bd.getUTCFullYear()}-${String(bd.getUTCMonth() + 1).padStart(2, '0')}-${String(bd.getUTCDate()).padStart(2, '0')}`;
 }
 
 /**
- * Parses common ISP spreadsheet date formats into YYYY-MM-DD.
- * Handles: YYYY-MM-DD, DD-MM-YYYY, DD/MM/YYYY, "28 November 2026", "28-Nov-2026", Excel serial numbers.
+ * Parses common ISP spreadsheet and Google Sheets date formats into YYYY-MM-DD.
+ * Handles: YYYY-MM-DD, DD-MM-YYYY, DD/MM/YYYY, "28 November 2026", "28-Nov-2026",
+ * JS Date strings ("Mon Jan 04 2027 00:00:00 GMT+0600 (...)"), RFC 2822, and Excel serial numbers.
  */
 export function parseFlexibleDate(input: unknown): string | null {
   if (input === null || input === undefined) return null;
@@ -76,7 +89,7 @@ export function parseFlexibleDate(input: unknown): string | null {
     return getLocalISODate(input);
   }
 
-  const raw = String(input).trim();
+  const raw = String(input).trim().replace(/^'+/, '');
   if (!raw) return null;
 
   // Strip time suffix if present (e.g., "2026-11-28 23:59:59" or "28-11-2026 10:00")
@@ -101,6 +114,31 @@ export function parseFlexibleDate(input: unknown): string | null {
     const mNum = Number(m);
     if (mNum >= 1 && mNum <= 12 && dNum >= 1 && dNum <= 31) {
       return `${y}-${String(mNum).padStart(2, '0')}-${String(dNum).padStart(2, '0')}`;
+    }
+  }
+
+  // JS Date.prototype.toString() from Google Sheets / Apps Script:
+  // e.g. "Mon Jan 04 2027 00:00:00 GMT+0600 (孟加拉標準時間)" or "Sat Nov 28 2026 00:00:00 GMT+0600 (Bangladesh Standard Time)"
+  const jsDateMatch =
+    /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+([A-Za-z]{3,9})\s+(\d{1,2})\s+(\d{4})\b/i.exec(raw);
+  if (jsDateMatch) {
+    const monthKey = jsDateMatch[1].slice(0, 3).toLowerCase();
+    const day = Number(jsDateMatch[2]);
+    const year = Number(jsDateMatch[3]);
+    if (monthKey in SHORT_MONTHS && day >= 1 && day <= 31) {
+      return `${year}-${String(SHORT_MONTHS[monthKey] + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+
+  // RFC 2822: "Mon, 04 Jan 2027 00:00:00 GMT"
+  const rfcMatch =
+    /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),?\s+(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})\b/i.exec(raw);
+  if (rfcMatch) {
+    const day = Number(rfcMatch[1]);
+    const monthKey = rfcMatch[2].slice(0, 3).toLowerCase();
+    const year = Number(rfcMatch[3]);
+    if (monthKey in SHORT_MONTHS && day >= 1 && day <= 31) {
+      return `${year}-${String(SHORT_MONTHS[monthKey] + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
     }
   }
 
@@ -130,10 +168,29 @@ export function parseFlexibleDate(input: unknown): string | null {
 }
 
 /**
- * Formats YYYY-MM-DD as "28 November 2026" (matching WhatsApp templates & Paid Customers view).
+ * Parses an ISO YYYY-MM-DD (or flexible Google Sheets / JS Date) string into UTC midnight ms for exact calendar day math.
+ */
+function isoToUtcDayMs(iso: string): number | null {
+  const normalized = /^\d{4}-\d{2}-\d{2}/.test((iso || '').trim())
+    ? iso.trim()
+    : parseFlexibleDate(iso) || '';
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(normalized);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  const dt = Date.UTC(year, month, day);
+  return Number.isNaN(dt) ? null : dt;
+}
+
+/**
+ * Formats YYYY-MM-DD (or Google Sheets / JS Date string) as "28 November 2026" (matching WhatsApp templates & Paid Customers view).
  */
 export function formatLongDate(iso: string): string {
-  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || '');
+  const normalized = /^\d{4}-\d{2}-\d{2}/.test((iso || '').trim())
+    ? iso.trim()
+    : parseFlexibleDate(iso) || '';
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(normalized);
   if (!match) return iso || '—';
   const year = Number(match[1]);
   const monthIdx = Number(match[2]) - 1;
@@ -143,10 +200,13 @@ export function formatLongDate(iso: string): string {
 }
 
 /**
- * Formats YYYY-MM-DD as "25-11-2026" (matching Accounts Desk receipt table).
+ * Formats YYYY-MM-DD (or Google Sheets / JS Date string) as "25-11-2026" (matching Accounts Desk receipt table).
  */
 export function formatDDMMYYYY(iso: string): string {
-  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || '');
+  const normalized = /^\d{4}-\d{2}-\d{2}/.test((iso || '').trim())
+    ? iso.trim()
+    : parseFlexibleDate(iso) || '';
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(normalized);
   if (!match) return iso || '—';
   return `${match[3]}-${match[2]}-${match[1]}`;
 }
@@ -271,7 +331,10 @@ export function getDaysBetweenISO(fromIso: string, toIso: string): number | null
  * Example: 2026-12-27 minus 1 month => 2026-11-27.
  */
 export function subtractCalendarMonths(iso: string, months: number): string | null {
-  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec((iso || '').trim());
+  const normalized = /^\d{4}-\d{2}-\d{2}/.test((iso || '').trim())
+    ? iso.trim()
+    : parseFlexibleDate(iso) || '';
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(normalized);
   if (!match) return null;
   const year = Number(match[1]);
   const monthIdx = Number(match[2]) - 1;
