@@ -35,8 +35,7 @@ interface EmployeesViewProps {
 const SECTION_LABELS: Array<{ key: NavSection; label: string; desc: string }> = [
   { key: 'dashboard', label: 'Dashboard', desc: 'KPI filters, lookup & expiry list' },
   { key: 'dueAlert', label: 'Due Alert', desc: 'Expiry categories, WhatsApp & bulk list' },
-  { key: 'accounts', label: 'Accounts', desc: 'Receive payments & generate PDF invoices' },
-  { key: 'paidCustomers', label: 'Paid Customers', desc: 'Paid list, PDF receipts & confirmations' },
+  { key: 'paidCustomers', label: 'Paid Customers', desc: 'Paid list, running month bills, PDF & confirmations' },
   { key: 'customers', label: 'Customers', desc: 'View, add, edit & delete customers' },
   { key: 'dataUpload', label: 'Data Upload', desc: 'Upload 29-col Excel/CSV & sync' },
   { key: 'appsScript', label: 'Apps Script', desc: 'Google Sheet API setup & live sync' },
@@ -48,7 +47,7 @@ const ROLE_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, SectionPermissions> 
   Admin: {
     dashboard: true,
     dueAlert: true,
-    accounts: true,
+    accounts: false,
     paidCustomers: true,
     customers: true,
     dataUpload: true,
@@ -59,7 +58,7 @@ const ROLE_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, SectionPermissions> 
   Accounts: {
     dashboard: true,
     dueAlert: true,
-    accounts: true,
+    accounts: false,
     paidCustomers: true,
     customers: true,
     dataUpload: false,
@@ -70,8 +69,8 @@ const ROLE_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, SectionPermissions> 
   Collector: {
     dashboard: true,
     dueAlert: true,
-    accounts: true,
-    paidCustomers: false,
+    accounts: false,
+    paidCustomers: true,
     customers: true,
     dataUpload: false,
     appsScript: false,

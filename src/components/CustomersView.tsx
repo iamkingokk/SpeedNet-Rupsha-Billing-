@@ -1,5 +1,4 @@
 import {
-  Banknote,
   Edit3,
   MessageCircle,
   Phone,
@@ -17,6 +16,7 @@ import {
   formatLongDate,
   formatTaka,
   getCustomerDueAmount,
+  getCustomerPaymentAgoLabel,
   getDaysUntilExpiry,
   getEffectiveCustomerStatus,
   getNewConnectionRemainingDays,
@@ -25,6 +25,7 @@ import {
   isNewConnectionCustomer,
   NEW_CONNECTION_TAG_LABEL,
   sanitizePhoneForTel,
+  sortCustomersByExpiryAsc,
   toBengaliDigits,
 } from '../utils/billing';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
@@ -32,7 +33,6 @@ import type { WhatsAppModalPayload } from './WhatsAppModal';
 interface CustomersViewProps {
   customers: Customer[];
   referenceDate: string;
-  canReceivePayment: boolean;
   onCreateCustomer: (payload: {
     custId: string;
     name: string;
@@ -64,7 +64,6 @@ interface CustomersViewProps {
   ) => Promise<void>;
   onDeleteCustomer: (id: string) => Promise<void>;
   onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
-  onQuickReceivePayment: (customer: Customer) => void;
 }
 
 type StatusFilter = 'all' | 'New Connection' | 'Active' | 'Expiring Soon' | 'Expired' | 'Due';
@@ -72,12 +71,10 @@ type StatusFilter = 'all' | 'New Connection' | 'Active' | 'Expiring Soon' | 'Exp
 export function CustomersView({
   customers,
   referenceDate,
-  canReceivePayment,
   onCreateCustomer,
   onUpdateCustomer,
   onDeleteCustomer,
   onOpenWhatsApp,
-  onQuickReceivePayment,
 }: CustomersViewProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -107,7 +104,7 @@ export function CustomersView({
 
   const filteredCustomers = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return customers.filter((c) => {
+    const matched = customers.filter((c) => {
       const effective = getEffectiveCustomerStatus(c, referenceDate);
       if (statusFilter === 'Due' && getCustomerDueAmount(c) <= 0) return false;
       if (statusFilter === 'New Connection' && !isNewConnectionCustomer(c, referenceDate)) {
@@ -130,6 +127,7 @@ export function CustomersView({
         (c.area || '').toLowerCase().includes(q)
       );
     });
+    return sortCustomersByExpiryAsc(matched);
   }, [customers, referenceDate, search, statusFilter]);
 
   function openAddModal() {
@@ -273,7 +271,7 @@ export function CustomersView({
               const isExpired = effective === 'Expired';
               const isExpiringSoon = effective === 'Expiring Soon';
               const paid = isCustomerPaid(c, referenceDate);
-              const paymentAgo = paid ? getPaymentAgoLabel(c.lastPaymentDate, referenceDate) : null;
+              const paymentAgo = paid ? getCustomerPaymentAgoLabel(c, referenceDate) : null;
               const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
               return (
                 <div key={c.id} className="p-4 space-y-2.5">
@@ -360,17 +358,6 @@ export function CustomersView({
                       <MessageCircle className="h-3.5 w-3.5" />
                       WhatsApp
                     </button>
-                    {canReceivePayment && (
-                      <button
-                        type="button"
-                        onClick={() => onQuickReceivePayment(c)}
-                        aria-label={`Receive payment for ${c.name}`}
-                        className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 py-2 text-xs font-bold text-white"
-                      >
-                        <Banknote className="h-3.5 w-3.5" />
-                        Pay
-                      </button>
-                    )}
                     <button
                       type="button"
                       onClick={() => openEditModal(c)}
@@ -415,7 +402,7 @@ export function CustomersView({
                   const isExpiringSoon = effective === 'Expiring Soon';
                   const paid = isCustomerPaid(c, referenceDate);
                   const paymentAgo = paid
-                    ? getPaymentAgoLabel(c.lastPaymentDate, referenceDate)
+                    ? getCustomerPaymentAgoLabel(c, referenceDate)
                     : null;
                   const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
                   return (
@@ -511,16 +498,6 @@ export function CustomersView({
                           >
                             <MessageCircle className="h-3.5 w-3.5" />
                           </button>
-                          {canReceivePayment && (
-                            <button
-                              type="button"
-                              onClick={() => onQuickReceivePayment(c)}
-                              aria-label={`Receive payment for ${c.name}`}
-                              className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
-                            >
-                              <Banknote className="h-3.5 w-3.5" />
-                            </button>
-                          )}
                           <button
                             type="button"
                             onClick={() => openEditModal(c)}

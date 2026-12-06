@@ -14,13 +14,20 @@ import type { Customer, PaymentReceipt } from '../types/portal';
 import {
   buildPaymentConfirmationMessage,
   calculatePaidMetrics,
+  compareExpDateAscending,
   formatLongDate,
+  formatMonthYear,
   formatTaka,
+  getCustomerPaymentAgoLabel,
   getNewConnectionRemainingDays,
-  getPaymentAgoLabel,
+  getRunningMonthPaidBreakdown,
+  getYearMonthKey,
   isCustomerPaid,
   isNewConnectionCustomer,
   NEW_CONNECTION_TAG_LABEL,
+  resolveCustomerPaymentDate,
+  REVENUE_SHARE_RATE,
+  sortCustomersByExpiryAsc,
   toBengaliDigits,
 } from '../utils/billing';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
@@ -34,6 +41,8 @@ interface PaidCustomersViewProps {
   onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
 }
 
+type PaidViewTab = 'paid' | 'runningMonth' | 'history';
+
 export function PaidCustomersView({
   customers,
   receipts,
@@ -43,26 +52,49 @@ export function PaidCustomersView({
   onOpenWhatsApp,
 }: PaidCustomersViewProps) {
   const [search, setSearch] = useState('');
-  const [tab, setTab] = useState<'paid' | 'history'>('paid');
+  const [tab, setTab] = useState<PaidViewTab>('paid');
 
   const paidMetrics = useMemo(
     () => calculatePaidMetrics(customers, receipts, referenceDate),
     [customers, receipts, referenceDate]
   );
 
-  const receiptsByCustId = useMemo(() => {
+  const runningMonthLabel = useMemo(() => formatMonthYear(referenceDate), [referenceDate]);
+  const runningMonthKey = useMemo(() => getYearMonthKey(referenceDate), [referenceDate]);
+
+  const runningMonthBreakdown = useMemo(
+    () => getRunningMonthPaidBreakdown(customers, receipts, referenceDate),
+    [customers, receipts, referenceDate]
+  );
+
+  const receiptsByCustKey = useMemo(() => {
     const map = new Map<string, PaymentReceipt>();
     for (const r of receipts) {
-      if (!map.has(r.custId)) {
-        map.set(r.custId, r);
+      const key = String(r.custId || '').trim().toLowerCase();
+      if (!key) continue;
+      if (!map.has(key)) {
+        map.set(key, r);
       }
     }
     return map;
   }, [receipts]);
 
+  const runningMonthReceiptsByCustKey = useMemo(() => {
+    const map = new Map<string, PaymentReceipt>();
+    if (!runningMonthKey) return map;
+    for (const r of receipts) {
+      if (getYearMonthKey(r.paymentDate) !== runningMonthKey) continue;
+      const key = String(r.custId || '').trim().toLowerCase();
+      if (key && !map.has(key)) {
+        map.set(key, r);
+      }
+    }
+    return map;
+  }, [receipts, runningMonthKey]);
+
   const paidCustomers = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return customers
+    const matched = customers
       .filter((c) => isCustomerPaid(c, referenceDate))
       .filter((c) => {
         if (!q) return true;
@@ -74,11 +106,29 @@ export function PaidCustomersView({
           inv.toLowerCase().includes(q)
         );
       });
+    return sortCustomersByExpiryAsc(matched);
   }, [customers, referenceDate, search]);
+
+  const runningMonthCustomers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const matched = customers
+      .filter((c) => runningMonthBreakdown.paidCustKeys.has(c.custId.trim().toLowerCase()))
+      .filter((c) => {
+        if (!q) return true;
+        const inv = c.lastInvoiceNo || `SPNET-${c.custId}`;
+        return (
+          c.custId.toLowerCase().includes(q) ||
+          c.name.toLowerCase().includes(q) ||
+          c.mobile.toLowerCase().includes(q) ||
+          inv.toLowerCase().includes(q)
+        );
+      });
+    return sortCustomersByExpiryAsc(matched);
+  }, [customers, runningMonthBreakdown.paidCustKeys, search]);
 
   const filteredReceipts = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return receipts.filter((r) => {
+    const matched = receipts.filter((r) => {
       if (!q) return true;
       return (
         r.custId.toLowerCase().includes(q) ||
@@ -87,11 +137,29 @@ export function PaidCustomersView({
         r.invoiceNo.toLowerCase().includes(q)
       );
     });
+    return [...matched].sort((a, b) => compareExpDateAscending(a.newExpDate, b.newExpDate));
   }, [receipts, search]);
 
-  function resolveCustomerReceipt(c: Customer): PaymentReceipt {
-    const existing = receiptsByCustId.get(c.custId);
+  function getRowPaidAmount(c: Customer, isRunningMonthTab: boolean): number {
+    if (isRunningMonthTab) {
+      const key = c.custId.trim().toLowerCase();
+      return runningMonthBreakdown.customerAmounts.get(key) ?? c.netBill;
+    }
+    return c.netBill;
+  }
+
+  function resolveCustomerReceipt(c: Customer, preferRunningMonth = false): PaymentReceipt {
+    const key = c.custId.trim().toLowerCase();
+    const runningReceipt = runningMonthReceiptsByCustKey.get(key);
+    if (preferRunningMonth && runningReceipt) return runningReceipt;
+
+    const existing = receiptsByCustKey.get(key);
     if (existing) return existing;
+
+    const amount = preferRunningMonth
+      ? runningMonthBreakdown.customerAmounts.get(key) ?? c.netBill
+      : c.netBill;
+
     return {
       id: `inv-${c.custId}`,
       invoiceNo: c.lastInvoiceNo || `SPNET-${c.custId}`,
@@ -99,9 +167,9 @@ export function PaidCustomersView({
       customerName: c.name,
       customerMobile: c.mobile,
       packageName: c.packageName,
-      amount: c.netBill,
+      amount,
       method: 'Cash',
-      paymentDate: c.lastPaymentDate || referenceDate,
+      paymentDate: resolveCustomerPaymentDate(c, referenceDate, receipts) || referenceDate,
       extendDays: 30,
       previousExpDate: c.lastPaymentDate || referenceDate,
       newExpDate: c.expDate,
@@ -111,8 +179,8 @@ export function PaidCustomersView({
     };
   }
 
-  function openCustomerInvoice(c: Customer) {
-    onOpenInvoice(resolveCustomerReceipt(c));
+  function openCustomerInvoice(c: Customer, preferRunningMonth = false) {
+    onOpenInvoice(resolveCustomerReceipt(c, preferRunningMonth));
   }
 
   function handleSendPaidConfirmation(params: {
@@ -138,9 +206,22 @@ export function PaidCustomersView({
     });
   }
 
+  const activeCustomerList = tab === 'runningMonth' ? runningMonthCustomers : paidCustomers;
+  const activeGrossTotal = useMemo(
+    () =>
+      activeCustomerList.reduce(
+        (sum, c) => sum + Math.max(0, Math.round(getRowPaidAmount(c, tab === 'runningMonth'))),
+        0
+      ),
+    [activeCustomerList, tab, runningMonthBreakdown.customerAmounts]
+  );
+  const runningMonthShare = Math.round(
+    runningMonthBreakdown.grossPaidAmount * REVENUE_SHARE_RATE
+  );
+
   return (
     <div className="space-y-5">
-      {/* Banner matching screenshot 2 */}
+      {/* Top Banner */}
       <section className="glass-panel rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="flex items-start gap-3">
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-400">
@@ -151,7 +232,7 @@ export function PaidCustomersView({
               Paid Customers & Invoices (পরিশোধিত গ্রাহক ও ইনভয়েস)
             </h2>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-0.5">
-              যেসকল গ্রাহকদের বিল পরিশোধিত হয়েছে তাদের তালিকা, ইনভয়েস দেখা এবং এক ক্লিকে হোয়াটসঅ্যাপে পেমেন্ট নিশ্চিতকরণ বার্তা পাঠানো।
+              সকল পেইড গ্রাহক, চলতি মাসের ({runningMonthLabel}) বিল, পিডিএফ ইনভয়েস ও হোয়াটসঅ্যাপ নিশ্চিতকরণ বার্তা।
             </p>
           </div>
         </div>
@@ -176,7 +257,7 @@ export function PaidCustomersView({
         </div>
       </section>
 
-      {/* 4 KPI Cards matching screenshot 2 — 2x2 mobile app grid */}
+      {/* 4 KPI Cards */}
       <section className="grid grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4">
         <div className="glass-panel rounded-2xl p-3.5 sm:p-5 border-emerald-400/40 flex flex-col justify-between min-w-0">
           <div className="flex items-start justify-between gap-2">
@@ -189,39 +270,45 @@ export function PaidCustomersView({
             {paidMetrics.paidCustomersCount}
           </p>
           <p className="text-[11px] sm:text-xs font-semibold text-emerald-700 dark:text-emerald-400 mt-1.5">
-            বকেয়াহীন গ্রাহক
+            বকেয়াহীন সচল গ্রাহক
           </p>
         </div>
 
-        <div className="glass-panel rounded-2xl p-3.5 sm:p-5 border-teal-400/40 flex flex-col justify-between min-w-0">
-          <div className="flex items-start justify-between gap-2">
+        <button
+          type="button"
+          onClick={() => setTab('runningMonth')}
+          className={`glass-panel rounded-2xl p-3.5 sm:p-5 border-teal-400/40 flex flex-col justify-between min-w-0 text-left transition-all hover:-translate-y-0.5 ${
+            tab === 'runningMonth' ? 'ring-2 ring-emerald-500/80' : ''
+          }`}
+        >
+          <div className="flex items-start justify-between gap-2 w-full">
             <span className="text-[11px] sm:text-xs font-semibold text-slate-600 dark:text-slate-400 leading-snug">
-              পরিশোধিত বিলের পরিমাণ
+              চলতি মাস ({runningMonthLabel})
             </span>
             <span className="font-mono-num text-sm font-extrabold text-teal-600 dark:text-teal-400 shrink-0">
               ৳
             </span>
           </div>
           <p className="font-mono-num text-xl sm:text-2xl xl:text-3xl font-extrabold tracking-tight whitespace-nowrap text-emerald-700 dark:text-emerald-400 mt-2">
-            {formatTaka(paidMetrics.paidBillsTotal)}
+            {formatTaka(runningMonthBreakdown.grossPaidAmount)}
           </p>
-          <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mt-1.5">
-            পেইড গ্রাহকদের মোট বিল
+          <p className="text-[11px] sm:text-xs text-slate-600 dark:text-slate-300 font-semibold mt-1.5">
+            {runningMonthBreakdown.paidCustKeys.size} জন পেইড · ৫০%: {formatTaka(runningMonthShare)}
           </p>
-        </div>
+        </button>
 
         <div className="glass-panel rounded-2xl p-3.5 sm:p-5 border-sky-400/40 flex flex-col justify-between min-w-0">
           <div className="flex items-start justify-between gap-2">
             <span className="text-[11px] sm:text-xs font-semibold text-slate-600 dark:text-slate-400 leading-snug">
-              মোট পেমেন্ট রিসিট
+              সর্বমোট পরিশোধিত বিল
             </span>
             <FileText className="h-4 w-4 sm:h-4.5 sm:w-4.5 text-sky-600 dark:text-sky-400 shrink-0" />
           </div>
           <p className="font-mono-num text-xl sm:text-2xl xl:text-3xl font-extrabold tracking-tight whitespace-nowrap text-sky-700 dark:text-sky-400 mt-2">
-            {paidMetrics.totalReceiptsCount}
+            {formatTaka(paidMetrics.paidBillsTotal)}
           </p>
           <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mt-1.5">
-            তৈরিকৃত ইনভয়েস
+            {paidMetrics.totalReceiptsCount} টি সংরক্ষিত ইনভয়েস
           </p>
         </div>
 
@@ -241,8 +328,8 @@ export function PaidCustomersView({
         </div>
       </section>
 
-      {/* Search + Segmented Toggle Bar matching screenshot 2 */}
-      <section className="glass-panel rounded-2xl p-4 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 no-print">
+      {/* Search + Segmented Toggle Bar */}
+      <section className="glass-panel rounded-2xl p-4 flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 no-print">
         <div className="relative flex-1">
           <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
           <input
@@ -255,7 +342,18 @@ export function PaidCustomersView({
           />
         </div>
 
-        <div className="inline-flex items-center rounded-xl bg-slate-900/[0.05] dark:bg-white/[0.06] p-1 shrink-0">
+        <div className="inline-flex flex-wrap items-center rounded-xl bg-slate-900/[0.05] dark:bg-white/[0.06] p-1 gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => setTab('runningMonth')}
+            className={`rounded-lg px-3.5 py-2 text-xs font-bold transition-colors whitespace-nowrap ${
+              tab === 'runningMonth'
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            Running Month ({runningMonthLabel}) · {runningMonthBreakdown.paidCustKeys.size}
+          </button>
           <button
             type="button"
             onClick={() => setTab('paid')}
@@ -281,18 +379,40 @@ export function PaidCustomersView({
         </div>
       </section>
 
+      {/* Running Month Summary Strip */}
+      {tab === 'runningMonth' && (
+        <section className="glass-panel rounded-2xl px-4 py-3 sm:px-5 flex flex-wrap items-center justify-between gap-3 border-emerald-500/35 bg-emerald-500/[0.06]">
+          <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+            চলতি মাস ({runningMonthLabel}) পেইড তালিকা — {activeCustomerList.length} জন গ্রাহক (সিরিয়াল অনুযায়ী মেয়াদ)
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-xs sm:text-sm font-extrabold font-mono-num">
+            <span className="text-slate-800 dark:text-slate-100">
+              মোট বিল: {formatTaka(activeGrossTotal)}/-
+            </span>
+            <span className="text-emerald-700 dark:text-emerald-400">
+              My Revenue (50%): {formatTaka(Math.round(activeGrossTotal * REVENUE_SHARE_RATE))}
+            </span>
+          </div>
+        </section>
+      )}
+
       {/* Paid Customers Cards (Mobile) & Table (Desktop) */}
       <section className="glass-panel rounded-2xl overflow-hidden">
         <div className="md:hidden divide-y divide-slate-200/70 dark:divide-slate-800/80">
-          {tab === 'paid' ? (
-            paidCustomers.length === 0 ? (
+          {tab === 'paid' || tab === 'runningMonth' ? (
+            activeCustomerList.length === 0 ? (
               <p className="py-10 px-4 text-center text-sm text-slate-500 dark:text-slate-400">
-                No paid customers matched your search.
+                {tab === 'runningMonth'
+                  ? `No paid customers found for ${runningMonthLabel}.`
+                  : 'No paid customers matched your search.'}
               </p>
             ) : (
-              paidCustomers.map((c) => {
-                const invNo = c.lastInvoiceNo || `SPNET-${c.custId}`;
-                const paymentAgo = getPaymentAgoLabel(c.lastPaymentDate, referenceDate);
+              activeCustomerList.map((c) => {
+                const isRunningTab = tab === 'runningMonth';
+                const rowReceipt = resolveCustomerReceipt(c, isRunningTab);
+                const invNo = rowReceipt.invoiceNo;
+                const rowAmount = getRowPaidAmount(c, isRunningTab);
+                const paymentAgo = getCustomerPaymentAgoLabel(c, referenceDate, receipts);
                 const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
                 return (
                   <div key={c.id} className="p-4 space-y-2.5">
@@ -316,7 +436,7 @@ export function PaidCustomersView({
                         </p>
                       </div>
                       <p className="font-mono-num text-sm font-extrabold text-emerald-700 dark:text-emerald-400 shrink-0">
-                        {formatTaka(c.netBill)}/-
+                        {formatTaka(rowAmount)}/-
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
@@ -332,7 +452,7 @@ export function PaidCustomersView({
                     <div className="grid grid-cols-3 gap-2">
                       <button
                         type="button"
-                        onClick={() => openCustomerInvoice(c)}
+                        onClick={() => openCustomerInvoice(c, isRunningTab)}
                         className="inline-flex items-center justify-center gap-1 rounded-xl border border-sky-500/30 bg-sky-500/10 py-2 font-mono-num text-[11px] font-bold text-sky-700 dark:text-sky-300 active:scale-95 transition-transform truncate px-1.5"
                       >
                         <FileText className="h-3.5 w-3.5 shrink-0" />
@@ -340,7 +460,7 @@ export function PaidCustomersView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => openCustomerInvoice(c)}
+                        onClick={() => openCustomerInvoice(c, isRunningTab)}
                         className="inline-flex items-center justify-center gap-1 rounded-xl bg-indigo-600 py-2 text-xs font-bold text-white shadow-xs active:scale-95 transition-transform"
                       >
                         <Eye className="h-3.5 w-3.5" />
@@ -353,9 +473,9 @@ export function PaidCustomersView({
                             name: c.name,
                             custId: c.custId,
                             mobile: c.mobile,
-                            amount: c.netBill,
+                            amount: rowAmount,
                             expDate: c.expDate,
-                            invoiceReceipt: resolveCustomerReceipt(c),
+                            invoiceReceipt: rowReceipt,
                           })
                         }
                         className="inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 py-2 text-xs font-bold text-white shadow-xs active:scale-95 transition-transform"
@@ -446,17 +566,22 @@ export function PaidCustomersView({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/80 text-sm">
-              {tab === 'paid' ? (
-                paidCustomers.length === 0 ? (
+              {tab === 'paid' || tab === 'runningMonth' ? (
+                activeCustomerList.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="py-12 text-center text-slate-500 dark:text-slate-400">
-                      No paid customers matched your search.
+                      {tab === 'runningMonth'
+                        ? `No paid customers found for ${runningMonthLabel}.`
+                        : 'No paid customers matched your search.'}
                     </td>
                   </tr>
                 ) : (
-                  paidCustomers.map((c, idx) => {
-                    const invNo = c.lastInvoiceNo || `SPNET-${c.custId}`;
-                    const paymentAgo = getPaymentAgoLabel(c.lastPaymentDate, referenceDate);
+                  activeCustomerList.map((c, idx) => {
+                    const isRunningTab = tab === 'runningMonth';
+                    const rowReceipt = resolveCustomerReceipt(c, isRunningTab);
+                    const invNo = rowReceipt.invoiceNo;
+                    const rowAmount = getRowPaidAmount(c, isRunningTab);
+                    const paymentAgo = getCustomerPaymentAgoLabel(c, referenceDate, receipts);
                     return (
                       <tr
                         key={c.id}
@@ -488,7 +613,7 @@ export function PaidCustomersView({
                           {c.packageName}
                         </td>
                         <td className="py-3.5 px-4 text-right font-mono-num font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
-                          {formatTaka(c.netBill)}/-
+                          {formatTaka(rowAmount)}/-
                         </td>
                         <td className="py-3.5 px-4">
                           <p className="font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
@@ -513,7 +638,7 @@ export function PaidCustomersView({
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"
-                              onClick={() => openCustomerInvoice(c)}
+                              onClick={() => openCustomerInvoice(c, isRunningTab)}
                               className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 hover:bg-sky-500/20 px-2.5 py-1.5 font-mono-num text-xs font-bold text-sky-700 dark:text-sky-300 whitespace-nowrap"
                             >
                               <FileText className="h-3.5 w-3.5" />
@@ -521,7 +646,7 @@ export function PaidCustomersView({
                             </button>
                             <button
                               type="button"
-                              onClick={() => openCustomerInvoice(c)}
+                              onClick={() => openCustomerInvoice(c, isRunningTab)}
                               aria-label={`Preview and download PDF invoice for ${c.name}`}
                               className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 px-2.5 py-1.5 text-xs font-bold text-white shadow-xs whitespace-nowrap"
                             >
@@ -538,9 +663,9 @@ export function PaidCustomersView({
                                 name: c.name,
                                 custId: c.custId,
                                 mobile: c.mobile,
-                                amount: c.netBill,
+                                amount: rowAmount,
                                 expDate: c.expDate,
-                                invoiceReceipt: resolveCustomerReceipt(c),
+                                invoiceReceipt: rowReceipt,
                               })
                             }
                             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3.5 py-2 text-xs font-bold text-white shadow-xs whitespace-nowrap"
@@ -633,6 +758,26 @@ export function PaidCustomersView({
                 ))
               )}
             </tbody>
+            {(tab === 'paid' || tab === 'runningMonth') && activeCustomerList.length > 0 && (
+              <tfoot>
+                <tr className="border-t border-emerald-500/30 bg-emerald-500/[0.08] text-xs font-extrabold text-slate-900 dark:text-white">
+                  <td colSpan={4} className="py-3.5 px-4">
+                    {tab === 'runningMonth'
+                      ? `চলতি মাস (${runningMonthLabel}) মোট — ${activeCustomerList.length} জন পেইড`
+                      : `সকল পেইড মোট — ${activeCustomerList.length} জন গ্রাহক`}
+                  </td>
+                  <td className="py-3.5 px-4 text-right font-mono-num text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                    {formatTaka(activeGrossTotal)}/-
+                  </td>
+                  <td
+                    colSpan={3}
+                    className="py-3.5 px-4 text-right font-mono-num text-emerald-700 dark:text-emerald-300"
+                  >
+                    My Revenue (50%): {formatTaka(Math.round(activeGrossTotal * REVENUE_SHARE_RATE))}
+                  </td>
+                </tr>
+              </tfoot>
+            )}
           </table>
         </div>
       </section>

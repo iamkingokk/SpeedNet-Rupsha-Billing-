@@ -1,4 +1,4 @@
-import { Banknote, LogOut, Menu, Moon, RefreshCw, Sun, Wifi } from 'lucide-react';
+import { LogOut, Menu, Moon, RefreshCw, Sun, Wifi } from 'lucide-react';
 import type { EmployeePublic, NavSection } from '../types/portal';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -9,7 +9,6 @@ interface HeaderBarProps {
   refreshing: boolean;
   onToggleTheme: () => void;
   onRefresh: () => void;
-  onGoReceivePayment: () => void;
   onLogout: () => void;
   onOpenMobileMenu: () => void;
 }
@@ -17,7 +16,7 @@ interface HeaderBarProps {
 const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
   dashboard: { title: 'Dashboard', subtitle: 'সারসংক্ষেপ ও মেয়াদ সতর্কতা' },
   dueAlert: { title: 'Due Alert', subtitle: 'বকেয়া ও আসন্ন মেয়াদ রিমাইন্ডার' },
-  accounts: { title: 'Accounts Desk', subtitle: 'পেমেন্ট গ্রহণ ও পিডিএফ ইনভয়েস' },
+  accounts: { title: 'Paid Customers', subtitle: 'পেইড গ্রাহক ও ইনভয়েস' },
   paidCustomers: { title: 'Paid Customers', subtitle: 'পেইড গ্রাহক ও ইনভয়েস' },
   customers: { title: 'Customers', subtitle: 'সকল ইন্টারনেট গ্রাহক তালিকা' },
   dataUpload: { title: 'Data Upload', subtitle: '২৯ কলাম এক্সেল ও সিএসভি সিঙ্ক' },
@@ -33,7 +32,6 @@ export function HeaderBar({
   refreshing,
   onToggleTheme,
   onRefresh,
-  onGoReceivePayment,
   onLogout,
   onOpenMobileMenu,
 }: HeaderBarProps) {
@@ -87,17 +85,6 @@ export function HeaderBar({
         >
           {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
         </button>
-
-        {employee.permissions.accounts && (
-          <button
-            type="button"
-            onClick={onGoReceivePayment}
-            className="hidden sm:inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 px-3.5 py-2 text-xs font-bold text-white shadow-md shadow-emerald-600/25 transition-all active:scale-[0.98] whitespace-nowrap shrink-0"
-          >
-            <Banknote className="h-4 w-4" />
-            Receive Payment
-          </button>
-        )}
 
         <div className="hidden md:flex flex-col items-end pl-2 border-l border-slate-200/80 dark:border-slate-700/70">
           <span className="text-xs font-bold text-slate-900 dark:text-white leading-tight whitespace-nowrap">

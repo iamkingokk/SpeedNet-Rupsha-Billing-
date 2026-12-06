@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, setAuthToken, setOnUnauthorized } from './api/client';
-import { AccountsView } from './components/AccountsView';
 import { AppsScriptView } from './components/AppsScriptView';
 import { CustomersView } from './components/CustomersView';
 import { DashboardView } from './components/DashboardView';
@@ -14,7 +13,6 @@ import { LoginPage } from './components/LoginPage';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PaidCustomersView } from './components/PaidCustomersView';
-import { QuickPaymentModal } from './components/QuickPaymentModal';
 import { NAV_ITEMS, Sidebar } from './components/Sidebar';
 import { WhatsAppModal, type WhatsAppModalPayload } from './components/WhatsAppModal';
 import type {
@@ -22,7 +20,6 @@ import type {
   EmployeePublic,
   ExpiryCategory,
   NavSection,
-  PaymentMethod,
   PaymentReceipt,
   UploadPreviewRow,
 } from './types/portal';
@@ -55,7 +52,6 @@ export default function App() {
   // Modals
   const [whatsAppPayload, setWhatsAppPayload] = useState<WhatsAppModalPayload | null>(null);
   const [activeInvoice, setActiveInvoice] = useState<PaymentReceipt | null>(null);
-  const [quickPayCustomer, setQuickPayCustomer] = useState<Customer | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   // Sync Tailwind v4 .dark class on <html>
@@ -188,25 +184,6 @@ export default function App() {
     ).length;
   }, [customers, referenceDate]);
 
-  // Payment submission handler
-  const handleSubmitPayment = useCallback(
-    async (payload: {
-      customerId: string;
-      custId: string;
-      amount: number;
-      paymentDate: string;
-      extendDays: number;
-      method: PaymentMethod;
-    }): Promise<PaymentReceipt> => {
-      const res = await api.receivePayment(payload);
-      setReceipts((prev) => [res.receipt, ...prev]);
-      setCustomers((prev) => prev.map((c) => (c.id === res.customer.id ? res.customer : c)));
-      showToast(`Invoice ${res.receipt.invoiceNo} generated for ${res.customer.name}`);
-      return res.receipt;
-    },
-    [showToast]
-  );
-
   // Customer CRUD handlers
   const handleCreateCustomer = useCallback(
     async (payload: Parameters<typeof api.createCustomer>[0]) => {
@@ -334,7 +311,6 @@ export default function App() {
           refreshing={refreshing}
           onToggleTheme={() => setDarkMode((d) => !d)}
           onRefresh={() => void loadPortalData(true)}
-          onGoReceivePayment={() => selectSection('accounts')}
           onLogout={() => void handleLogout()}
           onOpenMobileMenu={() => setMobileNavOpen(true)}
         />
@@ -356,9 +332,7 @@ export default function App() {
                   customers={customers}
                   receipts={receipts}
                   referenceDate={referenceDate}
-                  canReceivePayment={employee.permissions.accounts}
                   onOpenWhatsApp={setWhatsAppPayload}
-                  onQuickReceivePayment={setQuickPayCustomer}
                   onNavigateDueBucket={(bucket) => {
                     if (employee.permissions.dueAlert) {
                       setDueBucketFilter(bucket);
@@ -374,25 +348,12 @@ export default function App() {
                   customers={customers}
                   referenceDate={referenceDate}
                   initialBucket={dueBucketFilter}
-                  canReceivePayment={employee.permissions.accounts}
                   onOpenWhatsApp={setWhatsAppPayload}
-                  onQuickReceivePayment={setQuickPayCustomer}
                   onOpenDiscord={
                     employee.permissions.discord
                       ? () => setActiveSection('discord')
                       : undefined
                   }
-                />
-              )}
-
-              {activeSection === 'accounts' && (
-                <AccountsView
-                  customers={customers}
-                  receipts={receipts}
-                  referenceDate={referenceDate}
-                  onSubmitPayment={handleSubmitPayment}
-                  onOpenInvoice={setActiveInvoice}
-                  onOpenWhatsApp={setWhatsAppPayload}
                 />
               )}
 
@@ -411,12 +372,10 @@ export default function App() {
                 <CustomersView
                   customers={customers}
                   referenceDate={referenceDate}
-                  canReceivePayment={employee.permissions.accounts}
                   onCreateCustomer={handleCreateCustomer}
                   onUpdateCustomer={handleUpdateCustomer}
                   onDeleteCustomer={handleDeleteCustomer}
                   onOpenWhatsApp={setWhatsAppPayload}
-                  onQuickReceivePayment={setQuickPayCustomer}
                 />
               )}
 
@@ -466,13 +425,6 @@ export default function App() {
         receipt={activeInvoice}
         onClose={() => setActiveInvoice(null)}
         onOpenWhatsApp={setWhatsAppPayload}
-      />
-      <QuickPaymentModal
-        customer={quickPayCustomer}
-        referenceDate={referenceDate}
-        onClose={() => setQuickPayCustomer(null)}
-        onSubmitPayment={handleSubmitPayment}
-        onPaymentSuccess={(receipt) => setActiveInvoice(receipt)}
       />
 
       {/* Mobile App Bottom Navigation */}

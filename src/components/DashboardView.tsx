@@ -1,7 +1,6 @@
 import {
   AlertCircle,
   ArrowRight,
-  Banknote,
   Clock,
   Megaphone,
   MessageCircle,
@@ -26,15 +25,16 @@ import {
   formatMonthYear,
   formatTaka,
   getCustomerDueAmount,
+  getCustomerPaymentAgoLabel,
   getDaysUntilExpiry,
   getExpiryCategory,
   getExpiryRemainingLabel,
   getNewConnectionRemainingDays,
-  getPaymentAgoLabel,
   getRunningMonthPaidBreakdown,
   isCustomerPaid,
   NEW_CONNECTION_TAG_LABEL,
   sanitizePhoneForTel,
+  sortCustomersByExpiryAsc,
   toBengaliDigits,
 } from '../utils/billing';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
@@ -43,9 +43,7 @@ interface DashboardViewProps {
   customers: Customer[];
   receipts: PaymentReceipt[];
   referenceDate: string;
-  canReceivePayment: boolean;
   onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
-  onQuickReceivePayment: (customer: Customer) => void;
   onNavigateDueBucket: (bucket: ExpiryCategory | 'all') => void;
 }
 
@@ -53,9 +51,7 @@ export function DashboardView({
   customers,
   receipts,
   referenceDate,
-  canReceivePayment,
   onOpenWhatsApp,
-  onQuickReceivePayment,
   onNavigateDueBucket,
 }: DashboardViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -73,15 +69,14 @@ export function DashboardView({
     [customers, receipts, referenceDate]
   );
 
-  // Upcoming List: All overdue + expiring within 5 days shown together by default
+  // Upcoming List: All overdue + expiring within 5 days ordered serially by expDate ascending
   const upcomingExpiryCustomers = useMemo(() => {
-    return customers
-      .filter((c) => {
-        if (c.status === 'Disabled') return false;
-        const days = getDaysUntilExpiry(c.expDate, referenceDate);
-        return days <= 5;
-      })
-      .sort((a, b) => getDaysUntilExpiry(a.expDate, referenceDate) - getDaysUntilExpiry(b.expDate, referenceDate));
+    const matched = customers.filter((c) => {
+      if (c.status === 'Disabled') return false;
+      const days = getDaysUntilExpiry(c.expDate, referenceDate);
+      return days <= 5;
+    });
+    return sortCustomersByExpiryAsc(matched);
   }, [customers, referenceDate]);
 
   const noticeItems = useMemo(
@@ -96,36 +91,39 @@ export function DashboardView({
         ? 'ticker-speed-medium'
         : 'ticker-speed-slow';
 
-  // Quick search lookup results
+  // Quick search lookup results (sorted serially by expDate ascending)
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return [];
-    return customers
-      .filter(
-        (c) =>
-          c.custId.toLowerCase().includes(q) ||
-          c.name.toLowerCase().includes(q) ||
-          c.mobile.toLowerCase().includes(q) ||
-          c.packageName.toLowerCase().includes(q)
-      )
-      .slice(0, 10);
+    const matched = customers.filter(
+      (c) =>
+        c.custId.toLowerCase().includes(q) ||
+        c.name.toLowerCase().includes(q) ||
+        c.mobile.toLowerCase().includes(q) ||
+        c.packageName.toLowerCase().includes(q)
+    );
+    return sortCustomersByExpiryAsc(matched).slice(0, 10);
   }, [customers, searchQuery]);
 
-  // Hyperlink KPI filtered customer list
+  // Hyperlink KPI filtered customer list (sorted serially by expDate ascending)
   const kpiFilteredCustomers = useMemo(() => {
     if (!kpiFilter) return [];
     if (kpiFilter === 'received') {
-      return customers.filter((c) =>
-        runningMonthBreakdown.paidCustKeys.has(c.custId.trim().toLowerCase())
+      return sortCustomersByExpiryAsc(
+        customers.filter((c) =>
+          runningMonthBreakdown.paidCustKeys.has(c.custId.trim().toLowerCase())
+        )
       );
     }
     if (kpiFilter === 'due') {
-      return customers.filter((c) => getCustomerDueAmount(c) > 0);
+      return sortCustomersByExpiryAsc(
+        customers.filter((c) => getCustomerDueAmount(c) > 0)
+      );
     }
     if (kpiFilter === 'expiring') {
       return upcomingExpiryCustomers;
     }
-    return customers;
+    return sortCustomersByExpiryAsc(customers);
   }, [customers, kpiFilter, runningMonthBreakdown.paidCustKeys, upcomingExpiryCustomers]);
 
   function openReminderForCustomer(customer: Customer) {
@@ -287,7 +285,7 @@ export function DashboardView({
                 const rem = getExpiryRemainingLabel(c.expDate, referenceDate);
                 const paid = isCustomerPaid(c, referenceDate);
                 const paymentAgo = paid
-                  ? getPaymentAgoLabel(c.lastPaymentDate, referenceDate)
+                  ? getCustomerPaymentAgoLabel(c, referenceDate, receipts)
                   : null;
                 const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
                 return (
@@ -367,17 +365,6 @@ export function DashboardView({
                         <MessageCircle className="h-3.5 w-3.5" />
                         WhatsApp
                       </button>
-                      {canReceivePayment && (
-                        <button
-                          type="button"
-                          onClick={() => onQuickReceivePayment(c)}
-                          aria-label={`Receive money from ${c.name}`}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 text-xs font-semibold"
-                        >
-                          <Banknote className="h-3.5 w-3.5" />
-                          Receive
-                        </button>
-                      )}
                     </div>
                   </div>
                 );
@@ -513,7 +500,9 @@ export function DashboardView({
                 {filterTitleMap[kpiFilter]}
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Filtered directly from Dashboard KPI card
+                {kpiFilter === 'received'
+                  ? `${runningMonthLabel} Total Paid: ${formatTaka(metrics.receivedGrossMoney)} · My Revenue (50%): ${formatTaka(metrics.receivedMoney)}`
+                  : 'Filtered directly from Dashboard KPI card'}
               </p>
             </div>
             <button
@@ -533,7 +522,9 @@ export function DashboardView({
                   <th className="py-3 px-4">Cust ID & Name</th>
                   <th className="py-3 px-4">Mobile</th>
                   <th className="py-3 px-4">Package</th>
-                  <th className="py-3 px-4 text-right">Net Bill</th>
+                  <th className="py-3 px-4 text-right">
+                    {kpiFilter === 'received' ? 'Paid Amount' : 'Net Bill'}
+                  </th>
                   <th className="py-3 px-4 text-right">Due / Balance</th>
                   <th className="py-3 px-4">Exp Date</th>
                   <th className="py-3 px-4 text-right">Actions</th>
@@ -552,8 +543,13 @@ export function DashboardView({
                     const rem = getExpiryRemainingLabel(c.expDate, referenceDate);
                     const paid = isCustomerPaid(c, referenceDate);
                     const paymentAgo = paid
-                      ? getPaymentAgoLabel(c.lastPaymentDate, referenceDate)
+                      ? getCustomerPaymentAgoLabel(c, referenceDate, receipts)
                       : null;
+                    const rowPaidAmount =
+                      kpiFilter === 'received'
+                        ? runningMonthBreakdown.customerAmounts.get(c.custId.trim().toLowerCase()) ??
+                          c.netBill
+                        : c.netBill;
                     const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
                     return (
                       <tr
@@ -583,7 +579,7 @@ export function DashboardView({
                           {c.packageName}
                         </td>
                         <td className="py-3 px-4 text-right font-mono-num font-semibold text-slate-900 dark:text-white">
-                          {formatTaka(c.netBill)}
+                          {formatTaka(rowPaidAmount)}
                         </td>
                         <td className="py-3 px-4 text-right font-mono-num font-bold">
                           {due > 0 ? (
@@ -634,16 +630,6 @@ export function DashboardView({
                             >
                               <MessageCircle className="h-3.5 w-3.5" />
                             </button>
-                            {canReceivePayment && (
-                              <button
-                                type="button"
-                                onClick={() => onQuickReceivePayment(c)}
-                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap"
-                              >
-                                <Banknote className="h-3.5 w-3.5" />
-                                Receive
-                              </button>
-                            )}
                           </div>
                         </td>
                       </tr>
@@ -651,6 +637,21 @@ export function DashboardView({
                   })
                 )}
               </tbody>
+              {kpiFilter === 'received' && kpiFilteredCustomers.length > 0 && (
+                <tfoot>
+                  <tr className="border-t border-emerald-500/30 bg-emerald-500/[0.08] text-xs font-extrabold text-slate-900 dark:text-white">
+                    <td colSpan={3} className="py-3 px-4">
+                      Total ({kpiFilteredCustomers.length} Paid in {runningMonthLabel})
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono-num text-emerald-700 dark:text-emerald-300">
+                      {formatTaka(metrics.receivedGrossMoney)}
+                    </td>
+                    <td colSpan={3} className="py-3 px-4 text-right font-mono-num text-emerald-700 dark:text-emerald-300">
+                      My Revenue (50%): {formatTaka(metrics.receivedMoney)}
+                    </td>
+                  </tr>
+                </tfoot>
+              )}
             </table>
           </div>
         </section>
@@ -664,7 +665,7 @@ export function DashboardView({
               Upcoming ({upcomingExpiryCustomers.length})
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              সকল আপকামিং মেয়াদ ও বকেয়া গ্রাহক · Direct Call, WhatsApp & Receive Money
+              সকল আপকামিং মেয়াদ ও বকেয়া গ্রাহক · Direct Call & WhatsApp
             </p>
           </div>
           <button
@@ -749,7 +750,7 @@ export function DashboardView({
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-2 pt-0.5">
+                  <div className="grid grid-cols-2 gap-2 pt-0.5">
                     <a
                       href={`tel:${sanitizePhoneForTel(c.mobile)}`}
                       aria-label={`Call ${c.name}`}
@@ -767,19 +768,6 @@ export function DashboardView({
                       <MessageCircle className="h-3.5 w-3.5" />
                       WhatsApp
                     </button>
-                    {canReceivePayment ? (
-                      <button
-                        type="button"
-                        onClick={() => onQuickReceivePayment(c)}
-                        aria-label={`Receive money for ${c.name}`}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 text-white py-2 text-xs font-bold shadow-xs active:scale-95 transition-transform"
-                      >
-                        <Banknote className="h-3.5 w-3.5" />
-                        Receive
-                      </button>
-                    ) : (
-                      <div />
-                    )}
                   </div>
                 </div>
               );
@@ -897,17 +885,6 @@ export function DashboardView({
                             <MessageCircle className="h-3.5 w-3.5" />
                             WhatsApp
                           </button>
-                          {canReceivePayment && (
-                            <button
-                              type="button"
-                              onClick={() => onQuickReceivePayment(c)}
-                              aria-label={`Receive money for ${c.name}`}
-                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
-                            >
-                              <Banknote className="h-3.5 w-3.5" />
-                              Receive Money
-                            </button>
-                          )}
                         </div>
                       </td>
                     </tr>

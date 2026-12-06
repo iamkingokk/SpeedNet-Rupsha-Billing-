@@ -2,7 +2,6 @@ import {
   AlertTriangle,
   BadgeCheck,
   BellRing,
-  CreditCard,
   FileCode2,
   LayoutDashboard,
   UploadCloud,
@@ -32,7 +31,6 @@ interface NavItemDef {
 export const NAV_ITEMS: NavItemDef[] = [
   { id: 'dashboard', label: 'Dashboard', bengali: 'ড্যাশবোর্ড', icon: LayoutDashboard },
   { id: 'dueAlert', label: 'Due Alert', bengali: 'বকেয়া ও মেয়াদ এলার্ট', icon: AlertTriangle },
-  { id: 'accounts', label: 'Accounts', bengali: 'অ্যাকাউন্টস ডেস্ক', icon: CreditCard },
   { id: 'paidCustomers', label: 'Paid Customers', bengali: 'পেইড গ্রাহক', icon: BadgeCheck },
   { id: 'customers', label: 'Customers', bengali: 'গ্রাহক তালিকা', icon: Users },
   { id: 'dataUpload', label: 'Data Upload', bengali: 'ডাটা আপলোড', icon: UploadCloud },

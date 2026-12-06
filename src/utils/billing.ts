@@ -246,6 +246,34 @@ export function getExpiryCategory(expDate: string, referenceDate: string): Expir
   return 'safe';
 }
 
+/**
+ * Compares two date strings chronologically (earliest expiry date first, invalid dates last).
+ */
+export function compareExpDateAscending(expA: string, expB: string): number {
+  const msA = isoToUtcDayMs(expA);
+  const msB = isoToUtcDayMs(expB);
+  if (msA === null && msB === null) return 0;
+  if (msA === null) return 1;
+  if (msB === null) return -1;
+  return msA - msB;
+}
+
+/**
+ * Sorts customer-like rows serially by expDate ascending (e.g. 7 Dec -> 8 Dec -> 9 Dec),
+ * breaking identical dates numerically by custId.
+ */
+export function sortCustomersByExpiryAsc<T extends Pick<Customer, 'expDate' | 'custId'>>(
+  list: T[]
+): T[] {
+  return [...list].sort((a, b) => {
+    const diff = compareExpDateAscending(a.expDate, b.expDate);
+    if (diff !== 0) return diff;
+    return String(a.custId || '').localeCompare(String(b.custId || ''), undefined, {
+      numeric: true,
+    });
+  });
+}
+
 const BENGALI_DIGITS = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
 
 export function toBengaliDigits(input: number | string): string {
@@ -393,6 +421,64 @@ export function getPaymentAgoLabel(
 }
 
 /**
+ * Resolves the effective payment date for a Paid customer:
+ * - Uses explicit `lastPaymentDate` when present and from the current billing cycle (<=45 days before expDate,
+ *   or matching a multi-month receipt).
+ * - Otherwise infers it from `subtractCalendarMonths(expDate, 1)` (clamped to `referenceDate` if in the future)
+ *   so imported/Google Sheet Paid customers always display "পেমেন্ট করেছে X দিন আগে".
+ */
+export function resolveCustomerPaymentDate(
+  customer: Pick<Customer, 'custId' | 'lastPaymentDate' | 'expDate' | 'balance' | 'status'>,
+  referenceDate: string,
+  receipts: PaymentReceipt[] = []
+): string | undefined {
+  const normalizedExplicit = parseFlexibleDate(customer.lastPaymentDate) || undefined;
+  if (!isCustomerPaid(customer, referenceDate)) {
+    return normalizedExplicit;
+  }
+
+  const key = String(customer.custId || '').trim().toLowerCase();
+  const normalizedExp = parseFlexibleDate(customer.expDate) || customer.expDate;
+
+  if (normalizedExplicit) {
+    const hasMultiMonthReceipt =
+      Boolean(key) &&
+      receipts.some(
+        (r) =>
+          String(r.custId || '').trim().toLowerCase() === key &&
+          r.extendDays > 35 &&
+          (parseFlexibleDate(r.newExpDate) || r.newExpDate) === normalizedExp
+      );
+    if (hasMultiMonthReceipt) {
+      return normalizedExplicit;
+    }
+
+    const cycleGap = getDaysBetweenISO(normalizedExplicit, normalizedExp);
+    if (cycleGap !== null && cycleGap >= 0 && cycleGap <= 45) {
+      return normalizedExplicit;
+    }
+  }
+
+  const inferred = subtractCalendarMonths(normalizedExp, 1);
+  if (!inferred) return normalizedExplicit;
+  const daysFromRef = getDaysBetweenISO(referenceDate, inferred);
+  if (daysFromRef !== null && daysFromRef > 0) {
+    return referenceDate;
+  }
+  return inferred;
+}
+
+export function getCustomerPaymentAgoLabel(
+  customer: Pick<Customer, 'custId' | 'lastPaymentDate' | 'expDate' | 'balance' | 'status'>,
+  referenceDate: string,
+  receipts: PaymentReceipt[] = []
+): PaymentAgoLabel | null {
+  if (!isCustomerPaid(customer, referenceDate)) return null;
+  const effectiveDate = resolveCustomerPaymentDate(customer, referenceDate, receipts);
+  return getPaymentAgoLabel(effectiveDate, referenceDate);
+}
+
+/**
  * Returns remaining days (>= 0) while a customer's automatic 30-day "নিউ কানেকশন" tag is active,
  * or null once expired / absent.
  */
@@ -496,12 +582,17 @@ export interface RunningMonthPaidBreakdown {
   monthKey: string | null;
   grossPaidAmount: number;
   paidCustKeys: Set<string>;
+  customerAmounts: Map<string, number>;
 }
 
 /**
- * Aggregates gross paid amount and unique paid customer keys strictly for the running month
- * (from payment receipts dated in that month, plus customers whose lastPaymentDate is in that
- * month without a duplicate receipt in the same month).
+ * Aggregates gross paid amount and unique paid customer keys strictly for the running month:
+ * 1) Payment receipts dated in the running month (`receipt.paymentDate` in `YYYY-MM`).
+ * 2) Active, non-due customers (`balance >= 0`, `status !== 'Disabled'`) who either:
+ *    - have `lastPaymentDate` in the running month, OR
+ *    - have no `lastPaymentDate` (or a stale prior-cycle `lastPaymentDate` >45 days before `expDate`
+ *      not from a multi-month receipt) and their `expDate` is 1 month ahead of the running month
+ *      (e.g., paid in December => `expDate` in January).
  */
 export function getRunningMonthPaidBreakdown(
   customers: Customer[],
@@ -510,18 +601,27 @@ export function getRunningMonthPaidBreakdown(
 ): RunningMonthPaidBreakdown {
   const monthKey = getYearMonthKey(referenceDate);
   const paidCustKeys = new Set<string>();
+  const customerAmounts = new Map<string, number>();
   let grossPaidAmount = 0;
 
   if (!monthKey) {
-    return { monthKey: null, grossPaidAmount: 0, paidCustKeys };
+    return { monthKey: null, grossPaidAmount: 0, paidCustKeys, customerAmounts };
   }
 
+  const multiMonthReceiptKeys = new Set<string>();
+
   for (const r of receipts) {
-    if (getYearMonthKey(r.paymentDate) !== monthKey) continue;
-    grossPaidAmount += Math.max(0, Math.round(r.amount));
     const key = String(r.custId || '').trim().toLowerCase();
+    if (key && r.extendDays > 35) {
+      const normalizedNewExp = parseFlexibleDate(r.newExpDate) || r.newExpDate;
+      multiMonthReceiptKeys.add(`${key}|${normalizedNewExp}`);
+    }
+    if (getYearMonthKey(r.paymentDate) !== monthKey) continue;
+    const amt = Math.max(0, Math.round(r.amount));
+    grossPaidAmount += amt;
     if (key) {
       paidCustKeys.add(key);
+      customerAmounts.set(key, (customerAmounts.get(key) || 0) + amt);
     }
   }
 
@@ -530,12 +630,40 @@ export function getRunningMonthPaidBreakdown(
     if (getCustomerDueAmount(c) > 0) continue;
     const key = String(c.custId || '').trim().toLowerCase();
     if (!key || paidCustKeys.has(key)) continue;
-    if (getYearMonthKey(c.lastPaymentDate) !== monthKey) continue;
-    grossPaidAmount += Math.max(0, Math.round(c.netBill));
-    paidCustKeys.add(key);
+
+    const amt = Math.max(0, Math.round(c.netBill));
+    const explicitMonth = getYearMonthKey(c.lastPaymentDate);
+    if (explicitMonth === monthKey) {
+      grossPaidAmount += amt;
+      paidCustKeys.add(key);
+      customerAmounts.set(key, amt);
+      continue;
+    }
+
+    // Active paid customer without a running-month receipt: check if their expiry is in the next month
+    // (e.g. paid in December 2026 => expDate in January 2027) when lastPaymentDate is missing or stale.
+    if (!isCustomerPaid(c, referenceDate)) continue;
+
+    const normalizedExp = parseFlexibleDate(c.expDate) || c.expDate;
+    if (multiMonthReceiptKeys.has(`${key}|${normalizedExp}`)) continue;
+
+    const cycleGapDays = c.lastPaymentDate
+      ? getDaysBetweenISO(c.lastPaymentDate, c.expDate)
+      : null;
+    const isMissingOrStalePayDate =
+      !explicitMonth || (cycleGapDays !== null && cycleGapDays > 45);
+
+    if (!isMissingOrStalePayDate) continue;
+
+    const inferredPayDate = subtractCalendarMonths(c.expDate, 1);
+    if (getYearMonthKey(inferredPayDate || undefined) === monthKey) {
+      grossPaidAmount += amt;
+      paidCustKeys.add(key);
+      customerAmounts.set(key, amt);
+    }
   }
 
-  return { monthKey, grossPaidAmount, paidCustKeys };
+  return { monthKey, grossPaidAmount, paidCustKeys, customerAmounts };
 }
 
 export const REVENUE_SHARE_RATE = 0.5;

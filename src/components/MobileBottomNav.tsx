@@ -1,7 +1,6 @@
 import {
   AlertTriangle,
   BadgeCheck,
-  CreditCard,
   LayoutDashboard,
   Menu,
 } from 'lucide-react';
@@ -35,7 +34,7 @@ export function MobileBottomNav({
         aria-label="Mobile app navigation"
         className="glass-bottom-nav pointer-events-auto rounded-2xl px-1.5 py-1.5 max-w-md mx-auto"
       >
-        <div className="grid grid-cols-5 items-end">
+        <div className="grid grid-cols-4 items-center">
           {employee.permissions.dashboard ? (
             <button
               type="button"
@@ -74,36 +73,6 @@ export function MobileBottomNav({
                 )}
               </div>
               <span className="text-[10px] leading-tight">Due Alert</span>
-            </button>
-          ) : (
-            <div />
-          )}
-
-          {employee.permissions.accounts ? (
-            <button
-              type="button"
-              onClick={() => onSelectSection('accounts')}
-              aria-current={activeSection === 'accounts' ? 'page' : undefined}
-              className="flex flex-col items-center justify-center -mt-5 active:scale-95 transition-transform"
-            >
-              <span
-                className={`flex h-12 w-12 items-center justify-center rounded-2xl shadow-xl shadow-emerald-600/35 transition-all ${
-                  activeSection === 'accounts'
-                    ? 'bg-gradient-to-br from-emerald-500 to-teal-600 text-white ring-4 ring-emerald-500/30'
-                    : 'bg-gradient-to-br from-emerald-500 via-teal-500 to-cyan-600 text-white'
-                }`}
-              >
-                <CreditCard className="h-5 w-5" />
-              </span>
-              <span
-                className={`text-[10px] mt-1 leading-tight ${
-                  activeSection === 'accounts'
-                    ? 'text-emerald-700 dark:text-emerald-300 font-bold'
-                    : 'text-slate-700 dark:text-slate-300 font-semibold'
-                }`}
-              >
-                Receive
-              </span>
             </button>
           ) : (
             <div />

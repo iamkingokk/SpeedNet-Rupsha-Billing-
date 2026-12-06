@@ -16,6 +16,7 @@ import {
   formatLongDate,
   fromBengaliDigits,
   getCustomerDueAmount,
+  getCustomerPaymentAgoLabel,
   getExpiryCategory,
   getExpiryRemainingLabel,
   getNewConnectionRemainingDays,
@@ -24,6 +25,7 @@ import {
   isNewConnectionCustomer,
   normalizeBdMobile,
   parseFlexibleDate,
+  sortCustomersByExpiryAsc,
   subtractCalendarMonths,
 } from './billing';
 import type { Customer, PaymentReceipt } from '../types/portal';
@@ -364,6 +366,102 @@ test('merged receivedMoney tracks running month paid bills only (50% share) whil
   assert.equal(decAfterPay.receivedCustomerCount, 2);
 });
 
+test('December My Revenue includes active paid customers expiring in January even without explicit lastPaymentDate', () => {
+  const customers: Customer[] = [
+    {
+      id: 'd1',
+      custId: '30001',
+      name: 'Dec Paid Jan Exp (No PayDate)',
+      mobile: '01711000011',
+      packageName: '50 Mbps',
+      netBill: 2000,
+      balance: 0,
+      expDate: '2027-01-05',
+      status: 'Active',
+      updatedAt: '2026-12-05T00:00:00Z',
+    },
+    {
+      id: 'd2',
+      custId: '30002',
+      name: 'Dec Paid Jan Exp (Stale Nov PayDate)',
+      mobile: '01711000012',
+      packageName: '50 Mbps',
+      netBill: 1755,
+      balance: 0,
+      expDate: '2027-01-10',
+      lastPaymentDate: '2026-11-10',
+      status: 'Active',
+      updatedAt: '2026-12-06T00:00:00Z',
+    },
+    {
+      id: 'd3',
+      custId: '30003',
+      name: 'Nov Paid Dec Exp (Excluded from Dec)',
+      mobile: '01711000013',
+      packageName: '30 Mbps',
+      netBill: 525,
+      balance: 0,
+      expDate: '2026-12-25',
+      status: 'Active',
+      updatedAt: '2026-11-25T00:00:00Z',
+    },
+    {
+      id: 'd4',
+      custId: '30004',
+      name: 'Nov 2-Month Receipt Jan Exp (Excluded from Dec)',
+      mobile: '01711000014',
+      packageName: '50 Mbps',
+      netBill: 1000,
+      balance: 0,
+      expDate: '2027-01-14',
+      lastPaymentDate: '2026-11-15',
+      status: 'Active',
+      updatedAt: '2026-11-15T00:00:00Z',
+    },
+  ];
+
+  const receipts: PaymentReceipt[] = [
+    {
+      id: 'r-2m',
+      invoiceNo: 'SPNET-2611-9001',
+      custId: '30004',
+      customerName: 'Nov 2-Month Receipt Jan Exp (Excluded from Dec)',
+      customerMobile: '01711000014',
+      packageName: '50 Mbps',
+      amount: 2000,
+      method: 'Cash',
+      paymentDate: '2026-11-15',
+      extendDays: 60,
+      previousExpDate: '2026-11-15',
+      newExpDate: '2027-01-14',
+      receivedBy: 'Admin',
+      receivedById: 'emp-admin',
+      createdAt: '2026-11-15T10:00:00Z',
+    },
+  ];
+
+  const dash = calculateDashboardMetrics(customers, receipts, '2026-12-06');
+  assert.equal(dash.receivedGrossMoney, 3755);
+  assert.equal(dash.receivedMoney, 1878);
+  assert.equal(dash.receivedCustomerCount, 2);
+
+  // Explicit verification of inferred payment-ago labels for Google Sheet rows without lastPaymentDate
+  assert.equal(
+    getCustomerPaymentAgoLabel(
+      { custId: '15000', balance: 0, status: 'Active', expDate: '2027-01-04' },
+      '2026-12-07'
+    )?.bengali,
+    'পেমেন্ট করেছে ৩ দিন আগে'
+  );
+  assert.equal(
+    getCustomerPaymentAgoLabel(
+      { custId: '15020', balance: 0, status: 'Active', expDate: '2027-01-02' },
+      '2026-12-07'
+    )?.bengali,
+    'পেমেন্ট করেছে ৫ দিন আগে'
+  );
+});
+
 test('balance 0 shows as Paid until expiry date, while negative balance (-525) shows as Due', () => {
   const paidBeforeExpiry: Customer = {
     id: 'p1',
@@ -527,4 +625,27 @@ test('buildNoticeTickerItems includes expired and due non-disabled customers sor
   assert.equal(items[1].name, 'Insan');
   assert.equal(items[1].isExpired, false);
   assert.equal(items[1].statusText, 'Due ৳ 525');
+});
+
+test('sortCustomersByExpiryAsc orders customers serially from earliest expiry date onward (e.g. 7 Dec -> 8 Dec -> 2 Jan)', () => {
+  const unsorted = [
+    { custId: '15025', expDate: '2027-01-05' },
+    { custId: '15009', expDate: '2026-12-09' },
+    { custId: '15008', expDate: '2026-12-08' },
+    { custId: '15012', expDate: '2026-11-28' },
+    { custId: '15007', expDate: '2026-12-07' },
+    { custId: '15002', expDate: '2026-12-08' },
+  ];
+  const sorted = sortCustomersByExpiryAsc(unsorted);
+  assert.deepEqual(
+    sorted.map((x) => `${x.expDate}:${x.custId}`),
+    [
+      '2026-11-28:15012',
+      '2026-12-07:15007',
+      '2026-12-08:15002',
+      '2026-12-08:15008',
+      '2026-12-09:15009',
+      '2027-01-05:15025',
+    ]
+  );
 });

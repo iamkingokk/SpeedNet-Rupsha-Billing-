@@ -1,6 +1,5 @@
 import {
   AlertTriangle,
-  Banknote,
   BellRing,
   Check,
   Copy,
@@ -24,6 +23,7 @@ import {
   getExpiryRemainingLabel,
   HELPLINE_NUMBER,
   sanitizePhoneForTel,
+  sortCustomersByExpiryAsc,
 } from '../utils/billing';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
@@ -31,9 +31,7 @@ interface DueAlertViewProps {
   customers: Customer[];
   referenceDate: string;
   initialBucket: ExpiryCategory | 'all';
-  canReceivePayment: boolean;
   onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
-  onQuickReceivePayment: (customer: Customer) => void;
   onOpenDiscord?: () => void;
 }
 
@@ -56,9 +54,7 @@ export function DueAlertView({
   customers,
   referenceDate,
   initialBucket,
-  canReceivePayment,
   onOpenWhatsApp,
-  onQuickReceivePayment,
   onOpenDiscord,
 }: DueAlertViewProps) {
   const [selectedTab, setSelectedTab] = useState<'all' | Exclude<ExpiryCategory, 'safe'>>(
@@ -67,19 +63,14 @@ export function DueAlertView({
   const [bulkQueueOpen, setBulkQueueOpen] = useState(false);
   const [copiedAllBulk, setCopiedAllBulk] = useState(false);
 
-  // Sync if user navigated from Dashboard bucket click
+  // Sync if user navigated from Dashboard bucket click (ordered serially by expiry date)
   const alertCustomers = useMemo(() => {
-    return customers
-      .filter((c) => {
-        if (c.status === 'Disabled') return false;
-        const cat = getExpiryCategory(c.expDate, referenceDate);
-        return cat !== 'safe' || getCustomerDueAmount(c) > 0;
-      })
-      .sort(
-        (a, b) =>
-          getDaysUntilExpiry(a.expDate, referenceDate) -
-          getDaysUntilExpiry(b.expDate, referenceDate)
-      );
+    const matched = customers.filter((c) => {
+      if (c.status === 'Disabled') return false;
+      const cat = getExpiryCategory(c.expDate, referenceDate);
+      return cat !== 'safe' || getCustomerDueAmount(c) > 0;
+    });
+    return sortCustomersByExpiryAsc(matched);
   }, [customers, referenceDate]);
 
   const bucketCounts = useMemo(() => {
@@ -415,7 +406,7 @@ export function DueAlertView({
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-2 gap-2">
                     <a
                       href={`tel:${sanitizePhoneForTel(c.mobile)}`}
                       aria-label={`Call ${c.name}`}
@@ -433,19 +424,6 @@ export function DueAlertView({
                       <MessageCircle className="h-3.5 w-3.5" />
                       WhatsApp
                     </button>
-                    {canReceivePayment ? (
-                      <button
-                        type="button"
-                        onClick={() => onQuickReceivePayment(c)}
-                        aria-label={`Receive payment for ${c.name}`}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-600/40 bg-emerald-500/12 py-2 text-xs font-bold text-emerald-800 dark:text-emerald-300 active:scale-95 transition-transform"
-                      >
-                        <Banknote className="h-3.5 w-3.5" />
-                        Pay
-                      </button>
-                    ) : (
-                      <div />
-                    )}
                   </div>
                 </div>
               );
@@ -567,17 +545,6 @@ export function DueAlertView({
                             <MessageCircle className="h-3.5 w-3.5" />
                             WhatsApp
                           </button>
-                          {canReceivePayment && (
-                            <button
-                              type="button"
-                              onClick={() => onQuickReceivePayment(c)}
-                              aria-label={`Receive payment for ${c.name}`}
-                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/40 bg-emerald-500/12 hover:bg-emerald-500/20 px-2.5 py-1.5 text-xs font-bold text-emerald-800 dark:text-emerald-300"
-                            >
-                              <Banknote className="h-3.5 w-3.5" />
-                              Pay
-                            </button>
-                          )}
                         </div>
                       </td>
                     </tr>
