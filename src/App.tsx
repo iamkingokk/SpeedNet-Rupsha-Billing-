@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { api, setAuthToken } from './api/client';
+import { api, setAuthToken, setOnUnauthorized } from './api/client';
 import { AccountsView } from './components/AccountsView';
 import { AppsScriptView } from './components/AppsScriptView';
 import { CustomersView } from './components/CustomersView';
@@ -12,6 +12,7 @@ import { HeaderBar } from './components/HeaderBar';
 import { InvoiceModal } from './components/InvoiceModal';
 import { LoginPage } from './components/LoginPage';
 import { MobileBottomNav } from './components/MobileBottomNav';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { PaidCustomersView } from './components/PaidCustomersView';
 import { QuickPaymentModal } from './components/QuickPaymentModal';
 import { NAV_ITEMS, Sidebar } from './components/Sidebar';
@@ -79,23 +80,6 @@ export default function App() {
     }, 3200);
   }, []);
 
-  const loadAuthStatus = useCallback(async () => {
-    setAuthLoading(true);
-    try {
-      const status = await api.getAuthStatus();
-      setNeedsSetup(status.needsSetup);
-      setSheetsWarning(status.sheetsWarning || null);
-    } catch {
-      setNeedsSetup(false);
-    } finally {
-      setAuthLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadAuthStatus();
-  }, [loadAuthStatus]);
-
   const loadPortalData = useCallback(
     async (refreshFromSheets = false) => {
       setRefreshing(true);
@@ -114,17 +98,67 @@ export default function App() {
     [showToast]
   );
 
+  const selectSection = useCallback((sec: NavSection) => {
+    setActiveSection(sec);
+    if (sec === 'dueAlert') setDueBucketFilter('all');
+    try {
+      const targetHash = `#${sec}`;
+      if (window.location.hash !== targetHash) {
+        window.history.replaceState(null, '', targetHash);
+      }
+    } catch {
+      // ignore history restrictions
+    }
+  }, []);
+
   const handleAuthSuccess = useCallback(
     (emp: EmployeePublic) => {
       setEmployee(emp);
       setNeedsSetup(false);
-      // Select first permitted section
+      // Restore URL hash section if permitted; otherwise select first permitted section
+      const rawHash =
+        typeof window !== 'undefined' ? window.location.hash.replace(/^#/, '') : '';
+      const hashItem = NAV_ITEMS.find(
+        (item) => item.id === rawHash && emp.permissions[item.id]
+      );
       const firstPermitted = NAV_ITEMS.find((item) => emp.permissions[item.id]);
-      setActiveSection(firstPermitted ? firstPermitted.id : 'dashboard');
+      const nextSection = hashItem ? hashItem.id : firstPermitted ? firstPermitted.id : 'dashboard';
+      setActiveSection(nextSection);
       void loadPortalData();
     },
     [loadPortalData]
   );
+
+  const loadAuthStatus = useCallback(async () => {
+    setAuthLoading(true);
+    try {
+      const status = await api.getAuthStatus();
+      setNeedsSetup(status.needsSetup);
+      setSheetsWarning(status.sheetsWarning || null);
+      if (status.employee) {
+        handleAuthSuccess(status.employee);
+      }
+    } catch {
+      setNeedsSetup(false);
+    } finally {
+      setAuthLoading(false);
+    }
+  }, [handleAuthSuccess]);
+
+  useEffect(() => {
+    void loadAuthStatus();
+  }, [loadAuthStatus]);
+
+  useEffect(() => {
+    setOnUnauthorized(() => {
+      setEmployee(null);
+      setCustomers([]);
+      setReceipts([]);
+      setEmployees([]);
+      void loadAuthStatus();
+    });
+    return () => setOnUnauthorized(null);
+  }, [loadAuthStatus]);
 
   const handleLogout = useCallback(async () => {
     try {
@@ -137,6 +171,13 @@ export default function App() {
     setCustomers([]);
     setReceipts([]);
     setEmployees([]);
+    try {
+      if (window.location.hash) {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+    } catch {
+      // ignore
+    }
     void loadAuthStatus();
   }, [loadAuthStatus]);
 
@@ -259,13 +300,16 @@ export default function App() {
 
   if (!employee) {
     return (
-      <LoginPage
-        needsSetup={needsSetup}
-        sheetsWarning={sheetsWarning}
-        darkMode={darkMode}
-        onToggleTheme={() => setDarkMode((d) => !d)}
-        onAuthSuccess={handleAuthSuccess}
-      />
+      <>
+        <LoginPage
+          needsSetup={needsSetup}
+          sheetsWarning={sheetsWarning}
+          darkMode={darkMode}
+          onToggleTheme={() => setDarkMode((d) => !d)}
+          onAuthSuccess={handleAuthSuccess}
+        />
+        <OfflineIndicator />
+      </>
     );
   }
 
@@ -275,10 +319,7 @@ export default function App() {
     <div className="portal-canvas min-h-screen flex text-slate-900 dark:text-slate-100">
       <Sidebar
         activeSection={activeSection}
-        onSelectSection={(sec) => {
-          setActiveSection(sec);
-          if (sec === 'dueAlert') setDueBucketFilter('all');
-        }}
+        onSelectSection={selectSection}
         employee={employee}
         alertCount={alertCount}
         mobileOpen={mobileNavOpen}
@@ -293,7 +334,7 @@ export default function App() {
           refreshing={refreshing}
           onToggleTheme={() => setDarkMode((d) => !d)}
           onRefresh={() => void loadPortalData(true)}
-          onGoReceivePayment={() => setActiveSection('accounts')}
+          onGoReceivePayment={() => selectSection('accounts')}
           onLogout={() => void handleLogout()}
           onOpenMobileMenu={() => setMobileNavOpen(true)}
         />
@@ -439,12 +480,11 @@ export default function App() {
         activeSection={activeSection}
         employee={employee}
         alertCount={alertCount}
-        onSelectSection={(sec) => {
-          setActiveSection(sec);
-          if (sec === 'dueAlert') setDueBucketFilter('all');
-        }}
+        onSelectSection={selectSection}
         onOpenDrawer={() => setMobileNavOpen(true)}
       />
+
+      <OfflineIndicator />
 
       {/* Toast Feedback */}
       {toast && (

@@ -1,5 +1,6 @@
 import { Banknote, LogOut, Menu, Moon, RefreshCw, Sun, Wifi } from 'lucide-react';
 import type { EmployeePublic, NavSection } from '../types/portal';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface HeaderBarProps {
   activeSection: NavSection;
@@ -67,6 +68,8 @@ export function HeaderBar({
       </div>
 
       <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <PWAInstallButton variant="header" />
+
         <button
           type="button"
           onClick={onRefresh}

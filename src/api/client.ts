@@ -9,8 +9,9 @@ import type {
   UploadPreviewRow,
 } from '../types/portal';
 
-// Token kept strictly in memory (never localStorage or sessionStorage)
+// In-memory Bearer token fallback alongside HttpOnly Partitioned session cookie
 let authToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   authToken = token;
@@ -20,18 +21,36 @@ export function getAuthToken(): string | null {
   return authToken;
 }
 
+export function setOnUnauthorized(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {});
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
+  headers.set('X-Requested-With', 'SpeedNetPortal');
   if (authToken) {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
 
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(path, {
+    ...options,
+    headers,
+    credentials: 'include',
+  });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (
+      res.status === 401 &&
+      !path.startsWith('/api/auth/login') &&
+      !path.startsWith('/api/auth/setup') &&
+      !path.startsWith('/api/auth/status')
+    ) {
+      authToken = null;
+      unauthorizedHandler?.();
+    }
     throw new Error(data?.error || `Request failed (${res.status})`);
   }
   return data as T;
@@ -41,6 +60,7 @@ export const api = {
   getAuthStatus: () =>
     apiFetch<{
       needsSetup: boolean;
+      employee?: EmployeePublic | null;
       sheetsConnected?: boolean;
       sheetsWarning?: string | null;
     }>('/api/auth/status'),

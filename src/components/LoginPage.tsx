@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { api, setAuthToken } from '../api/client';
 import type { EmployeePublic } from '../types/portal';
 import { fromBengaliDigits, normalizeBdMobile } from '../utils/billing';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface LoginPageProps {
   needsSetup: boolean;
@@ -77,14 +78,17 @@ export function LoginPage({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
-          className="glass-panel flex h-10 w-10 items-center justify-center rounded-xl text-slate-700 dark:text-amber-300 hover:scale-[1.03] transition-transform"
-        >
-          {darkMode ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
-        </button>
+        <div className="flex items-center gap-2">
+          <PWAInstallButton variant="login" />
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+            className="glass-panel flex h-10 w-10 items-center justify-center rounded-xl text-slate-700 dark:text-amber-300 hover:scale-[1.03] transition-transform"
+          >
+            {darkMode ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
+          </button>
+        </div>
       </div>
 
       <main className="flex-1 flex items-center justify-center py-8">

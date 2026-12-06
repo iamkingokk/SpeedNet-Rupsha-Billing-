@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createSessionToken,
+  parseSessionCookie,
   revokeSessionToken,
+  SESSION_COOKIE_NAME,
   SESSION_TTL_MS,
   verifySessionToken,
 } from './session';
@@ -31,4 +33,16 @@ test('stateless HMAC session tokens verify cleanly and reject tampering or expir
   // Revoked token must fail immediately
   revokeSessionToken(token, now + 2000);
   assert.equal(verifySessionToken(token, now + 2000), null);
+});
+
+test('parseSessionCookie safely extracts session cookie from multi-cookie headers', () => {
+  const token = createSessionToken('emp-admin');
+  const encoded = encodeURIComponent(token);
+  assert.equal(
+    parseSessionCookie(`other=123; ${SESSION_COOKIE_NAME}=${encoded}; theme=dark`),
+    token
+  );
+  assert.equal(parseSessionCookie(`${SESSION_COOKIE_NAME}=`), null);
+  assert.equal(parseSessionCookie('other=123'), null);
+  assert.equal(parseSessionCookie(undefined), null);
 });

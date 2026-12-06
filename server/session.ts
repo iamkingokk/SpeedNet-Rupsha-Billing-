@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 
-export const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const SESSION_COOKIE_NAME = 'speednet_session';
 
 interface SessionPayload {
   sub: string;
@@ -131,4 +132,23 @@ export function revokeSessionToken(token: string, nowMs: number = Date.now()): v
     revokedTokens.set(verified.jti, verified.exp);
     pruneRevoked(nowMs);
   }
+}
+
+export function parseSessionCookie(cookieHeader?: string): string | null {
+  if (!cookieHeader || typeof cookieHeader !== 'string') return null;
+  const pairs = cookieHeader.split(';');
+  for (const pair of pairs) {
+    const eqIndex = pair.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = pair.slice(0, eqIndex).trim();
+    if (key !== SESSION_COOKIE_NAME) continue;
+    const rawVal = pair.slice(eqIndex + 1).trim();
+    if (!rawVal) return null;
+    try {
+      return decodeURIComponent(rawVal).trim() || null;
+    } catch {
+      return rawVal || null;
+    }
+  }
+  return null;
 }

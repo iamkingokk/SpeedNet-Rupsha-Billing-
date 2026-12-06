@@ -32,7 +32,10 @@ import {
 import {
   createSessionToken,
   hasStableSessionKey,
+  parseSessionCookie,
   revokeSessionToken,
+  SESSION_COOKIE_NAME,
+  SESSION_TTL_MS,
   verifySessionToken,
 } from './session.js';
 import {
@@ -383,15 +386,81 @@ export async function ensureHydrated(options?: {
   return hydrationInFlight;
 }
 
-function getAuthenticatedEmployee(req: Request): StoredEmployee | null {
+function setSessionCookie(res: Response, token: string): void {
+  const maxAgeSeconds = Math.floor(SESSION_TTL_MS / 1000);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${maxAgeSeconds}`,
+    'HttpOnly',
+    'Secure',
+    'SameSite=None',
+    'Partitioned',
+  ];
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(res: Response): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+    'HttpOnly',
+    'Secure',
+    'SameSite=None',
+    'Partitioned',
+  ];
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function verifyCsrfForCookieMutation(req: Request): boolean {
+  const requestedWith = req.get('x-requested-with');
+  if (requestedWith !== 'SpeedNetPortal') {
+    return false;
+  }
+  const originHeader = req.get('origin');
+  if (originHeader) {
+    try {
+      const originHost = new URL(originHeader).host;
+      const expectedHost = (req.get('x-forwarded-host') || req.get('host') || '')
+        .split(',')[0]
+        .trim();
+      if (expectedHost && originHost !== expectedHost) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getAuthenticatedEmployee(
+  req: Request
+): { employee: StoredEmployee; viaCookie: boolean } | null {
   const header = req.headers.authorization || '';
-  if (!header.startsWith('Bearer ')) return null;
-  const token = header.slice(7).trim();
-  if (!token) return null;
-  const verified = verifySessionToken(token);
-  if (!verified) return null;
-  const emp = db.employees.find((e) => e.id === verified.employeeId && e.active);
-  return emp || null;
+  if (header.startsWith('Bearer ')) {
+    const token = header.slice(7).trim();
+    if (token) {
+      const verified = verifySessionToken(token);
+      if (verified) {
+        const emp = db.employees.find((e) => e.id === verified.employeeId && e.active);
+        if (emp) return { employee: emp, viaCookie: false };
+      }
+    }
+  }
+
+  const cookieToken = parseSessionCookie(req.headers.cookie);
+  if (cookieToken) {
+    const verified = verifySessionToken(cookieToken);
+    if (verified) {
+      const emp = db.employees.find((e) => e.id === verified.employeeId && e.active);
+      if (emp) return { employee: emp, viaCookie: true };
+    }
+  }
+
+  return null;
 }
 
 interface AuthedRequest extends Request {
@@ -405,13 +474,13 @@ async function requireAuth(
 ): Promise<void> {
   try {
     await ensureHydrated();
-    let emp = getAuthenticatedEmployee(req);
-    if (!emp && isSheetsDatabaseConfigured(db.appsScriptUrl)) {
+    let authResult = getAuthenticatedEmployee(req);
+    if (!authResult && isSheetsDatabaseConfigured(db.appsScriptUrl)) {
       // Re-check once against live Google Sheet in case employee was added on another instance
       await ensureHydrated({ force: true, pushIfEmpty: false });
-      emp = getAuthenticatedEmployee(req);
+      authResult = getAuthenticatedEmployee(req);
     }
-    if (!emp) {
+    if (!authResult) {
       const errorMsg =
         IS_SERVERLESS && !hasStableSessionKey()
           ? 'সেশন বিচ্ছিন্ন হয়েছে। Vercel-এ স্থায়ী লগইন ও Google Sheet কানেকশনের জন্য Vercel Project Settings -> Environment Variables-এ GOOGLE_APPS_SCRIPT_URL যোগ করে Redeploy করুন।'
@@ -419,7 +488,14 @@ async function requireAuth(
       res.status(401).json({ error: errorMsg });
       return;
     }
-    req.employee = emp;
+
+    const isMutation = !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
+    if (authResult.viaCookie && isMutation && !verifyCsrfForCookieMutation(req)) {
+      res.status(403).json({ error: 'Cross-site request rejected. Please refresh the portal.' });
+      return;
+    }
+
+    req.employee = authResult.employee;
     next();
   } catch (err) {
     next(err);
@@ -640,9 +716,10 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Auth status (public) — hydrates from Google Sheet first; never exposes private mobile numbers
-  app.get('/api/auth/status', async (_req, res, next) => {
+  // Auth status (public) — hydrates from Google Sheet first & restores active cookie session if present
+  app.get('/api/auth/status', async (req, res, next) => {
     try {
+      res.setHeader('Cache-Control', 'no-store');
       const sheetsConfigured = isSheetsDatabaseConfigured(db.appsScriptUrl);
       await ensureHydrated({ pushIfEmpty: false });
       const envActive = isEnvAdminOverrideActive();
@@ -653,8 +730,10 @@ export function createApiApp(): express.Express {
       // If Sheets is configured on serverless but the initial read failed, do NOT falsely prompt Create Admin Access
       const readFailedOnSheets = sheetsConfigured && !hasHydratedFromSheets && Boolean(lastSheetsReadError);
       const needsSetup = !isClaimed && !readFailedOnSheets;
+      const authResult = getAuthenticatedEmployee(req);
       res.json({
         needsSetup,
+        employee: authResult ? toPublicEmployee(authResult.employee) : null,
         sheetsConnected: sheetsConfigured && !readFailedOnSheets,
         sheetsWarning: readFailedOnSheets
           ? `Google Sheet থেকে ডেটা লোড করা যায়নি: ${lastSheetsReadError}`
@@ -732,6 +811,8 @@ export function createApiApp(): express.Express {
 
       const target = db.employees.find((e) => e.id === 'emp-admin')!;
       const token = createSessionToken(target.id);
+      setSessionCookie(res, token);
+      res.setHeader('Cache-Control', 'no-store');
       res.json({ token, employee: toPublicEmployee(target) });
     } catch (err) {
       next(err);
@@ -792,6 +873,8 @@ export function createApiApp(): express.Express {
       }
 
       const token = createSessionToken(result.emp.id);
+      setSessionCookie(res, token);
+      res.setHeader('Cache-Control', 'no-store');
       res.json({ token, employee: toPublicEmployee(result.emp) });
     } catch (err) {
       next(err);
@@ -800,13 +883,25 @@ export function createApiApp(): express.Express {
 
   app.post('/api/auth/logout', (req, res) => {
     const header = req.headers.authorization || '';
-    if (header.startsWith('Bearer ')) {
+    const hasBearer = header.startsWith('Bearer ') && Boolean(header.slice(7).trim());
+    if (!hasBearer && parseSessionCookie(req.headers.cookie) && !verifyCsrfForCookieMutation(req)) {
+      res.status(403).json({ error: 'Cross-site logout rejected.' });
+      return;
+    }
+    if (hasBearer) {
       revokeSessionToken(header.slice(7).trim());
     }
+    const cookieToken = parseSessionCookie(req.headers.cookie);
+    if (cookieToken) {
+      revokeSessionToken(cookieToken);
+    }
+    clearSessionCookie(res);
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true });
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ employee: toPublicEmployee(req.employee!) });
   });
 
