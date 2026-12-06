@@ -2,8 +2,8 @@ import {
   AlertCircle,
   ArrowRight,
   Banknote,
-  BellRing,
   Clock,
+  Megaphone,
   MessageCircle,
   Phone,
   Search,
@@ -20,8 +20,10 @@ import type {
 } from '../types/portal';
 import {
   buildCustomerReminderMessage,
+  buildNoticeTickerItems,
   calculateDashboardMetrics,
   formatLongDate,
+  formatMonthYear,
   formatTaka,
   getCustomerDueAmount,
   getDaysUntilExpiry,
@@ -29,6 +31,7 @@ import {
   getExpiryRemainingLabel,
   getNewConnectionRemainingDays,
   getPaymentAgoLabel,
+  getRunningMonthPaidBreakdown,
   isCustomerPaid,
   NEW_CONNECTION_TAG_LABEL,
   sanitizePhoneForTel,
@@ -46,20 +49,6 @@ interface DashboardViewProps {
   onNavigateDueBucket: (bucket: ExpiryCategory | 'all') => void;
 }
 
-const ALERT_BUCKETS: Array<{
-  key: Exclude<ExpiryCategory, 'safe'>;
-  label: string;
-  bengali: string;
-}> = [
-  { key: 'expired', label: 'Expired', bengali: 'মেয়াদোত্তীর্ণ' },
-  { key: 'today', label: 'Today', bengali: 'আজকে শেষ' },
-  { key: '1d', label: '1 Day', bengali: '১ দিন পর' },
-  { key: '2d', label: '2 Days', bengali: '২ দিন পর' },
-  { key: '3d', label: '3 Days', bengali: '৩ দিন পর' },
-  { key: '4d', label: '4 Days', bengali: '৪ দিন পর' },
-  { key: '5d', label: '5 Days', bengali: '৫ দিন পর' },
-];
-
 export function DashboardView({
   customers,
   receipts,
@@ -71,14 +60,20 @@ export function DashboardView({
 }: DashboardViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [kpiFilter, setKpiFilter] = useState<DashboardKpiFilter | null>(null);
-  const [showNotifications, setShowNotifications] = useState(true);
 
   const metrics = useMemo(
     () => calculateDashboardMetrics(customers, receipts, referenceDate),
     [customers, receipts, referenceDate]
   );
 
-  // Upcoming Expiry List: Expired + Expiring within 0..5 days (sorted soonest/most urgent first)
+  const runningMonthLabel = useMemo(() => formatMonthYear(referenceDate), [referenceDate]);
+
+  const runningMonthBreakdown = useMemo(
+    () => getRunningMonthPaidBreakdown(customers, receipts, referenceDate),
+    [customers, receipts, referenceDate]
+  );
+
+  // Upcoming List: All overdue + expiring within 5 days shown together by default
   const upcomingExpiryCustomers = useMemo(() => {
     return customers
       .filter((c) => {
@@ -88,6 +83,18 @@ export function DashboardView({
       })
       .sort((a, b) => getDaysUntilExpiry(a.expDate, referenceDate) - getDaysUntilExpiry(b.expDate, referenceDate));
   }, [customers, referenceDate]);
+
+  const noticeItems = useMemo(
+    () => buildNoticeTickerItems(customers, referenceDate),
+    [customers, referenceDate]
+  );
+
+  const tickerSpeedClass =
+    noticeItems.length <= 4
+      ? 'ticker-speed-fast'
+      : noticeItems.length <= 12
+        ? 'ticker-speed-medium'
+        : 'ticker-speed-slow';
 
   // Quick search lookup results
   const searchResults = useMemo(() => {
@@ -108,7 +115,9 @@ export function DashboardView({
   const kpiFilteredCustomers = useMemo(() => {
     if (!kpiFilter) return [];
     if (kpiFilter === 'received') {
-      return customers.filter((c) => isCustomerPaid(c, referenceDate));
+      return customers.filter((c) =>
+        runningMonthBreakdown.paidCustKeys.has(c.custId.trim().toLowerCase())
+      );
     }
     if (kpiFilter === 'due') {
       return customers.filter((c) => getCustomerDueAmount(c) > 0);
@@ -117,7 +126,7 @@ export function DashboardView({
       return upcomingExpiryCustomers;
     }
     return customers;
-  }, [customers, kpiFilter, referenceDate, upcomingExpiryCustomers]);
+  }, [customers, kpiFilter, runningMonthBreakdown.paidCustKeys, upcomingExpiryCustomers]);
 
   function openReminderForCustomer(customer: Customer) {
     const days = getDaysUntilExpiry(customer.expDate, referenceDate);
@@ -136,13 +145,98 @@ export function DashboardView({
 
   const filterTitleMap: Record<DashboardKpiFilter, string> = {
     all: `All Billed Customers (${customers.length})`,
-    received: `My Revenue / Received Paid Customers (${metrics.receivedCustomerCount})`,
+    received: `My Revenue — ${runningMonthLabel} Paid (${metrics.receivedCustomerCount})`,
     due: `Due Customers List — Full Due (${metrics.dueCustomerCount})`,
-    expiring: `Expired & Expiring Within 5 Days (${upcomingExpiryCustomers.length})`,
+    expiring: `Upcoming (${upcomingExpiryCustomers.length})`,
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
+      {/* Top Single-Line Auto-Scrolling Notice Bar (Expired & Due Customers) */}
+      <section
+        aria-label="Live expired and due notice ticker"
+        className="glass-panel rounded-2xl px-3 py-2 sm:px-4 sm:py-2.5 flex items-center gap-2.5 sm:gap-3 overflow-hidden border-rose-500/25 dark:border-rose-400/20"
+      >
+        <div
+          className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-extrabold tracking-wide shrink-0 ${
+            noticeItems.length > 0
+              ? 'bg-rose-600 text-white shadow-xs'
+              : 'bg-emerald-600 text-white shadow-xs'
+          }`}
+        >
+          <Megaphone className="h-3.5 w-3.5 shrink-0" />
+          <span>NOTICE</span>
+          {noticeItems.length > 0 && (
+            <span className="font-mono-num rounded-md bg-white/20 px-1.5 py-0.2">
+              {noticeItems.length}
+            </span>
+          )}
+        </div>
+
+        <div className="notice-ticker-wrapper relative flex-1 min-w-0 overflow-hidden [mask-image:linear-gradient(to_right,transparent,black_16px,black_calc(100%-16px),transparent)]">
+          {noticeItems.length === 0 ? (
+            <div className="notice-ticker-track ticker-speed-fast items-center">
+              <div className="min-w-full shrink-0 flex items-center gap-8 pr-8 whitespace-nowrap text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                <span>
+                  ✅ সকল গ্রাহকের বিল আপডেট আছে — কোনো মেয়াদোত্তীর্ণ বা বকেয়া গ্রাহক নেই।
+                </span>
+              </div>
+              <div
+                aria-hidden="true"
+                className="min-w-full shrink-0 flex items-center gap-8 pr-8 whitespace-nowrap text-xs font-semibold text-emerald-700 dark:text-emerald-300"
+              >
+                <span>
+                  ✅ সকল গ্রাহকের বিল আপডেট আছে — কোনো মেয়াদোত্তীর্ণ বা বকেয়া গ্রাহক নেই।
+                </span>
+              </div>
+            </div>
+          ) : (
+            <div className={`notice-ticker-track ${tickerSpeedClass} items-center`}>
+              {[0, 1].map((copyIdx) => (
+                <div
+                  key={copyIdx}
+                  aria-hidden={copyIdx === 1}
+                  className="min-w-full shrink-0 flex items-center gap-5 pr-5 whitespace-nowrap"
+                >
+                  {noticeItems.map((item) => (
+                    <button
+                      key={`${copyIdx}-${item.id}`}
+                      type="button"
+                      tabIndex={copyIdx === 1 ? -1 : 0}
+                      onClick={() => setSearchQuery(item.custId)}
+                      title="Click to inspect customer in Quick Lookup"
+                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:text-emerald-700 dark:hover:text-emerald-300 transition-colors whitespace-nowrap"
+                    >
+                      <span
+                        className={`h-2 w-2 rounded-full shrink-0 ${
+                          item.isExpired ? 'bg-rose-500' : 'bg-amber-500'
+                        }`}
+                      />
+                      <span className="font-bold">{item.name}</span>
+                      <span className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400">
+                        ({item.custId})
+                      </span>
+                      <span
+                        className={`font-bold ${
+                          item.isExpired
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-amber-700 dark:text-amber-300'
+                        }`}
+                      >
+                        — {item.statusText}
+                      </span>
+                      <span className="text-slate-300 dark:text-slate-600 pl-3 select-none">
+                        •
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
+
       {/* Quick Customer Lookup Search Bar */}
       <section className="glass-panel rounded-2xl p-4 sm:p-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
@@ -344,9 +438,12 @@ export function DashboardView({
           </p>
           <p className="text-[11px] sm:text-xs text-emerald-800 dark:text-emerald-300 font-semibold mt-1.5 flex items-center gap-1 flex-wrap">
             <span>
-              50% of {formatTaka(metrics.receivedGrossMoney)} · {metrics.receivedCustomerCount} paid
+              {runningMonthLabel}: {formatTaka(metrics.receivedGrossMoney)}
             </span>
-            <ArrowRight className="h-3 w-3 shrink-0" />
+            <span className="inline-flex items-center gap-1 whitespace-nowrap">
+              · {metrics.receivedCustomerCount} paid
+              <ArrowRight className="h-3 w-3 shrink-0" />
+            </span>
           </p>
         </button>
 
@@ -385,20 +482,21 @@ export function DashboardView({
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-300 truncate">
-              Expiring & Expired<span className="hidden sm:inline"> · মেয়াদ</span>
+              Upcoming<span className="hidden sm:inline"> · আসন্ন মেয়াদ</span>
             </span>
             <span className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl bg-gradient-to-br from-amber-500 to-orange-500 text-white shadow-md shadow-amber-500/30 shrink-0">
               <Clock className="h-4 w-4" />
             </span>
           </div>
           <p className="font-mono-num text-lg sm:text-2xl xl:text-[28px] font-extrabold text-amber-700 dark:text-amber-300 mt-2.5 tracking-tight whitespace-nowrap">
-            {metrics.expiredCount + metrics.expiringSoonCount}
+            {upcomingExpiryCustomers.length}
           </p>
-          <p className="text-[11px] sm:text-xs text-slate-700 dark:text-slate-300 font-semibold mt-1.5">
-            <span className="text-rose-600 dark:text-rose-400 font-bold">
-              {metrics.expiredCount} expired
-            </span>{' '}
-            · {metrics.expiringSoonCount} in 5d
+          <p className="text-[11px] sm:text-xs text-slate-700 dark:text-slate-300 font-semibold mt-1.5 flex items-center gap-1 flex-wrap">
+            <span>All upcoming</span>
+            <span className="inline-flex items-center gap-1 whitespace-nowrap">
+              · Click to filter
+              <ArrowRight className="h-3 w-3 shrink-0" />
+            </span>
           </p>
         </button>
       </section>
@@ -558,67 +656,15 @@ export function DashboardView({
         </section>
       )}
 
-      {/* Expiry Event Notifications (Expired + 0 to 5 Days Ahead) */}
-      <section className="glass-panel rounded-2xl p-4 sm:p-5">
-        <div className="flex items-center justify-between gap-3 mb-3.5">
-          <div className="flex items-center gap-2.5">
-            <BellRing className="h-5 w-5 text-amber-600 dark:text-amber-400 shrink-0" />
-            <div>
-              <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-                Expiry Notifications (Minimum 5 Days Ahead) · মেয়াদ শেষের নোটিফিকেশন
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Click any countdown category to open Due Alert with bulk reminders
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => setShowNotifications((v) => !v)}
-            className="text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-emerald-700 dark:hover:text-emerald-400 whitespace-nowrap"
-          >
-            {showNotifications ? 'Hide Alerts' : 'Show Alerts'}
-          </button>
-        </div>
-
-        {showNotifications && (
-          <div className="flex overflow-x-auto no-scrollbar sm:grid sm:grid-cols-4 lg:grid-cols-7 gap-2.5 pb-0.5">
-            {ALERT_BUCKETS.map((bucket) => {
-              const count = metrics.bucketCounts[bucket.key];
-              const isExpiredBucket = bucket.key === 'expired';
-              const isTodayBucket = bucket.key === 'today';
-              return (
-                <button
-                  key={bucket.key}
-                  type="button"
-                  onClick={() => onNavigateDueBucket(bucket.key)}
-                  className={`min-w-[96px] sm:min-w-0 shrink-0 rounded-xl p-3 text-left border transition-all active:scale-95 hover:-translate-y-0.5 ${
-                    isExpiredBucket
-                      ? 'bg-rose-500/12 border-rose-500/35 text-rose-700 dark:text-rose-300 hover:bg-rose-500/18'
-                      : isTodayBucket
-                        ? 'bg-amber-500/12 border-amber-500/35 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20'
-                        : 'bg-white/65 dark:bg-slate-800/65 border-slate-200/80 dark:border-slate-700/70 text-slate-800 dark:text-slate-200 hover:border-emerald-500/50'
-                  }`}
-                >
-                  <p className="text-xs font-bold leading-tight">{bucket.label}</p>
-                  <p className="text-[11px] opacity-80">{bucket.bengali}</p>
-                  <p className="font-mono-num text-xl font-extrabold mt-1.5">{count}</p>
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* Upcoming Expiry List (শীঘ্রই মেয়াদ শেষ) */}
+      {/* Upcoming List (সকল আপকামিং মেয়াদ ও বকেয়া গ্রাহক) */}
       <section className="glass-panel rounded-2xl overflow-hidden">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-4 sm:px-5 py-4 border-b border-slate-200/70 dark:border-slate-800">
           <div>
             <h2 className="text-base font-extrabold text-slate-900 dark:text-white">
-              Upcoming Expiry List (শীঘ্রই মেয়াদ শেষ)
+              Upcoming ({upcomingExpiryCustomers.length})
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Expired & next 5 days · Direct Call, WhatsApp & Receive Money
+              সকল আপকামিং মেয়াদ ও বকেয়া গ্রাহক · Direct Call, WhatsApp & Receive Money
             </p>
           </div>
           <button
@@ -635,7 +681,7 @@ export function DashboardView({
         <div className="md:hidden divide-y divide-slate-200/70 dark:divide-slate-800/80">
           {upcomingExpiryCustomers.length === 0 ? (
             <p className="py-10 px-4 text-center text-sm text-slate-500 dark:text-slate-400">
-              All customers are up to date — no upcoming expiries in the next 5 days.
+              All customers are up to date — no upcoming expiries.
             </p>
           ) : (
             upcomingExpiryCustomers.map((c) => {
@@ -757,7 +803,7 @@ export function DashboardView({
               {upcomingExpiryCustomers.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="py-10 text-center text-slate-500 dark:text-slate-400">
-                    All customers are up to date — no upcoming expiries in the next 5 days.
+                    All customers are up to date — no upcoming expiries.
                   </td>
                 </tr>
               ) : (

@@ -6,6 +6,7 @@ import {
   buildDueReminderMessage,
   buildDueSummaryListMessage,
   buildExpiredReminderMessage,
+  buildNoticeTickerItems,
   buildPaymentConfirmationMessage,
   buildWhatsAppUrl,
   calculateDashboardMetrics,
@@ -275,17 +276,18 @@ test('dashboard and paid metrics aggregate totals and buckets correctly', () => 
   assert.equal(paid.todayCollectedAmount, 400);
 });
 
-test('merged receivedMoney is exact 50% of collected paid bills while totalDue stays 100% full count', () => {
+test('merged receivedMoney tracks running month paid bills only (50% share) while totalDue stays 100%', () => {
   const customers: Customer[] = [
     {
       id: 'c1',
       custId: '20001',
-      name: 'Paid User',
+      name: 'Paid User Nov',
       mobile: '01700000001',
       packageName: '50 Mbps',
       netBill: 12000,
       balance: 0,
       expDate: '2026-12-25',
+      lastPaymentDate: '2026-11-20',
       status: 'Active',
       updatedAt: '2026-11-28T00:00:00Z',
     },
@@ -301,24 +303,65 @@ test('merged receivedMoney is exact 50% of collected paid bills while totalDue s
       status: 'Expired',
       updatedAt: '2026-11-28T00:00:00Z',
     },
+    {
+      id: 'c3',
+      custId: '20003',
+      name: 'Prior Month Payer Oct',
+      mobile: '01700000003',
+      packageName: '50 Mbps',
+      netBill: 5000,
+      balance: 0,
+      expDate: '2026-12-05',
+      lastPaymentDate: '2026-10-28',
+      status: 'Active',
+      updatedAt: '2026-10-28T00:00:00Z',
+    },
   ];
+  // In November (REF_DATE = 2026-11-28), only Nov-paid c1 counts toward receivedMoney (not Oct-paid c3)
   const dash = calculateDashboardMetrics(customers, [], REF_DATE);
-  assert.equal(dash.totalNetBill, 20000);
-  assert.equal(dash.myRevenue, 10000);
+  assert.equal(dash.totalNetBill, 25000);
+  assert.equal(dash.myRevenue, 12500);
   assert.equal(dash.receivedGrossMoney, 12000);
   assert.equal(dash.receivedMoney, 6000);
+  assert.equal(dash.receivedCustomerCount, 1);
   assert.equal(dash.totalDue, 8000);
 
-  // When full 20,000 net bill is received (extended expiry), merged revenue/receivedMoney is exactly 10,000 (50%)
-  const allPaidDash = calculateDashboardMetrics(
-    customers.map((c) => ({ ...c, balance: 0, expDate: '2026-12-28', status: 'Active' })),
-    [],
-    REF_DATE
-  );
-  assert.equal(allPaidDash.totalNetBill, 20000);
-  assert.equal(allPaidDash.receivedGrossMoney, 20000);
-  assert.equal(allPaidDash.receivedMoney, 10000);
-  assert.equal(allPaidDash.totalDue, 0);
+  // In December (2026-12-06), Nov-paid c1 should NOT count in December unless they pay in December
+  const decBeforePay = calculateDashboardMetrics(customers, [], '2026-12-06');
+  assert.equal(decBeforePay.receivedGrossMoney, 0);
+  assert.equal(decBeforePay.receivedMoney, 0);
+  assert.equal(decBeforePay.receivedCustomerCount, 0);
+
+  // One December receipt for c2 (8000) + one December upload payment on c1 (12000) -> 20000 gross / 10000 My Revenue
+  // Matching receipt + lastPaymentDate on c2 must NOT double count
+  const decReceipts: PaymentReceipt[] = [
+    {
+      id: 'r-dec-1',
+      invoiceNo: 'SPNET-2612-1001',
+      custId: '20002',
+      customerName: 'Due User',
+      customerMobile: '01700000002',
+      packageName: '50 Mbps',
+      amount: 8000,
+      method: 'bKash',
+      paymentDate: '2026-12-06',
+      extendDays: 30,
+      previousExpDate: '2026-11-27',
+      newExpDate: '2027-01-05',
+      receivedBy: 'Admin',
+      receivedById: 'emp-admin',
+      createdAt: '2026-12-06T09:00:00Z',
+    },
+  ];
+  const decUpdatedCustomers: Customer[] = [
+    { ...customers[0], lastPaymentDate: '2026-12-04', expDate: '2027-01-04' },
+    { ...customers[1], balance: 0, lastPaymentDate: '2026-12-06', expDate: '2027-01-05', status: 'Active' },
+    customers[2],
+  ];
+  const decAfterPay = calculateDashboardMetrics(decUpdatedCustomers, decReceipts, '2026-12-06');
+  assert.equal(decAfterPay.receivedGrossMoney, 20000);
+  assert.equal(decAfterPay.receivedMoney, 10000);
+  assert.equal(decAfterPay.receivedCustomerCount, 2);
 });
 
 test('balance 0 shows as Paid until expiry date, while negative balance (-525) shows as Due', () => {
@@ -422,4 +465,66 @@ test('30-day automatic নিউ কানেকশন tag stays active for 30 d
 
   // Untagged customer
   assert.equal(isNewConnectionCustomer({}, createdOn), false);
+});
+
+test('buildNoticeTickerItems includes expired and due non-disabled customers sorted urgently', () => {
+  const customers: Customer[] = [
+    {
+      id: '1',
+      custId: '15001',
+      name: 'Paid Safe',
+      mobile: '01711000001',
+      packageName: '50 Mbps',
+      netBill: 525,
+      balance: 0,
+      expDate: '2026-12-25',
+      status: 'Active',
+      updatedAt: '2026-12-01T00:00:00Z',
+    },
+    {
+      id: '2',
+      custId: '15050',
+      name: 'Insan',
+      mobile: '01711000002',
+      packageName: '30 Mbps',
+      netBill: 525,
+      balance: -525,
+      expDate: '2026-12-06',
+      status: 'Active',
+      updatedAt: '2026-12-01T00:00:00Z',
+    },
+    {
+      id: '3',
+      custId: '15012',
+      name: 'Sakib',
+      mobile: '01711000003',
+      packageName: '30 Mbps',
+      netBill: 525,
+      balance: -525,
+      expDate: '2026-11-28',
+      status: 'Expired',
+      updatedAt: '2026-12-01T00:00:00Z',
+    },
+    {
+      id: '4',
+      custId: '15099',
+      name: 'Disabled User',
+      mobile: '01711000099',
+      packageName: '30 Mbps',
+      netBill: 525,
+      balance: -525,
+      expDate: '2026-11-20',
+      status: 'Disabled',
+      updatedAt: '2026-12-01T00:00:00Z',
+    },
+  ];
+
+  const items = buildNoticeTickerItems(customers, '2026-12-06');
+  assert.equal(items.length, 2);
+  assert.equal(items[0].name, 'Sakib');
+  assert.equal(items[0].isExpired, true);
+  assert.equal(items[0].statusText, 'Expired & Due ৳ 525');
+  assert.equal(items[1].name, 'Insan');
+  assert.equal(items[1].isExpired, false);
+  assert.equal(items[1].statusText, 'Due ৳ 525');
 });

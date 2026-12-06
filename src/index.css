@@ -237,6 +237,45 @@
   scrollbar-width: none;
 }
 
+@keyframes speednet-ticker-scroll {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.notice-ticker-track {
+  display: flex;
+  width: max-content;
+  animation: speednet-ticker-scroll 28s linear infinite;
+  will-change: transform;
+}
+
+.notice-ticker-track.ticker-speed-fast {
+  animation-duration: 20s;
+}
+
+.notice-ticker-track.ticker-speed-medium {
+  animation-duration: 34s;
+}
+
+.notice-ticker-track.ticker-speed-slow {
+  animation-duration: 54s;
+}
+
+.notice-ticker-wrapper:hover .notice-ticker-track,
+.notice-ticker-wrapper:focus-within .notice-ticker-track {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .notice-ticker-track {
+    animation: none;
+  }
+}
+
 @media print {
   .no-print {
     display: none !important;

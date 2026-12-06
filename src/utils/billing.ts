@@ -467,6 +467,77 @@ export function formatTaka(amount: number): string {
   return `৳ ${rounded.toLocaleString('en-US')}`;
 }
 
+/**
+ * Extracts normalized YYYY-MM month key from any supported date string.
+ */
+export function getYearMonthKey(dateInput: string | undefined): string | null {
+  if (!dateInput) return null;
+  const trimmed = String(dateInput).trim();
+  const normalized = /^\d{4}-\d{2}-\d{2}/.test(trimmed)
+    ? trimmed
+    : parseFlexibleDate(trimmed) || '';
+  const match = /^(\d{4})-(\d{2})/.exec(normalized);
+  return match ? `${match[1]}-${match[2]}` : null;
+}
+
+/**
+ * Formats a date string as "December 2026" for running-month revenue labels.
+ */
+export function formatMonthYear(dateInput: string): string {
+  const key = getYearMonthKey(dateInput);
+  if (!key) return dateInput || 'Current Month';
+  const [year, month] = key.split('-');
+  const monthIdx = Number(month) - 1;
+  if (monthIdx < 0 || monthIdx > 11) return dateInput;
+  return `${MONTH_NAMES[monthIdx]} ${year}`;
+}
+
+export interface RunningMonthPaidBreakdown {
+  monthKey: string | null;
+  grossPaidAmount: number;
+  paidCustKeys: Set<string>;
+}
+
+/**
+ * Aggregates gross paid amount and unique paid customer keys strictly for the running month
+ * (from payment receipts dated in that month, plus customers whose lastPaymentDate is in that
+ * month without a duplicate receipt in the same month).
+ */
+export function getRunningMonthPaidBreakdown(
+  customers: Customer[],
+  receipts: PaymentReceipt[],
+  referenceDate: string
+): RunningMonthPaidBreakdown {
+  const monthKey = getYearMonthKey(referenceDate);
+  const paidCustKeys = new Set<string>();
+  let grossPaidAmount = 0;
+
+  if (!monthKey) {
+    return { monthKey: null, grossPaidAmount: 0, paidCustKeys };
+  }
+
+  for (const r of receipts) {
+    if (getYearMonthKey(r.paymentDate) !== monthKey) continue;
+    grossPaidAmount += Math.max(0, Math.round(r.amount));
+    const key = String(r.custId || '').trim().toLowerCase();
+    if (key) {
+      paidCustKeys.add(key);
+    }
+  }
+
+  for (const c of customers) {
+    if (c.status === 'Disabled') continue;
+    if (getCustomerDueAmount(c) > 0) continue;
+    const key = String(c.custId || '').trim().toLowerCase();
+    if (!key || paidCustKeys.has(key)) continue;
+    if (getYearMonthKey(c.lastPaymentDate) !== monthKey) continue;
+    grossPaidAmount += Math.max(0, Math.round(c.netBill));
+    paidCustKeys.add(key);
+  }
+
+  return { monthKey, grossPaidAmount, paidCustKeys };
+}
+
 export const REVENUE_SHARE_RATE = 0.5;
 
 export interface DashboardMetrics {
@@ -475,10 +546,11 @@ export interface DashboardMetrics {
   totalNetBill: number;
   /** Target 50% revenue on totalNetBill (e.g., 20,000 net bill => 10,000) */
   myRevenue: number;
-  /** Full 100% gross amount from paid customers */
+  /** Running month full 100% gross paid amount */
   receivedGrossMoney: number;
-  /** Merged My Revenue / Received Money (50% share of paid customers' bill) */
+  /** Running month My Revenue (50% share of paid amount collected in the running month) */
   receivedMoney: number;
+  /** Unique customers who paid in the running month */
   receivedCustomerCount: number;
   /** Full 100% due balance across all due customers */
   totalDue: number;
@@ -506,10 +578,6 @@ export function calculateDashboardMetrics(
   let totalNetBill = 0;
   let totalDue = 0;
   let dueCustomerCount = 0;
-  let paidCustomerBillSum = 0;
-  let receivedCustomerCount = 0;
-
-  const receiptCustIds = new Set(receipts.map((r) => r.custId));
 
   for (const c of customers) {
     totalNetBill += Math.max(0, Math.round(c.netBill));
@@ -517,11 +585,6 @@ export function calculateDashboardMetrics(
     if (due > 0) {
       totalDue += due;
       dueCustomerCount += 1;
-    } else if (isCustomerPaid(c, referenceDate)) {
-      paidCustomerBillSum += Math.max(0, Math.round(c.netBill));
-      receivedCustomerCount += 1;
-    } else if (c.status === 'Disabled' && receiptCustIds.has(c.custId)) {
-      receivedCustomerCount += 1;
     }
 
     const cat = getExpiryCategory(c.expDate, referenceDate);
@@ -538,22 +601,79 @@ export function calculateDashboardMetrics(
     bucketCounts['4d'] +
     bucketCounts['5d'];
 
+  const monthlyPaid = getRunningMonthPaidBreakdown(customers, receipts, referenceDate);
   const myRevenue = Math.round(totalNetBill * REVENUE_SHARE_RATE);
-  const receivedMoney = Math.round(paidCustomerBillSum * REVENUE_SHARE_RATE);
+  const receivedMoney = Math.round(monthlyPaid.grossPaidAmount * REVENUE_SHARE_RATE);
 
   return {
     totalCustomers: customers.length,
     totalNetBill,
     myRevenue,
-    receivedGrossMoney: paidCustomerBillSum,
+    receivedGrossMoney: monthlyPaid.grossPaidAmount,
     receivedMoney,
-    receivedCustomerCount,
+    receivedCustomerCount: monthlyPaid.paidCustKeys.size,
     totalDue,
     dueCustomerCount,
     expiredCount: bucketCounts.expired,
     expiringSoonCount,
     bucketCounts,
   };
+}
+
+export interface NoticeTickerItem {
+  id: string;
+  custId: string;
+  name: string;
+  isExpired: boolean;
+  dueAmount: number;
+  statusText: string;
+}
+
+/**
+ * Builds single-line notice bar items for all non-disabled customers who are Expired
+ * and/or have a Due balance, ordered most urgent / earliest expiry first.
+ */
+export function buildNoticeTickerItems(
+  customers: Customer[],
+  referenceDate: string
+): NoticeTickerItem[] {
+  const matched: Array<NoticeTickerItem & { days: number }> = [];
+
+  for (const c of customers) {
+    if (c.status === 'Disabled') continue;
+    const days = getDaysUntilExpiry(c.expDate, referenceDate);
+    const isExpired = days < 0;
+    const dueAmount = getCustomerDueAmount(c);
+    if (!isExpired && dueAmount <= 0) continue;
+
+    let statusText = '';
+    if (isExpired && dueAmount > 0) {
+      statusText = `Expired & Due ${formatTaka(dueAmount)}`;
+    } else if (isExpired) {
+      const rem = getExpiryRemainingLabel(c.expDate, referenceDate);
+      statusText = rem.short;
+    } else {
+      statusText = `Due ${formatTaka(dueAmount)}`;
+    }
+
+    matched.push({
+      id: c.id,
+      custId: c.custId,
+      name: c.name,
+      isExpired,
+      dueAmount,
+      statusText,
+      days,
+    });
+  }
+
+  matched.sort((a, b) => {
+    if (a.isExpired !== b.isExpired) return a.isExpired ? -1 : 1;
+    if (a.days !== b.days) return a.days - b.days;
+    return b.dueAmount - a.dueAmount;
+  });
+
+  return matched.map(({ days: _days, ...item }) => item);
 }
 
 export interface PaidMetrics {
