@@ -33,6 +33,7 @@ var CUSTOMER_HEADERS = [
   'Last Payment Date',
   'Last Invoice No',
   'Updated At',
+  'New Connection Until',
 ];
 
 var RECEIPT_HEADERS = [
@@ -150,6 +151,7 @@ function readAllData() {
         lastPaymentDate: formatDateCell(r[10]) || undefined,
         lastInvoiceNo: String(r[11] || '') || undefined,
         updatedAt: String(r[12] || new Date().toISOString()),
+        newConnectionUntil: formatDateCell(r[13]) || undefined,
       });
     }
   }
@@ -263,6 +265,7 @@ function writeAllData(db) {
         c.lastPaymentDate ? "'" + String(c.lastPaymentDate) : '',
         c.lastInvoiceNo || '',
         c.updatedAt || new Date().toISOString(),
+        c.newConnectionUntil ? "'" + String(c.newConnectionUntil) : '',
       ];
     });
     replaceSheetRows(custSheet, CUSTOMER_HEADERS, custRows);

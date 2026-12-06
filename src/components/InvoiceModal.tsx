@@ -25,6 +25,7 @@ import {
 import {
   buildInvoicePdfBlob,
   buildInvoiceWhatsAppPayload,
+  canSharePdfViaWebShare,
   downloadPdfBlob,
   getInvoicePaymentGuideData,
   shareInvoicePdfToWhatsApp,
@@ -57,6 +58,11 @@ export function InvoiceModal({ receipt, onClose, onOpenWhatsApp }: InvoiceModalP
     if (!receipt) return null;
     return buildInvoiceWhatsAppPayload(receipt);
   }, [receipt]);
+
+  const canNativeFileShare = useMemo(
+    () => (pdfBundle ? canSharePdfViaWebShare(pdfBundle) : false),
+    [pdfBundle]
+  );
 
   useEffect(() => {
     setZoom(100);
@@ -112,6 +118,18 @@ export function InvoiceModal({ receipt, onClose, onOpenWhatsApp }: InvoiceModalP
     }
   }
 
+  function handleDesktopPdfAndWhatsApp() {
+    if (!pdfBundle || !waPayload) return;
+    downloadPdfBlob(pdfBundle.blob, pdfBundle.filename);
+    setDownloaded(true);
+    window.setTimeout(() => setDownloaded(false), 2600);
+    setShareFeedback({
+      mode: 'download-and-whatsapp',
+      filename: pdfBundle.filename,
+      whatsappUrl: waPayload.whatsappUrl,
+    });
+  }
+
   function handleSendTextConfirmation() {
     if (!receipt) return;
     const msg = buildPaymentConfirmationMessage({
@@ -125,6 +143,7 @@ export function InvoiceModal({ receipt, onClose, onOpenWhatsApp }: InvoiceModalP
       subtitle: `ID: ${receipt.custId} · Mobile: ${receipt.customerMobile}`,
       recipientMobile: receipt.customerMobile,
       message: msg,
+      invoiceReceipt: receipt,
     });
   }
 
@@ -402,48 +421,45 @@ export function InvoiceModal({ receipt, onClose, onOpenWhatsApp }: InvoiceModalP
               </div>
             </div>
           </div>
-
-          {/* WhatsApp PDF Share Guidance Banner */}
-          {shareFeedback && (
-            <div
-              role="status"
-              className="max-w-[680px] mx-auto rounded-2xl border border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/70 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 no-print shadow-sm"
-            >
-              <div className="flex items-start gap-2.5 min-w-0">
-                <Paperclip className="h-4.5 w-4.5 text-emerald-700 dark:text-emerald-300 shrink-0 mt-0.5" />
-                <div className="text-xs text-emerald-950 dark:text-emerald-100 leading-relaxed">
-                  {shareFeedback.mode === 'native-share' ? (
-                    <p className="font-semibold">
-                      PDF ইনভয়েস (<span className="font-mono-num">{shareFeedback.filename}</span>) শেয়ার শিট থেকে সফলভাবে WhatsApp-এ পাঠানো হয়েছে।
-                    </p>
-                  ) : (
-                    <>
-                      <p className="font-bold">
-                        PDF ডাউনলোড সম্পন্ন হয়েছে: <span className="font-mono-num">{shareFeedback.filename}</span>
-                      </p>
-                      <p className="mt-0.5 text-emerald-900/90 dark:text-emerald-200/90">
-                        এখন নিচের বাটনে ক্লিক করে গ্রাহকের WhatsApp চ্যাট খুলুন এবং চ্যাটের <strong>📎 (Attach Document)</strong> থেকে ডাউনলোড করা PDF ফাইলটি পাঠিয়ে দিন।
-                      </p>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {shareFeedback.mode === 'download-and-whatsapp' && (
-                <a
-                  href={shareFeedback.whatsappUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3.5 py-2 text-xs font-extrabold text-white shadow-sm shrink-0 whitespace-nowrap"
-                >
-                  <MessageCircle className="h-4 w-4" />
-                  Open WhatsApp ({receipt.customerMobile})
-                  <ExternalLink className="h-3.5 w-3.5 opacity-90" />
-                </a>
-              )}
-            </div>
-          )}
         </div>
+
+        {/* Pinned WhatsApp PDF Share Guidance Banner (always visible above footer) */}
+        {shareFeedback && (
+          <div
+            role="status"
+            className="px-4 sm:px-5 py-3 border-t border-emerald-500/35 bg-emerald-50 dark:bg-emerald-950/75 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 no-print shrink-0"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <Paperclip className="h-4 w-4 text-emerald-700 dark:text-emerald-300 shrink-0 mt-0.5" />
+              <div className="text-xs text-emerald-950 dark:text-emerald-100 leading-snug">
+                {shareFeedback.mode === 'native-share' ? (
+                  <p className="font-semibold">
+                    PDF ইনভয়েস (<span className="font-mono-num">{shareFeedback.filename}</span>) শেয়ার শিট থেকে সফলভাবে WhatsApp-এ পাঠানো হয়েছে।
+                  </p>
+                ) : (
+                  <p className="font-medium">
+                    <strong className="font-bold">PDF ডাউনলোড হয়েছে:</strong>{' '}
+                    <span className="font-mono-num font-semibold">{shareFeedback.filename}</span> — খোলা WhatsApp চ্যাটে{' '}
+                    <strong>📎 (Attach Document)</strong> থেকে ফাইলটি পাঠিয়ে দিন।
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {shareFeedback.mode === 'download-and-whatsapp' && (
+              <a
+                href={shareFeedback.whatsappUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3.5 py-2 text-xs font-extrabold text-white shadow-sm shrink-0 whitespace-nowrap"
+              >
+                <MessageCircle className="h-3.5 w-3.5" />
+                Open WhatsApp ({receipt.customerMobile})
+                <ExternalLink className="h-3 w-3 opacity-90" />
+              </a>
+            )}
+          </div>
+        )}
 
         {/* Sticky Action Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-5 py-3.5 border-t border-slate-200/80 dark:border-slate-700/70 bg-white/90 dark:bg-slate-900/90 no-print shrink-0">
@@ -462,7 +478,7 @@ export function InvoiceModal({ receipt, onClose, onOpenWhatsApp }: InvoiceModalP
               className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 px-3 py-2 text-xs font-bold text-emerald-700 dark:text-emerald-300 transition-colors whitespace-nowrap"
             >
               <MessageCircle className="h-3.5 w-3.5" />
-              Text Only
+              WhatsApp Preview
             </button>
           </div>
 
@@ -485,15 +501,29 @@ export function InvoiceModal({ receipt, onClose, onOpenWhatsApp }: InvoiceModalP
               )}
             </button>
 
-            <button
-              type="button"
-              onClick={handleSharePdfOnWhatsApp}
-              disabled={sharingPdf}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 disabled:opacity-60 px-4 py-2.5 text-xs sm:text-sm font-extrabold text-white shadow-md shadow-emerald-600/25 transition-all active:scale-95 whitespace-nowrap"
-            >
-              <Share2 className="h-4 w-4" />
-              {sharingPdf ? 'Preparing PDF...' : 'Send PDF on WhatsApp'}
-            </button>
+            {canNativeFileShare ? (
+              <button
+                type="button"
+                onClick={handleSharePdfOnWhatsApp}
+                disabled={sharingPdf}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 disabled:opacity-60 px-4 py-2.5 text-xs sm:text-sm font-extrabold text-white shadow-md shadow-emerald-600/25 transition-all active:scale-95 whitespace-nowrap"
+              >
+                <Share2 className="h-4 w-4" />
+                {sharingPdf ? 'Preparing PDF...' : 'Send PDF on WhatsApp'}
+              </button>
+            ) : (
+              <a
+                href={waPayload.whatsappUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={handleDesktopPdfAndWhatsApp}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 px-4 py-2.5 text-xs sm:text-sm font-extrabold text-white shadow-md shadow-emerald-600/25 transition-all active:scale-95 whitespace-nowrap"
+              >
+                <Share2 className="h-4 w-4" />
+                Send PDF on WhatsApp
+                <ExternalLink className="h-3.5 w-3.5 opacity-90" />
+              </a>
+            )}
           </div>
         </div>
       </div>

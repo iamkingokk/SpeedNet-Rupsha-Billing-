@@ -13,9 +13,8 @@ import {
 import { useMemo, useState } from 'react';
 import type { Customer, ExpiryCategory } from '../types/portal';
 import {
-  buildDueReminderMessage,
+  buildCustomerReminderMessage,
   buildDueSummaryListMessage,
-  buildExpiredReminderMessage,
   buildWhatsAppUrl,
   formatLongDate,
   formatTaka,
@@ -116,8 +115,7 @@ export function DueAlertView({
   );
 
   function getMessageForCustomer(c: Customer): string {
-    const isExpired = getDaysUntilExpiry(c.expDate, referenceDate) < 0;
-    return isExpired ? buildExpiredReminderMessage(c) : buildDueReminderMessage(c);
+    return buildCustomerReminderMessage(c, referenceDate);
   }
 
   function handleOpenIndividualWhatsApp(c: Customer) {

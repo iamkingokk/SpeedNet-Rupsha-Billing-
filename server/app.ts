@@ -59,6 +59,7 @@ import type {
 } from '../src/types/portal';
 import {
   addDaysToISO,
+  DEFAULT_NEW_CONNECTION_DAYS,
   fromBengaliDigits,
   generateInvoiceNo,
   getBangladeshISODate as getLocalISODate,
@@ -1664,6 +1665,10 @@ export function createApiApp(): express.Express {
         req.body?.status === 'Disabled' ? 'Disabled' : expDate < today ? 'Expired' : 'Active';
       const rawLastPay = String(req.body?.lastPaymentDate ?? '').trim();
       const lastPaymentDate = /^\d{4}-\d{2}-\d{2}$/.test(rawLastPay) ? rawLastPay : undefined;
+      const newConnectionUntil =
+        req.body?.isNewConnection === false
+          ? undefined
+          : addDaysToISO(today, DEFAULT_NEW_CONNECTION_DAYS);
 
       const customer: Customer = {
         id: `cust-${crypto.randomUUID().slice(0, 8)}`,
@@ -1677,6 +1682,7 @@ export function createApiApp(): express.Express {
         status,
         area,
         ...(lastPaymentDate ? { lastPaymentDate } : {}),
+        ...(newConnectionUntil ? { newConnectionUntil } : {}),
         updatedAt: new Date().toISOString(),
       };
 
@@ -1752,6 +1758,14 @@ export function createApiApp(): express.Express {
           referenceDate: today,
           expExtended: expDate > prevExpDate,
         });
+      }
+
+      if (req.body?.isNewConnection === false) {
+        delete target.newConnectionUntil;
+      } else if (req.body?.isNewConnection === true) {
+        if (!target.newConnectionUntil || target.newConnectionUntil < today) {
+          target.newConnectionUntil = addDaysToISO(today, DEFAULT_NEW_CONNECTION_DAYS);
+        }
       }
 
       target.updatedAt = new Date().toISOString();

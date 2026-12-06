@@ -137,7 +137,8 @@ function renderBengaliPaymentGuideImage(
       curY += rowStep;
     });
 
-    return canvas.toDataURL('image/jpeg', 0.94);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
+    return dataUrl.startsWith('data:image/jpeg') ? dataUrl : null;
   } catch {
     return null;
   }
@@ -464,6 +465,29 @@ export function downloadInvoicePdf(receipt: PaymentReceipt): string {
 }
 
 /**
+ * Synchronously checks whether the current browser supports native Web Share Level 2 file sharing
+ * for an invoice PDF file (typically mobile Chrome/Safari/Edge/Android WebView).
+ */
+export function canSharePdfViaWebShare(bundle?: Pick<InvoicePdfBundle, 'blob' | 'filename'> | null): boolean {
+  if (
+    typeof navigator === 'undefined' ||
+    typeof navigator.share !== 'function' ||
+    typeof navigator.canShare !== 'function' ||
+    typeof File === 'undefined'
+  ) {
+    return false;
+  }
+  try {
+    const sampleBlob = bundle?.blob || new Blob(['%PDF-1.4'], { type: 'application/pdf' });
+    const sampleName = bundle?.filename || 'invoice.pdf';
+    const pdfFile = new File([sampleBlob], sampleName, { type: 'application/pdf' });
+    return navigator.canShare({ files: [pdfFile] });
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Shares the generated Invoice PDF directly to WhatsApp via Web Share API (mobile/supported browsers),
  * or downloads the PDF cleanly and returns the customer's pre-filled WhatsApp chat link on desktop.
  */
@@ -474,27 +498,20 @@ export async function shareInvoicePdfToWhatsApp(
   const bundle = precomputed || buildInvoicePdfBlob(receipt);
   const { message, whatsappUrl } = buildInvoiceWhatsAppPayload(receipt);
 
-  if (
-    typeof navigator !== 'undefined' &&
-    typeof navigator.share === 'function' &&
-    typeof navigator.canShare === 'function' &&
-    typeof File !== 'undefined'
-  ) {
+  if (canSharePdfViaWebShare(bundle)) {
     const pdfFile = new File([bundle.blob], bundle.filename, { type: 'application/pdf' });
     try {
-      if (navigator.canShare({ files: [pdfFile] })) {
-        await navigator.share({
-          files: [pdfFile],
-          title: `SpeedNet Rupsha Invoice ${receipt.invoiceNo}`,
-          text: message,
-        });
-        return {
-          mode: 'native-share',
-          filename: bundle.filename,
-          whatsappUrl,
-          message,
-        };
-      }
+      await navigator.share({
+        files: [pdfFile],
+        title: `SpeedNet Rupsha Invoice ${receipt.invoiceNo}`,
+        text: message,
+      });
+      return {
+        mode: 'native-share',
+        filename: bundle.filename,
+        whatsappUrl,
+        message,
+      };
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {
         return {

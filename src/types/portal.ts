@@ -50,6 +50,8 @@ export interface Customer {
   area?: string;
   lastPaymentDate?: string;
   lastInvoiceNo?: string;
+  /** ISO YYYY-MM-DD expiry of automatic 30-day "নিউ কানেকশন" tag */
+  newConnectionUntil?: string;
   updatedAt: string;
 }
 

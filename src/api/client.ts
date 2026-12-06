@@ -278,6 +278,7 @@ export const api = {
     status: string;
     area?: string;
     lastPaymentDate?: string;
+    isNewConnection?: boolean;
   }) =>
     apiFetch<{ customer: Customer }>('/api/customers', {
       method: 'POST',
@@ -297,6 +298,7 @@ export const api = {
       status: string;
       area?: string;
       lastPaymentDate?: string;
+      isNewConnection?: boolean;
     }
   ) =>
     apiFetch<{ customer: Customer }>(`/api/customers/${encodeURIComponent(id)}`, {

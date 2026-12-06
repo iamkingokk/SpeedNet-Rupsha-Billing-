@@ -19,8 +19,7 @@ import type {
   PaymentReceipt,
 } from '../types/portal';
 import {
-  buildDueReminderMessage,
-  buildExpiredReminderMessage,
+  buildCustomerReminderMessage,
   calculateDashboardMetrics,
   formatLongDate,
   formatTaka,
@@ -28,9 +27,12 @@ import {
   getDaysUntilExpiry,
   getExpiryCategory,
   getExpiryRemainingLabel,
+  getNewConnectionRemainingDays,
   getPaymentAgoLabel,
   isCustomerPaid,
+  NEW_CONNECTION_TAG_LABEL,
   sanitizePhoneForTel,
+  toBengaliDigits,
 } from '../utils/billing';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
@@ -120,9 +122,7 @@ export function DashboardView({
   function openReminderForCustomer(customer: Customer) {
     const days = getDaysUntilExpiry(customer.expDate, referenceDate);
     const isExpired = days < 0;
-    const message = isExpired
-      ? buildExpiredReminderMessage(customer)
-      : buildDueReminderMessage(customer);
+    const message = buildCustomerReminderMessage(customer, referenceDate);
 
     onOpenWhatsApp({
       title: isExpired
@@ -195,6 +195,7 @@ export function DashboardView({
                 const paymentAgo = paid
                   ? getPaymentAgoLabel(c.lastPaymentDate, referenceDate)
                   : null;
+                const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
                 return (
                   <div
                     key={c.id}
@@ -205,6 +206,14 @@ export function DashboardView({
                         <span className="font-bold text-sm text-slate-900 dark:text-white">
                           {c.name}
                         </span>
+                        {newConnDays !== null && (
+                          <span
+                            title={`${NEW_CONNECTION_TAG_LABEL} · আরও ${toBengaliDigits(newConnDays)} দিন`}
+                            className="inline-flex items-center rounded-md border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300 whitespace-nowrap"
+                          >
+                            {NEW_CONNECTION_TAG_LABEL}
+                          </span>
+                        )}
                         <span className="font-mono-num text-xs font-semibold text-emerald-700 dark:text-emerald-400">
                           ID: {c.custId}
                         </span>
@@ -447,13 +456,24 @@ export function DashboardView({
                     const paymentAgo = paid
                       ? getPaymentAgoLabel(c.lastPaymentDate, referenceDate)
                       : null;
+                    const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
                     return (
                       <tr
                         key={c.id}
                         className="hover:bg-slate-900/[0.02] dark:hover:bg-white/[0.02]"
                       >
                         <td className="py-3 px-4">
-                          <p className="font-semibold text-slate-900 dark:text-white">{c.name}</p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="font-semibold text-slate-900 dark:text-white">{c.name}</p>
+                            {newConnDays !== null && (
+                              <span
+                                title={`${NEW_CONNECTION_TAG_LABEL} · আরও ${toBengaliDigits(newConnDays)} দিন`}
+                                className="inline-flex items-center rounded-md border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300 whitespace-nowrap"
+                              >
+                                {NEW_CONNECTION_TAG_LABEL}
+                              </span>
+                            )}
+                          </div>
                           <p className="font-mono-num text-xs text-emerald-700 dark:text-emerald-400">
                             ID: {c.custId}
                           </p>
@@ -623,6 +643,7 @@ export function DashboardView({
               const rem = getExpiryRemainingLabel(c.expDate, referenceDate);
               const due = getCustomerDueAmount(c);
               const isExpired = cat === 'expired';
+              const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
               return (
                 <div
                   key={c.id}
@@ -632,15 +653,25 @@ export function DashboardView({
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
-                      <p
-                        className={`font-extrabold text-sm truncate ${
-                          isExpired
-                            ? 'text-rose-700 dark:text-rose-300'
-                            : 'text-slate-900 dark:text-white'
-                        }`}
-                      >
-                        {c.name}
-                      </p>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <p
+                          className={`font-extrabold text-sm truncate ${
+                            isExpired
+                              ? 'text-rose-700 dark:text-rose-300'
+                              : 'text-slate-900 dark:text-white'
+                          }`}
+                        >
+                          {c.name}
+                        </p>
+                        {newConnDays !== null && (
+                          <span
+                            title={`${NEW_CONNECTION_TAG_LABEL} · আরও ${toBengaliDigits(newConnDays)} দিন`}
+                            className="inline-flex items-center rounded-md border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300 shrink-0 whitespace-nowrap"
+                          >
+                            {NEW_CONNECTION_TAG_LABEL}
+                          </span>
+                        )}
+                      </div>
                       <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                         ID: {c.custId} · {c.mobile} · {c.packageName}
                       </p>
@@ -735,6 +766,7 @@ export function DashboardView({
                   const rem = getExpiryRemainingLabel(c.expDate, referenceDate);
                   const due = getCustomerDueAmount(c);
                   const isExpired = cat === 'expired';
+                  const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
                   return (
                     <tr
                       key={c.id}
@@ -745,15 +777,25 @@ export function DashboardView({
                       }
                     >
                       <td className="py-3.5 px-4">
-                        <p
-                          className={`font-bold ${
-                            isExpired
-                              ? 'text-rose-700 dark:text-rose-300'
-                              : 'text-slate-900 dark:text-white'
-                          }`}
-                        >
-                          {c.name}
-                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p
+                            className={`font-bold ${
+                              isExpired
+                                ? 'text-rose-700 dark:text-rose-300'
+                                : 'text-slate-900 dark:text-white'
+                            }`}
+                          >
+                            {c.name}
+                          </p>
+                          {newConnDays !== null && (
+                            <span
+                              title={`${NEW_CONNECTION_TAG_LABEL} · আরও ${toBengaliDigits(newConnDays)} দিন`}
+                              className="inline-flex items-center rounded-md border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300 whitespace-nowrap"
+                            >
+                              {NEW_CONNECTION_TAG_LABEL}
+                            </span>
+                          )}
+                        </div>
                         <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400">
                           ID: {c.custId}
                         </p>

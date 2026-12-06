@@ -137,6 +137,7 @@ export function AccountsView({
       subtitle: `Invoice: ${receipt.invoiceNo} · ID: ${receipt.custId} · Mobile: ${receipt.customerMobile}`,
       recipientMobile: receipt.customerMobile,
       message: msg,
+      invoiceReceipt: receipt,
     });
   }
 

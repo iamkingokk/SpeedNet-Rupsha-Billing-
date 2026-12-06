@@ -16,8 +16,12 @@ import {
   calculatePaidMetrics,
   formatLongDate,
   formatTaka,
+  getNewConnectionRemainingDays,
   getPaymentAgoLabel,
   isCustomerPaid,
+  isNewConnectionCustomer,
+  NEW_CONNECTION_TAG_LABEL,
+  toBengaliDigits,
 } from '../utils/billing';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
@@ -117,6 +121,7 @@ export function PaidCustomersView({
     mobile: string;
     amount: number;
     expDate: string;
+    invoiceReceipt: PaymentReceipt;
   }) {
     const msg = buildPaymentConfirmationMessage({
       name: params.name,
@@ -129,6 +134,7 @@ export function PaidCustomersView({
       subtitle: `ID: ${params.custId} · Mobile: ${params.mobile}`,
       recipientMobile: params.mobile,
       message: msg,
+      invoiceReceipt: params.invoiceReceipt,
     });
   }
 
@@ -287,13 +293,24 @@ export function PaidCustomersView({
               paidCustomers.map((c) => {
                 const invNo = c.lastInvoiceNo || `SPNET-${c.custId}`;
                 const paymentAgo = getPaymentAgoLabel(c.lastPaymentDate, referenceDate);
+                const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
                 return (
                   <div key={c.id} className="p-4 space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <p className="font-extrabold text-sm text-slate-900 dark:text-white truncate">
-                          {c.name}
-                        </p>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <p className="font-extrabold text-sm text-slate-900 dark:text-white truncate">
+                            {c.name}
+                          </p>
+                          {newConnDays !== null && (
+                            <span
+                              title={`${NEW_CONNECTION_TAG_LABEL} · আরও ${toBengaliDigits(newConnDays)} দিন (${formatLongDate(c.newConnectionUntil || '')} পর্যন্ত)`}
+                              className="inline-flex items-center rounded-md border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300 shrink-0 whitespace-nowrap"
+                            >
+                              {NEW_CONNECTION_TAG_LABEL}
+                            </span>
+                          )}
+                        </div>
                         <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400">
                           ID: {c.custId} · {c.mobile} · {c.packageName}
                         </p>
@@ -338,6 +355,7 @@ export function PaidCustomersView({
                             mobile: c.mobile,
                             amount: c.netBill,
                             expDate: c.expDate,
+                            invoiceReceipt: resolveCustomerReceipt(c),
                           })
                         }
                         className="inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 py-2 text-xs font-bold text-white shadow-xs active:scale-95 transition-transform"
@@ -399,6 +417,7 @@ export function PaidCustomersView({
                         mobile: r.customerMobile,
                         amount: r.amount,
                         expDate: r.newExpDate,
+                        invoiceReceipt: r,
                       })
                     }
                     className="inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 py-2 text-xs font-bold text-white shadow-xs active:scale-95 transition-transform"
@@ -447,7 +466,17 @@ export function PaidCustomersView({
                           {idx + 1}
                         </td>
                         <td className="py-3.5 px-4">
-                          <p className="font-bold text-slate-900 dark:text-white">{c.name}</p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="font-bold text-slate-900 dark:text-white">{c.name}</p>
+                            {isNewConnectionCustomer(c, referenceDate) && (
+                              <span
+                                title={`${NEW_CONNECTION_TAG_LABEL} (${formatLongDate(c.newConnectionUntil || '')} পর্যন্ত)`}
+                                className="inline-flex items-center rounded-md border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300 whitespace-nowrap"
+                              >
+                                {NEW_CONNECTION_TAG_LABEL}
+                              </span>
+                            )}
+                          </div>
                           <p className="font-mono-num text-xs font-semibold text-emerald-700 dark:text-emerald-400">
                             ID: {c.custId}
                           </p>
@@ -511,6 +540,7 @@ export function PaidCustomersView({
                                 mobile: c.mobile,
                                 amount: c.netBill,
                                 expDate: c.expDate,
+                                invoiceReceipt: resolveCustomerReceipt(c),
                               })
                             }
                             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3.5 py-2 text-xs font-bold text-white shadow-xs whitespace-nowrap"
@@ -590,6 +620,7 @@ export function PaidCustomersView({
                             mobile: r.customerMobile,
                             amount: r.amount,
                             expDate: r.newExpDate,
+                            invoiceReceipt: r,
                           })
                         }
                         className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3.5 py-2 text-xs font-bold text-white shadow-xs whitespace-nowrap"

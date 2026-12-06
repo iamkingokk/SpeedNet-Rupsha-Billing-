@@ -34,6 +34,8 @@ const SHORT_MONTHS: Record<string, number> = {
 export const MERCHANT_NUMBER = '01400003080';
 export const HELPLINE_NUMBER = '01986068012';
 export const BRAND_NAME = 'SpeedNet Rupsha';
+export const NEW_CONNECTION_TAG_LABEL = 'নিউ কানেকশন';
+export const DEFAULT_NEW_CONNECTION_DAYS = 30;
 
 /**
  * Returns local calendar YYYY-MM-DD for a Date (defaults to today).
@@ -391,6 +393,27 @@ export function getPaymentAgoLabel(
 }
 
 /**
+ * Returns remaining days (>= 0) while a customer's automatic 30-day "নিউ কানেকশন" tag is active,
+ * or null once expired / absent.
+ */
+export function getNewConnectionRemainingDays(
+  customer: Pick<Customer, 'newConnectionUntil'>,
+  referenceDate: string
+): number | null {
+  if (!customer.newConnectionUntil || !referenceDate) return null;
+  const remaining = getDaysBetweenISO(referenceDate, customer.newConnectionUntil);
+  if (remaining === null || remaining < 0) return null;
+  return remaining;
+}
+
+export function isNewConnectionCustomer(
+  customer: Pick<Customer, 'newConnectionUntil'>,
+  referenceDate: string
+): boolean {
+  return getNewConnectionRemainingDays(customer, referenceDate) !== null;
+}
+
+/**
  * Computes customer due amount.
  * Per MikroTik/Radius spec: negative balance (e.g. -525) means 525 Taka due.
  * If balance is 0 and customer is already expired/expiring within 5 days without paying,
@@ -580,7 +603,7 @@ export function generateInvoiceNo(paymentDate: string, existingNos: Set<string>)
  * Normalizes Bangladeshi mobile numbers for WhatsApp wa.me links (8801XXXXXXXXX).
  */
 export function normalizeBdMobileForWhatsApp(mobile: string): string {
-  const digits = mobile.replace(/\D/g, '');
+  const digits = fromBengaliDigits(String(mobile || '')).replace(/\D/g, '');
   if (digits.startsWith('880') && digits.length >= 13) return digits;
   if (digits.startsWith('01') && digits.length === 11) return `88${digits}`;
   if (digits.startsWith('1') && digits.length === 10) return `880${digits}`;
@@ -588,7 +611,7 @@ export function normalizeBdMobileForWhatsApp(mobile: string): string {
 }
 
 export function sanitizePhoneForTel(mobile: string): string {
-  return mobile.replace(/[^\d+]/g, '');
+  return fromBengaliDigits(String(mobile || '')).replace(/[^\d+]/g, '');
 }
 
 export function buildWhatsAppUrl(mobile: string, message: string): string {
@@ -599,10 +622,20 @@ export function buildWhatsAppUrl(mobile: string, message: string): string {
 
 /**
  * Exact Bengali Due Reminder WhatsApp template requested by user.
+ * When expiring today (referenceDate matches expDate), uses the exact 12:00 PM shutoff wording.
  */
-export function buildDueReminderMessage(customer: Pick<Customer, 'name' | 'custId' | 'expDate' | 'netBill' | 'balance'>): string {
+export function buildDueReminderMessage(
+  customer: Pick<Customer, 'name' | 'custId' | 'expDate' | 'netBill' | 'balance'>,
+  referenceDate?: string
+): string {
   const expFormatted = formatLongDate(customer.expDate);
   const amount = getReminderBillAmount(customer);
+  const isExpiringToday =
+    Boolean(referenceDate) && getDaysUntilExpiry(customer.expDate, referenceDate!) === 0;
+
+  const warningLine = isExpiringToday
+    ? `⚠️ ${expFormatted} তারিখের মধ্যে বিল পরিশোধ না করলে আপনার সংযোগটি স্বয়ংক্রিয়ভাবে বিচ্ছিন্ন হয়ে যাবে। দুপুর ১২ টায়`
+    : `⚠️ আগামী (${expFormatted}) তারিখের মধ্যে বিল পরিশোধ না করলে আপনার সংযোগটি স্বয়ংক্রিয়ভাবে বিচ্ছিন্ন হয়ে যাবে।`;
 
   return `🔔 স্পিডনেট রূপসা — মাসিক বিল রিমাইন্ডার
 
@@ -611,7 +644,7 @@ export function buildDueReminderMessage(customer: Pick<Customer, 'name' | 'custI
 📅 মেয়াদ শেষের তারিখ: (${expFormatted})
 💰 বিলের পরিমাণ: ${amount}/-
 
-⚠️ আগামী (${expFormatted}) তারিখের মধ্যে বিল পরিশোধ না করলে আপনার সংযোগটি স্বয়ংক্রিয়ভাবে বিচ্ছিন্ন হয়ে যাবে।
+${warningLine}
 
 💳 বিল পরিশোধের নিয়ম (বিকাশ / নগদ):
 ১. অ্যাপ থেকে Payment অপশনে যান
@@ -637,7 +670,7 @@ export function buildExpiredReminderMessage(customer: Pick<Customer, 'name' | 'c
 🆔 ইন্টারনেট আইডি: ${customer.custId}
 📅 মেয়াদ শেষ হবেঃ (${expFormatted})
 
-⚠️ নির্ধারিত সময়ের মধ্যে মাসিক বিল পরিশোধ না করায় আপনার ইন্টারনেট সংযোগটি সাময়িকভাবে বিচ্ছিন্ন করা হবে। সংযোগটি  সচল রাখতে অনুগ্রহ করে (${amount}/-) বিল পরিশোধ করুন।
+⚠️ নির্ধারিত সময়ের মধ্যে মাসিক বিল পরিশোধ না করায় আপনার ইন্টারনেট সংযোগটি সাময়িকভাবে বিচ্ছিন্ন হয়ে গেছে। সংযোগটি  সচল রাখতে অনুগ্রহ করে (${amount}/-) বিল পরিশোধ করুন।
 
 💳 বিল পরিশোধের নিয়ম (বিকাশ / নগদ):
 ১. অ্যাপ থেকে Payment অপশনে যান
@@ -648,6 +681,22 @@ export function buildExpiredReminderMessage(customer: Pick<Customer, 'name' | 'c
 
 📞 হেল্পলাইন: ${HELPLINE_NUMBER}
 🌐 ${BRAND_NAME}`;
+}
+
+/**
+ * Picks the exact Bengali WhatsApp template based on referenceDate:
+ * - Expired (< 0 days): Disconnection notice
+ * - Today (0 days): 12 PM today disconnection reminder
+ * - Upcoming (1+ days): Upcoming expiry reminder
+ */
+export function buildCustomerReminderMessage(
+  customer: Pick<Customer, 'name' | 'custId' | 'expDate' | 'netBill' | 'balance'>,
+  referenceDate: string
+): string {
+  if (getDaysUntilExpiry(customer.expDate, referenceDate) < 0) {
+    return buildExpiredReminderMessage(customer);
+  }
+  return buildDueReminderMessage(customer, referenceDate);
 }
 
 /**

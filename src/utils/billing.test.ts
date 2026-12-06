@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   addDaysToISO,
+  buildCustomerReminderMessage,
   buildDueReminderMessage,
   buildDueSummaryListMessage,
   buildExpiredReminderMessage,
@@ -9,14 +10,17 @@ import {
   buildWhatsAppUrl,
   calculateDashboardMetrics,
   calculatePaidMetrics,
+  DEFAULT_NEW_CONNECTION_DAYS,
   formatDDMMYYYY,
   formatLongDate,
   fromBengaliDigits,
   getCustomerDueAmount,
   getExpiryCategory,
   getExpiryRemainingLabel,
+  getNewConnectionRemainingDays,
   getPaymentAgoLabel,
   isCustomerPaid,
+  isNewConnectionCustomer,
   normalizeBdMobile,
   parseFlexibleDate,
   subtractCalendarMonths,
@@ -98,16 +102,53 @@ test('Bengali WhatsApp templates match exact SpeedNet Rupsha wording', () => {
   assert.ok(dueMsg.includes('২. মার্চেন্ট নম্বর দিন: 01400003080'));
   assert.ok(dueMsg.includes('📞 হেল্পলাইন: 01986068012'));
 
-  const expMsg = buildExpiredReminderMessage({
-    name: 'Jakir Munsi',
-    custId: '15011',
+  // Expiring today (exact 12 PM disconnection message)
+  const todayMsg = buildCustomerReminderMessage(
+    {
+      name: 'Insan',
+      custId: '15050',
+      expDate: '2026-12-06',
+      netBill: 525,
+      balance: -525,
+    },
+    '2026-12-06'
+  );
+  assert.ok(todayMsg.includes('👤 গ্রাহকের নাম: Insan'));
+  assert.ok(todayMsg.includes('📅 মেয়াদ শেষের তারিখ: (6 December 2026)'));
+  assert.ok(
+    todayMsg.includes(
+      '⚠️ 6 December 2026 তারিখের মধ্যে বিল পরিশোধ না করলে আপনার সংযোগটি স্বয়ংক্রিয়ভাবে বিচ্ছিন্ন হয়ে যাবে। দুপুর ১২ টায়'
+    )
+  );
+
+  // Already expired disconnection notice (বিচ্ছিন্ন হয়ে গেছে)
+  const expMsg = buildCustomerReminderMessage(
+    {
+      name: 'Sakib',
+      custId: '15012',
+      expDate: '2026-11-28',
+      netBill: 525,
+      balance: -525,
+    },
+    '2026-12-06'
+  );
+  assert.ok(expMsg.includes('🚫 স্পিডনেট রূপসা — সংযোগ বিচ্ছিন্নকরণ বিজ্ঞপ্তি'));
+  assert.ok(expMsg.includes('📅 মেয়াদ শেষ হবেঃ (28 November 2026)'));
+  assert.ok(
+    expMsg.includes(
+      '⚠️ নির্ধারিত সময়ের মধ্যে মাসিক বিল পরিশোধ না করায় আপনার ইন্টারনেট সংযোগটি সাময়িকভাবে বিচ্ছিন্ন হয়ে গেছে। সংযোগটি  সচল রাখতে অনুগ্রহ করে (525/-) বিল পরিশোধ করুন।'
+    )
+  );
+
+  // Also ensure direct call matches updated expired wording
+  const directExpMsg = buildExpiredReminderMessage({
+    name: 'Sakib',
+    custId: '15012',
     expDate: '2026-11-28',
     netBill: 525,
     balance: -525,
   });
-  assert.ok(expMsg.includes('🚫 স্পিডনেট রূপসা — সংযোগ বিচ্ছিন্নকরণ বিজ্ঞপ্তি'));
-  assert.ok(expMsg.includes('📅 মেয়াদ শেষ হবেঃ (28 November 2026)'));
-  assert.ok(expMsg.includes('(525/-)'));
+  assert.equal(expMsg, directExpMsg);
 
   const confMsg = buildPaymentConfirmationMessage({
     name: 'Seam',
@@ -122,6 +163,7 @@ test('Bengali WhatsApp templates match exact SpeedNet Rupsha wording', () => {
 
   const url = buildWhatsAppUrl('01744755095', 'Test');
   assert.equal(url, 'https://wa.me/8801744755095?text=Test');
+  assert.equal(buildWhatsAppUrl('০১৭৪৪৭৫৫০৯৫', 'Ok'), 'https://wa.me/8801744755095?text=Ok');
 });
 
 test('consolidated due customer summary list formats Name, Mobile, Due entries', () => {
@@ -356,4 +398,28 @@ test('getPaymentAgoLabel formats Bengali payment-age status (e.g. paid 27 Nov, u
   assert.equal(getPaymentAgoLabel(undefined, '2026-11-30'), null);
   assert.equal(subtractCalendarMonths('2026-12-27', 1), '2026-11-27');
   assert.equal(subtractCalendarMonths('2026-03-31', 1), '2026-02-28');
+});
+
+test('30-day automatic নিউ কানেকশন tag stays active for 30 days and auto-expires on day 31', () => {
+  const createdOn = '2026-12-06';
+  const until = addDaysToISO(createdOn, DEFAULT_NEW_CONNECTION_DAYS); // 2027-01-05
+  const tagged = { newConnectionUntil: until };
+
+  assert.equal(isNewConnectionCustomer(tagged, createdOn), true);
+  assert.equal(getNewConnectionRemainingDays(tagged, createdOn), 30);
+
+  // Day 15
+  assert.equal(isNewConnectionCustomer(tagged, '2026-12-21'), true);
+  assert.equal(getNewConnectionRemainingDays(tagged, '2026-12-21'), 15);
+
+  // Day 30 (last active day)
+  assert.equal(isNewConnectionCustomer(tagged, '2027-01-05'), true);
+  assert.equal(getNewConnectionRemainingDays(tagged, '2027-01-05'), 0);
+
+  // Day 31 (auto-expired)
+  assert.equal(isNewConnectionCustomer(tagged, '2027-01-06'), false);
+  assert.equal(getNewConnectionRemainingDays(tagged, '2027-01-06'), null);
+
+  // Untagged customer
+  assert.equal(isNewConnectionCustomer({}, createdOn), false);
 });

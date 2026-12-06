@@ -16,6 +16,7 @@ export function normalizeDatabaseDates(database: PortalDatabase): PortalDatabase
       ...c,
       expDate: normalizeSheetDate(c.expDate),
       lastPaymentDate: c.lastPaymentDate ? normalizeSheetDate(c.lastPaymentDate) : undefined,
+      newConnectionUntil: c.newConnectionUntil ? normalizeSheetDate(c.newConnectionUntil) : undefined,
     })),
     receipts: (database.receipts || []).map((r) => ({
       ...r,

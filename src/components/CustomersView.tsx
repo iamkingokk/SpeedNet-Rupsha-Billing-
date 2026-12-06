@@ -11,16 +11,21 @@ import {
 import { useMemo, useState } from 'react';
 import type { Customer, CustomerStatus } from '../types/portal';
 import {
-  buildDueReminderMessage,
-  buildExpiredReminderMessage,
+  addDaysToISO,
+  buildCustomerReminderMessage,
+  DEFAULT_NEW_CONNECTION_DAYS,
   formatLongDate,
   formatTaka,
   getCustomerDueAmount,
   getDaysUntilExpiry,
   getEffectiveCustomerStatus,
+  getNewConnectionRemainingDays,
   getPaymentAgoLabel,
   isCustomerPaid,
+  isNewConnectionCustomer,
+  NEW_CONNECTION_TAG_LABEL,
   sanitizePhoneForTel,
+  toBengaliDigits,
 } from '../utils/billing';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
@@ -39,6 +44,7 @@ interface CustomersViewProps {
     status: CustomerStatus;
     area?: string;
     lastPaymentDate?: string;
+    isNewConnection?: boolean;
   }) => Promise<void>;
   onUpdateCustomer: (
     id: string,
@@ -53,6 +59,7 @@ interface CustomersViewProps {
       status: CustomerStatus;
       area?: string;
       lastPaymentDate?: string;
+      isNewConnection?: boolean;
     }
   ) => Promise<void>;
   onDeleteCustomer: (id: string) => Promise<void>;
@@ -60,7 +67,7 @@ interface CustomersViewProps {
   onQuickReceivePayment: (customer: Customer) => void;
 }
 
-type StatusFilter = 'all' | 'Active' | 'Expiring Soon' | 'Expired' | 'Due';
+type StatusFilter = 'all' | 'New Connection' | 'Active' | 'Expiring Soon' | 'Expired' | 'Due';
 
 export function CustomersView({
   customers,
@@ -89,15 +96,29 @@ export function CustomersView({
   const [status, setStatus] = useState<CustomerStatus>('Active');
   const [area, setArea] = useState('');
   const [lastPaymentDate, setLastPaymentDate] = useState('');
+  const [isNewConnection, setIsNewConnection] = useState(true);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  const newConnectionCount = useMemo(
+    () => customers.filter((c) => isNewConnectionCustomer(c, referenceDate)).length,
+    [customers, referenceDate]
+  );
 
   const filteredCustomers = useMemo(() => {
     const q = search.trim().toLowerCase();
     return customers.filter((c) => {
       const effective = getEffectiveCustomerStatus(c, referenceDate);
       if (statusFilter === 'Due' && getCustomerDueAmount(c) <= 0) return false;
-      if (statusFilter !== 'all' && statusFilter !== 'Due' && effective !== statusFilter) {
+      if (statusFilter === 'New Connection' && !isNewConnectionCustomer(c, referenceDate)) {
+        return false;
+      }
+      if (
+        statusFilter !== 'all' &&
+        statusFilter !== 'Due' &&
+        statusFilter !== 'New Connection' &&
+        effective !== statusFilter
+      ) {
         return false;
       }
       if (!q) return true;
@@ -123,6 +144,7 @@ export function CustomersView({
     setStatus('Active');
     setArea('');
     setLastPaymentDate('');
+    setIsNewConnection(true);
     setFormError(null);
     setModalOpen(true);
   }
@@ -139,6 +161,7 @@ export function CustomersView({
     setStatus(c.status);
     setArea(c.area || '');
     setLastPaymentDate(c.lastPaymentDate || '');
+    setIsNewConnection(isNewConnectionCustomer(c, referenceDate));
     setFormError(null);
     setModalOpen(true);
   }
@@ -159,6 +182,7 @@ export function CustomersView({
         status,
         area: area.trim(),
         ...(lastPaymentDate.trim() ? { lastPaymentDate: lastPaymentDate.trim() } : {}),
+        isNewConnection,
       };
       if (editing) {
         await onUpdateCustomer(editing.id, payload);
@@ -179,7 +203,7 @@ export function CustomersView({
       title: isExpired ? `Expired Notice — ${c.name}` : `Due Reminder — ${c.name}`,
       subtitle: `ID: ${c.custId} · Mobile: ${c.mobile}`,
       recipientMobile: c.mobile,
-      message: isExpired ? buildExpiredReminderMessage(c) : buildDueReminderMessage(c),
+      message: buildCustomerReminderMessage(c, referenceDate),
     });
   }
 
@@ -201,7 +225,7 @@ export function CustomersView({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            {(['all', 'Active', 'Expiring Soon', 'Expired', 'Due'] as StatusFilter[]).map(
+            {(['all', 'New Connection', 'Active', 'Expiring Soon', 'Expired', 'Due'] as StatusFilter[]).map(
               (sf) => (
                 <button
                   key={sf}
@@ -209,11 +233,17 @@ export function CustomersView({
                   onClick={() => setStatusFilter(sf)}
                   className={`rounded-xl px-3 py-2 text-xs font-bold transition-colors whitespace-nowrap ${
                     statusFilter === sf
-                      ? 'bg-emerald-600 text-white'
+                      ? sf === 'New Connection'
+                        ? 'bg-sky-600 text-white'
+                        : 'bg-emerald-600 text-white'
                       : 'bg-white/70 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-500/40'
                   }`}
                 >
-                  {sf === 'all' ? `All (${customers.length})` : sf}
+                  {sf === 'all'
+                    ? `All (${customers.length})`
+                    : sf === 'New Connection'
+                      ? `${NEW_CONNECTION_TAG_LABEL} (${newConnectionCount})`
+                      : sf}
                 </button>
               )
             )}
@@ -244,13 +274,24 @@ export function CustomersView({
               const isExpiringSoon = effective === 'Expiring Soon';
               const paid = isCustomerPaid(c, referenceDate);
               const paymentAgo = paid ? getPaymentAgoLabel(c.lastPaymentDate, referenceDate) : null;
+              const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
               return (
                 <div key={c.id} className="p-4 space-y-2.5">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <p className="font-extrabold text-sm text-slate-900 dark:text-white truncate">
-                        {c.name}
-                      </p>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <p className="font-extrabold text-sm text-slate-900 dark:text-white truncate">
+                          {c.name}
+                        </p>
+                        {newConnDays !== null && (
+                          <span
+                            title={`${NEW_CONNECTION_TAG_LABEL} · আরও ${toBengaliDigits(newConnDays)} দিন (${formatLongDate(c.newConnectionUntil || '')} পর্যন্ত)`}
+                            className="inline-flex items-center rounded-md border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300 shrink-0 whitespace-nowrap"
+                          >
+                            {NEW_CONNECTION_TAG_LABEL}
+                          </span>
+                        )}
+                      </div>
                       <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400">
                         ID: {c.custId} · {c.mobile} · {c.packageName}
                       </p>
@@ -376,6 +417,7 @@ export function CustomersView({
                   const paymentAgo = paid
                     ? getPaymentAgoLabel(c.lastPaymentDate, referenceDate)
                     : null;
+                  const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
                   return (
                     <tr
                       key={c.id}
@@ -385,7 +427,17 @@ export function CustomersView({
                         {c.custId}
                       </td>
                       <td className="py-3.5 px-4">
-                        <p className="font-bold text-slate-900 dark:text-white">{c.name}</p>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="font-bold text-slate-900 dark:text-white">{c.name}</p>
+                          {newConnDays !== null && (
+                            <span
+                              title={`${NEW_CONNECTION_TAG_LABEL} · আরও ${toBengaliDigits(newConnDays)} দিন (${formatLongDate(c.newConnectionUntil || '')} পর্যন্ত)`}
+                              className="inline-flex items-center rounded-md border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300 whitespace-nowrap"
+                            >
+                              {NEW_CONNECTION_TAG_LABEL}
+                            </span>
+                          )}
+                        </div>
                         {c.area && (
                           <p className="text-xs text-slate-500 dark:text-slate-400">{c.area}</p>
                         )}
@@ -718,6 +770,35 @@ export function CustomersView({
                     ) : null;
                   })()}
                 </div>
+              </div>
+
+              <div className="rounded-xl border border-sky-500/30 bg-sky-500/[0.07] px-3.5 py-2.5">
+                <label
+                  htmlFor="cust-new-conn-checkbox"
+                  className="flex items-start gap-2.5 cursor-pointer"
+                >
+                  <input
+                    id="cust-new-conn-checkbox"
+                    type="checkbox"
+                    checked={isNewConnection}
+                    onChange={(e) => setIsNewConnection(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                  />
+                  <div>
+                    <span className="block text-xs font-bold text-slate-900 dark:text-white">
+                      {NEW_CONNECTION_TAG_LABEL} ট্যাগ (New Connection Tag — অটো {toBengaliDigits(DEFAULT_NEW_CONNECTION_DAYS)} দিন)
+                    </span>
+                    <span className="block text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                      {isNewConnection
+                        ? `ট্যাগ সক্রিয় থাকবে ${formatLongDate(
+                            editing?.newConnectionUntil && editing.newConnectionUntil >= referenceDate
+                              ? editing.newConnectionUntil
+                              : addDaysToISO(referenceDate, DEFAULT_NEW_CONNECTION_DAYS)
+                          )} পর্যন্ত।`
+                        : 'ট্যাগ বন্ধ রয়েছে।'}
+                    </span>
+                  </div>
+                </label>
               </div>
 
               {formError && (
