@@ -151,10 +151,16 @@ export function PaidCustomersView({
   function resolveCustomerReceipt(c: Customer, preferRunningMonth = false): PaymentReceipt {
     const key = c.custId.trim().toLowerCase();
     const runningReceipt = runningMonthReceiptsByCustKey.get(key);
-    if (preferRunningMonth && runningReceipt) return runningReceipt;
+    if (preferRunningMonth && runningReceipt) {
+      return runningReceipt.method === 'Cash'
+        ? { ...runningReceipt, method: 'Online' }
+        : runningReceipt;
+    }
 
     const existing = receiptsByCustKey.get(key);
-    if (existing) return existing;
+    if (existing) {
+      return existing.method === 'Cash' ? { ...existing, method: 'Online' } : existing;
+    }
 
     const amount = preferRunningMonth
       ? runningMonthBreakdown.customerAmounts.get(key) ?? c.netBill
@@ -168,7 +174,7 @@ export function PaidCustomersView({
       customerMobile: c.mobile,
       packageName: c.packageName,
       amount,
-      method: 'Cash',
+      method: 'Online',
       paymentDate: resolveCustomerPaymentDate(c, referenceDate, receipts) || referenceDate,
       extendDays: 30,
       previousExpDate: c.lastPaymentDate || referenceDate,
@@ -181,6 +187,10 @@ export function PaidCustomersView({
 
   function openCustomerInvoice(c: Customer, preferRunningMonth = false) {
     onOpenInvoice(resolveCustomerReceipt(c, preferRunningMonth));
+  }
+
+  function normalizeHistoryReceipt(r: PaymentReceipt): PaymentReceipt {
+    return r.method === 'Cash' ? { ...r, method: 'Online' } : r;
   }
 
   function handleSendPaidConfirmation(params: {
@@ -461,10 +471,10 @@ export function PaidCustomersView({
                       <button
                         type="button"
                         onClick={() => openCustomerInvoice(c, isRunningTab)}
-                        className="inline-flex items-center justify-center gap-1 rounded-xl bg-indigo-600 py-2 text-xs font-bold text-white shadow-xs active:scale-95 transition-transform"
+                        className="inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 py-2 text-xs font-bold text-white shadow-xs active:scale-95 transition-transform"
                       >
                         <Eye className="h-3.5 w-3.5" />
-                        PDF Preview
+                        Invoice
                       </button>
                       <button
                         type="button"
@@ -493,7 +503,9 @@ export function PaidCustomersView({
               No invoice history records matched your search.
             </p>
           ) : (
-            filteredReceipts.map((r) => (
+              filteredReceipts.map((rawReceipt) => {
+                const r = normalizeHistoryReceipt(rawReceipt);
+                return (
               <div key={r.id} className="p-4 space-y-2.5">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
@@ -523,10 +535,10 @@ export function PaidCustomersView({
                   <button
                     type="button"
                     onClick={() => onOpenInvoice(r)}
-                    className="inline-flex items-center justify-center gap-1 rounded-xl bg-indigo-600 py-2 text-xs font-bold text-white shadow-xs active:scale-95 transition-transform"
+                    className="inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 py-2 text-xs font-bold text-white shadow-xs active:scale-95 transition-transform"
                   >
                     <Eye className="h-3.5 w-3.5" />
-                    PDF Preview
+                    Invoice
                   </button>
                   <button
                     type="button"
@@ -547,7 +559,8 @@ export function PaidCustomersView({
                   </button>
                 </div>
               </div>
-            ))
+                );
+              })
           )}
         </div>
 
@@ -647,11 +660,11 @@ export function PaidCustomersView({
                             <button
                               type="button"
                               onClick={() => openCustomerInvoice(c, isRunningTab)}
-                              aria-label={`Preview and download PDF invoice for ${c.name}`}
-                              className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 px-2.5 py-1.5 text-xs font-bold text-white shadow-xs whitespace-nowrap"
+                              aria-label={`Preview and share invoice for ${c.name}`}
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1.5 text-xs font-bold text-white shadow-xs whitespace-nowrap"
                             >
                               <Eye className="h-3.5 w-3.5" />
-                              PDF
+                              Invoice
                             </button>
                           </div>
                         </td>
@@ -685,7 +698,9 @@ export function PaidCustomersView({
                   </td>
                 </tr>
               ) : (
-                filteredReceipts.map((r, idx) => (
+                filteredReceipts.map((rawReceipt, idx) => {
+                  const r = normalizeHistoryReceipt(rawReceipt);
+                  return (
                   <tr
                     key={r.id}
                     className="hover:bg-slate-900/[0.02] dark:hover:bg-white/[0.02]"
@@ -727,11 +742,11 @@ export function PaidCustomersView({
                         <button
                           type="button"
                           onClick={() => onOpenInvoice(r)}
-                          aria-label={`Preview and download PDF invoice ${r.invoiceNo}`}
-                          className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 px-2.5 py-1.5 text-xs font-bold text-white shadow-xs whitespace-nowrap"
+                          aria-label={`Preview and share invoice ${r.invoiceNo}`}
+                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1.5 text-xs font-bold text-white shadow-xs whitespace-nowrap"
                         >
                           <Eye className="h-3.5 w-3.5" />
-                          PDF
+                          Invoice
                         </button>
                       </div>
                     </td>
@@ -755,7 +770,8 @@ export function PaidCustomersView({
                       </button>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
             {(tab === 'paid' || tab === 'runningMonth') && activeCustomerList.length > 0 && (

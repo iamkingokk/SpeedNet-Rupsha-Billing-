@@ -55,7 +55,7 @@ export interface Customer {
   updatedAt: string;
 }
 
-export type PaymentMethod = 'Cash' | 'bKash' | 'Nagad' | 'Bank';
+export type PaymentMethod = 'Online' | 'Cash' | 'bKash' | 'Nagad' | 'Bank';
 
 export interface PaymentReceipt {
   id: string;

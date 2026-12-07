@@ -258,7 +258,7 @@ let hydrationInFlight: Promise<boolean> | null = null;
 let lastSheetsReadError: string | null = null;
 let lastSheetsWriteError: string | null = null;
 
-const SERVERLESS_HYDRATE_TTL_MS = 10_000;
+const SERVERLESS_HYDRATE_TTL_MS = 120_000;
 
 /**
  * Saves locally (write-through cache) and persists directly to Google Sheets
@@ -474,12 +474,20 @@ async function requireAuth(
   next: NextFunction
 ): Promise<void> {
   try {
-    await ensureHydrated();
     let authResult = getAuthenticatedEmployee(req);
-    if (!authResult && isSheetsDatabaseConfigured(db.appsScriptUrl)) {
-      // Re-check once against live Google Sheet in case employee was added on another instance
-      await ensureHydrated({ force: true, pushIfEmpty: false });
+    if (authResult) {
+      // Already verified locally — keep serverless data fresh in background without blocking
+      if (IS_SERVERLESS && Date.now() - lastHydratedAt > SERVERLESS_HYDRATE_TTL_MS) {
+        void ensureHydrated({ pushIfEmpty: false });
+      }
+    } else {
+      await ensureHydrated({ pushIfEmpty: false });
       authResult = getAuthenticatedEmployee(req);
+      if (!authResult && isSheetsDatabaseConfigured(db.appsScriptUrl)) {
+        // Re-check once against live Google Sheet in case employee was added on another instance
+        await ensureHydrated({ force: true, pushIfEmpty: false });
+        authResult = getAuthenticatedEmployee(req);
+      }
     }
     if (!authResult) {
       const errorMsg =
@@ -533,7 +541,7 @@ function sanitizePermissions(input: unknown): SectionPermissions {
   };
 }
 
-const VALID_METHODS: PaymentMethod[] = ['Cash', 'bKash', 'Nagad', 'Bank'];
+const VALID_METHODS: PaymentMethod[] = ['Online', 'Cash', 'bKash', 'Nagad', 'Bank'];
 const VALID_ROLES: EmployeeRole[] = ['Admin', 'Accounts', 'Collector', 'Support', 'Custom'];
 
 let discordScheduleInFlight = false;
@@ -717,13 +725,26 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Auth status (public) — hydrates from Google Sheet first & restores active cookie session if present
+  // Auth status (public) — responds fast from local cache when claimed, hydrating Sheets in background
   app.get('/api/auth/status', async (req, res, next) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
       const sheetsConfigured = isSheetsDatabaseConfigured(db.appsScriptUrl);
-      await ensureHydrated({ pushIfEmpty: false });
       const envActive = isEnvAdminOverrideActive();
+      const hasConfiguredEmployeeLocal = db.employees.some(
+        (e) => e.active && Boolean(String(e.pinHash || '').trim())
+      );
+      const localAuthResult = getAuthenticatedEmployee(req);
+
+      if (localAuthResult || envActive || db.adminClaimed || hasConfiguredEmployeeLocal) {
+        // Already known locally — return immediately and refresh Sheets in background if stale
+        if (sheetsConfigured) {
+          void ensureHydrated({ pushIfEmpty: false });
+        }
+      } else if (sheetsConfigured) {
+        await ensureHydrated({ pushIfEmpty: false });
+      }
+
       const hasConfiguredEmployee = db.employees.some(
         (e) => e.active && Boolean(String(e.pinHash || '').trim())
       );
@@ -731,7 +752,7 @@ export function createApiApp(): express.Express {
       // If Sheets is configured on serverless but the initial read failed, do NOT falsely prompt Create Admin Access
       const readFailedOnSheets = sheetsConfigured && !hasHydratedFromSheets && Boolean(lastSheetsReadError);
       const needsSetup = !isClaimed && !readFailedOnSheets;
-      const authResult = getAuthenticatedEmployee(req);
+      const authResult = localAuthResult || getAuthenticatedEmployee(req);
       res.json({
         needsSetup,
         employee: authResult ? toPublicEmployee(authResult.employee) : null,
@@ -823,8 +844,6 @@ export function createApiApp(): express.Express {
   // Employee mobile number + PIN login
   app.post('/api/auth/login', async (req, res, next) => {
     try {
-      await ensureHydrated({ pushIfEmpty: false });
-
       const mobile = normalizeMobile(String(req.body?.mobile ?? ''));
       const pin = normalizePin(String(req.body?.pin ?? ''));
 
@@ -906,10 +925,16 @@ export function createApiApp(): express.Express {
     res.json({ employee: toPublicEmployee(req.employee!) });
   });
 
-  // Main portal snapshot (filtered by employee permissions; pulls live Google Sheets on refresh when connected)
+  // Main portal snapshot (filtered by employee permissions; pulls live Google Sheets on refresh or cold empty start)
   app.get('/api/portal-data', requireAuth, async (req: AuthedRequest, res) => {
-    if (req.query.refresh === '1' && isSheetsDatabaseConfigured(db.appsScriptUrl)) {
-      await ensureHydrated({ force: true, pushIfEmpty: false });
+    if (
+      isSheetsDatabaseConfigured(db.appsScriptUrl) &&
+      (req.query.refresh === '1' || (!hasHydratedFromSheets && db.customers.length === 0))
+    ) {
+      await ensureHydrated({
+        force: req.query.refresh === '1',
+        pushIfEmpty: false,
+      });
     }
     const emp = req.employee!;
     const canSeeCustomers =
@@ -1806,8 +1831,8 @@ export function createApiApp(): express.Express {
         1,
         Math.min(730, Math.round(Number(req.body?.extendDays ?? 30)))
       );
-      const methodRaw = String(req.body?.method ?? 'Cash') as PaymentMethod;
-      const method: PaymentMethod = VALID_METHODS.includes(methodRaw) ? methodRaw : 'Cash';
+      const methodRaw = String(req.body?.method ?? 'Online') as PaymentMethod;
+      const method: PaymentMethod = VALID_METHODS.includes(methodRaw) ? methodRaw : 'Online';
 
       const customer = db.customers.find(
         (c) => (customerId && c.id === customerId) || (custId && c.custId === custId)

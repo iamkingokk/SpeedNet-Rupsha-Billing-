@@ -191,7 +191,7 @@ export async function fetchDatabaseFromSheets(overrideUrl?: string): Promise<She
         action: 'readAll',
         secret: getAppsScriptSecret(),
       },
-      18000
+      9000
     );
 
     if (!res.ok) {
