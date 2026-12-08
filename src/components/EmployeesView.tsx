@@ -188,17 +188,21 @@ export function EmployeesView({
   return (
     <div className="space-y-5">
       {/* Header Banner */}
-      <section className="glass-panel rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex items-start gap-3">
+      <section className="glass-panel rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
+        <div className="flex items-start gap-3 min-w-0">
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-400">
             <UserCog className="h-5 w-5" />
           </div>
-          <div>
-            <h2 className="text-lg font-extrabold text-slate-900 dark:text-white">
-              Employee Management & Section Permissions (কর্মচারী ও পারমিশন)
+          <div className="min-w-0">
+            <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white truncate">
+              <span className="sm:hidden">Employee & Permissions</span>
+              <span className="hidden sm:inline">Employee Management & Section Permissions (কর্মচারী ও পারমিশন)</span>
             </h2>
-            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-0.5">
-              Employees sign in using their Mobile Number and PIN. Control individual access for every portal section.
+            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-0.5 truncate sm:whitespace-normal">
+              <span className="sm:hidden">Mobile + PIN login ও সেকশন পারমিশন</span>
+              <span className="hidden sm:inline">
+                Employees sign in using their Mobile Number and PIN. Control individual access for every portal section.
+              </span>
             </p>
           </div>
         </div>
@@ -213,9 +217,84 @@ export function EmployeesView({
         </button>
       </section>
 
-      {/* Employees Table */}
+      {/* Employees Table (Desktop) & Cards (Mobile) */}
       <section className="glass-panel rounded-2xl overflow-hidden">
-        <div className="overflow-x-auto">
+        <div className="md:hidden divide-y divide-slate-200/70 dark:divide-slate-800/80">
+          {employees.map((emp) => {
+            const allowedLabels = SECTION_LABELS.filter((s) => emp.permissions[s.key]).map(
+              (s) => s.label
+            );
+            const isSelf = emp.id === currentEmployeeId;
+            return (
+              <div key={emp.id} className="p-4 space-y-2.5">
+                <div className="flex items-start justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <p className="text-sm font-extrabold text-slate-900 dark:text-white truncate">
+                      {emp.name}
+                      {isSelf && (
+                        <span className="ml-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                          (You)
+                        </span>
+                      )}
+                    </p>
+                    <p className="font-mono-num text-xs text-slate-600 dark:text-slate-300 mt-0.5 truncate whitespace-nowrap">
+                      {emp.mobile} · {emp.role}
+                    </p>
+                  </div>
+                  <span
+                    className={`text-xs font-bold whitespace-nowrap shrink-0 ${
+                      emp.active
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-rose-600 dark:text-rose-400'
+                    }`}
+                  >
+                    {emp.active ? 'Active' : 'Disabled'}
+                  </span>
+                </div>
+
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {allowedLabels.length > 0 ? allowedLabels.join(' · ') : 'No section access'}
+                </p>
+
+                <div className="flex items-center justify-end gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => openEditModal(emp)}
+                    aria-label={`Edit permissions for ${emp.name}`}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-800 px-3 py-1.5 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap"
+                  >
+                    <Edit3 className="h-3.5 w-3.5" />
+                    Edit
+                  </button>
+                  {!isSelf &&
+                    (confirmDeleteId === emp.id ? (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await onDeleteEmployee(emp.id);
+                          setConfirmDeleteId(null);
+                        }}
+                        className="rounded-lg bg-rose-600 hover:bg-rose-700 px-3 py-1.5 text-xs font-bold text-white whitespace-nowrap"
+                      >
+                        Confirm
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(emp.id)}
+                        aria-label={`Delete ${emp.name}`}
+                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 shrink-0"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-200/70 dark:border-slate-800 text-xs font-bold text-slate-500 dark:text-slate-400 bg-slate-900/[0.02] dark:bg-white/[0.02]">

@@ -197,21 +197,28 @@ export function DataUploadView({
     <div className="space-y-6">
       {/* Main Upload Card */}
       <section className="glass-panel rounded-2xl p-6 sm:p-8">
-        <div className="flex items-start gap-3 mb-2">
-          <UploadCloud className="h-6 w-6 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
-          <div>
-            <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white">
-              Upload CSV / Excel File & Smart Sync (২৯ কলাম ডাটা সিঙ্ক)
+        <div className="flex items-start gap-2.5 sm:gap-3 mb-2">
+          <UploadCloud className="h-5 w-5 sm:h-6 sm:w-6 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
+          <div className="min-w-0">
+            <h2 className="text-base sm:text-xl font-extrabold text-slate-900 dark:text-white truncate">
+              <span className="sm:hidden">Upload CSV / Excel & Sync</span>
+              <span className="hidden sm:inline">Upload CSV / Excel File & Smart Sync (২৯ কলাম ডাটা সিঙ্ক)</span>
             </h2>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-1 max-w-4xl leading-relaxed">
-              MikroTik / Radius সফটওয়্যার থেকে এক্সপোর্ট করা CSV বা Excel আপলোড করুন। রো ১ (Row 1) ফাঁকা থাকে এবং রো ২ (Row 2) থেকে হেডার শুরু হয়। যেসব কাস্টমার আগে থেকেই আছে (Duplicate) এবং কোনো তথ্য পরিবর্তন হয়নি, সেগুলো নতুন করে আপলোড বা পরিবর্তন হবে না — কেবল নতুন গ্রাহক যোগ হবে এবং ব্যালেন্স, স্ট্যাটাস, প্যাকেজ, নেট বিল বা মেয়াদ বদলালে শুধুমাত্র সেই পরিবর্তিত তথ্যগুলোই আপডেট হবে।
+              <span className="sm:hidden">
+                MikroTik / Radius CSV বা Excel আপলোড করুন। শুধু নতুন গ্রাহক ও পরিবর্তিত তথ্য সিঙ্ক হবে।
+              </span>
+              <span className="hidden sm:inline">
+                MikroTik / Radius সফটওয়্যার থেকে এক্সপোর্ট করা CSV বা Excel আপলোড করুন। রো ১ (Row 1) ফাঁকা থাকে এবং রো ২ (Row 2) থেকে হেডার শুরু হয়। যেসব কাস্টমার আগে থেকেই আছে (Duplicate) এবং কোনো তথ্য পরিবর্তন হয়নি, সেগুলো নতুন করে আপলোড বা পরিবর্তন হবে না — কেবল নতুন গ্রাহক যোগ হবে এবং ব্যালেন্স, স্ট্যাটাস, প্যাকেজ, নেট বিল বা মেয়াদ বদলালে শুধুমাত্র সেই পরিবর্তিত তথ্যগুলোই আপডেট হবে।
+              </span>
             </p>
           </div>
         </div>
 
         {/* Required fields info strip */}
-        <p className="text-xs text-slate-500 dark:text-slate-400 mb-5">
-          Tracked Fields: <span className="font-semibold text-slate-700 dark:text-slate-200">Cust ID</span> ·{' '}
+        <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mb-4 sm:mb-5">
+          <span className="hidden sm:inline">Tracked Fields: </span>
+          <span className="font-semibold text-slate-700 dark:text-slate-200">Cust ID</span> ·{' '}
           <span className="font-semibold text-slate-700 dark:text-slate-200">Name</span> ·{' '}
           <span className="font-semibold text-slate-700 dark:text-slate-200">Mobile</span> ·{' '}
           <span className="font-semibold text-slate-700 dark:text-slate-200">Package</span> ·{' '}
@@ -229,21 +236,25 @@ export function DataUploadView({
           }}
           onDragLeave={() => setDragActive(false)}
           onDrop={handleDrop}
-          className={`rounded-2xl border-2 border-dashed p-10 sm:p-14 text-center transition-colors ${
+          className={`rounded-2xl border-2 border-dashed p-6 sm:p-14 text-center transition-colors ${
             dragActive
               ? 'border-emerald-500 bg-emerald-500/10'
               : 'border-slate-300/90 dark:border-slate-700 bg-white/45 dark:bg-slate-900/40'
           }`}
         >
-          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-500/12 text-emerald-700 dark:text-emerald-400 mb-4">
-            <FileSpreadsheet className="h-7 w-7" />
+          <div className="mx-auto flex h-12 w-12 sm:h-14 sm:w-14 items-center justify-center rounded-2xl bg-emerald-500/12 text-emerald-700 dark:text-emerald-400 mb-3 sm:mb-4">
+            <FileSpreadsheet className="h-6 w-6 sm:h-7 sm:w-7" />
           </div>
 
-          <p className="text-base font-bold text-slate-900 dark:text-white">
-            Drag & drop your CSV or Excel file here, or click to browse
+          <p className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
+            <span className="sm:hidden">Upload CSV or Excel File</span>
+            <span className="hidden sm:inline">Drag & drop your CSV or Excel file here, or click to browse</span>
           </p>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Supported Formats: .CSV, .XLSX, .XLS (29 Column Specification · Smart Duplicate Skip & Delta Update)
+          <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mt-1">
+            <span className="sm:hidden">.CSV, .XLSX, .XLS · 29 Columns Smart Sync</span>
+            <span className="hidden sm:inline">
+              Supported Formats: .CSV, .XLSX, .XLS (29 Column Specification · Smart Duplicate Skip & Delta Update)
+            </span>
           </p>
 
           <input
@@ -255,20 +266,20 @@ export function DataUploadView({
             className="hidden"
           />
 
-          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+          <div className="mt-5 sm:mt-6 flex flex-wrap items-center justify-center gap-2.5 sm:gap-3">
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-5 py-2.5 text-sm font-bold text-white shadow-sm transition-colors"
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-4 sm:px-5 py-2.5 text-xs sm:text-sm font-bold text-white shadow-sm transition-colors whitespace-nowrap shrink-0"
             >
               Choose File
             </button>
             <button
               type="button"
               onClick={handleDownloadSample}
-              className="inline-flex items-center gap-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white/85 dark:bg-slate-800/85 hover:bg-slate-100 dark:hover:bg-slate-700 px-5 py-2.5 text-sm font-bold text-slate-800 dark:text-slate-100 transition-colors"
+              className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white/85 dark:bg-slate-800/85 hover:bg-slate-100 dark:hover:bg-slate-700 px-4 sm:px-5 py-2.5 text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-100 transition-colors whitespace-nowrap shrink-0"
             >
-              <Download className="h-4 w-4" />
+              <Download className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" />
               Download Sample CSV
             </button>
           </div>
@@ -525,9 +536,10 @@ export function DataUploadView({
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-400">
             <Database className="h-5 w-5" />
           </div>
-          <div>
-            <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
-              Google Sheet Database · Apps Script API (গুগল শিট ডাটাবেজ)
+          <div className="min-w-0">
+            <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+              <span className="sm:hidden">Google Sheet · Apps Script API</span>
+              <span className="hidden sm:inline">Google Sheet Database · Apps Script API (গুগল শিট ডাটাবেজ)</span>
             </h3>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-1 max-w-2xl leading-relaxed">
               আপনার Google Sheet-এ Apps Script ওয়েব অ্যাপ ডিপ্লয় করে Secrets-এ{' '}

@@ -229,20 +229,26 @@ export function PaidCustomersView({
     runningMonthBreakdown.grossPaidAmount * REVENUE_SHARE_RATE
   );
 
+  const runningMonthCompact = `${runningMonthLabel.slice(0, 3)} ${runningMonthLabel.slice(-4)}`;
+
   return (
     <div className="space-y-5">
       {/* Top Banner */}
-      <section className="glass-panel rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex items-start gap-3">
+      <section className="glass-panel rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 sm:gap-4">
+        <div className="flex items-start gap-3 min-w-0">
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-400">
             <Receipt className="h-5 w-5" />
           </div>
-          <div>
-            <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white">
-              Paid Customers & Invoices (পরিশোধিত গ্রাহক ও ইনভয়েস)
+          <div className="min-w-0">
+            <h2 className="text-base sm:text-xl font-extrabold text-slate-900 dark:text-white truncate">
+              <span className="sm:hidden">Paid Customers & Invoices</span>
+              <span className="hidden sm:inline">Paid Customers & Invoices (পরিশোধিত গ্রাহক ও ইনভয়েস)</span>
             </h2>
-            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-0.5">
-              সকল পেইড গ্রাহক, চলতি মাসের ({runningMonthLabel}) বিল, পিডিএফ ইনভয়েস ও হোয়াটসঅ্যাপ নিশ্চিতকরণ বার্তা।
+            <p className="text-[11px] sm:text-sm text-slate-600 dark:text-slate-400 mt-0.5 truncate sm:whitespace-normal">
+              <span className="sm:hidden">চলতি মাস ({runningMonthCompact}), ইনভয়েস ও হোয়াটসঅ্যাপ</span>
+              <span className="hidden sm:inline">
+                সকল পেইড গ্রাহক, চলতি মাসের ({runningMonthLabel}) বিল, পিডিএফ ইনভয়েস ও হোয়াটসঅ্যাপ নিশ্চিতকরণ বার্তা।
+              </span>
             </p>
           </div>
         </div>
@@ -251,17 +257,17 @@ export function PaidCustomersView({
           <button
             type="button"
             onClick={onRefresh}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-800/80 px-3.5 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-800/80 px-3.5 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap"
           >
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw className="h-3.5 w-3.5 shrink-0" />
             Refresh
           </button>
           <button
             type="button"
             onClick={() => window.print()}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-4 py-2 text-xs font-bold text-white shadow-sm"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-4 py-2 text-xs font-bold text-white shadow-sm whitespace-nowrap"
           >
-            <Printer className="h-3.5 w-3.5" />
+            <Printer className="h-3.5 w-3.5 shrink-0" />
             Print List
           </button>
         </div>
@@ -270,8 +276,8 @@ export function PaidCustomersView({
       {/* 4 KPI Cards */}
       <section className="grid grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4">
         <div className="glass-panel rounded-2xl p-3.5 sm:p-5 border-emerald-400/40 flex flex-col justify-between min-w-0">
-          <div className="flex items-start justify-between gap-2">
-            <span className="text-[11px] sm:text-xs font-semibold text-slate-600 dark:text-slate-400 leading-snug">
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="text-[11px] sm:text-xs font-semibold text-slate-600 dark:text-slate-400 truncate whitespace-nowrap">
               মোট পেইড গ্রাহক
             </span>
             <Users className="h-4 w-4 sm:h-4.5 sm:w-4.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
@@ -279,8 +285,9 @@ export function PaidCustomersView({
           <p className="font-mono-num text-xl sm:text-2xl xl:text-3xl font-extrabold tracking-tight whitespace-nowrap text-slate-900 dark:text-white mt-2">
             {paidMetrics.paidCustomersCount}
           </p>
-          <p className="text-[11px] sm:text-xs font-semibold text-emerald-700 dark:text-emerald-400 mt-1.5">
-            বকেয়াহীন সচল গ্রাহক
+          <p className="text-[11px] sm:text-xs font-semibold text-emerald-700 dark:text-emerald-400 mt-1.5 truncate whitespace-nowrap">
+            <span className="sm:hidden">বকেয়াহীন সচল</span>
+            <span className="hidden sm:inline">বকেয়াহীন সচল গ্রাহক</span>
           </p>
         </div>
 
@@ -291,9 +298,10 @@ export function PaidCustomersView({
             tab === 'runningMonth' ? 'ring-2 ring-emerald-500/80' : ''
           }`}
         >
-          <div className="flex items-start justify-between gap-2 w-full">
-            <span className="text-[11px] sm:text-xs font-semibold text-slate-600 dark:text-slate-400 leading-snug">
-              চলতি মাস ({runningMonthLabel})
+          <div className="flex items-center justify-between gap-1.5 w-full">
+            <span className="text-[11px] sm:text-xs font-semibold text-slate-600 dark:text-slate-400 truncate whitespace-nowrap">
+              <span className="sm:hidden">চলতি মাস ({runningMonthCompact})</span>
+              <span className="hidden sm:inline">চলতি মাস ({runningMonthLabel})</span>
             </span>
             <span className="font-mono-num text-sm font-extrabold text-teal-600 dark:text-teal-400 shrink-0">
               ৳
@@ -302,44 +310,53 @@ export function PaidCustomersView({
           <p className="font-mono-num text-xl sm:text-2xl xl:text-3xl font-extrabold tracking-tight whitespace-nowrap text-emerald-700 dark:text-emerald-400 mt-2">
             {formatTaka(runningMonthBreakdown.grossPaidAmount)}
           </p>
-          <p className="text-[11px] sm:text-xs text-slate-600 dark:text-slate-300 font-semibold mt-1.5">
-            {runningMonthBreakdown.paidCustKeys.size} জন পেইড · ৫০%: {formatTaka(runningMonthShare)}
+          <p className="text-[11px] sm:text-xs text-slate-600 dark:text-slate-300 font-semibold mt-1.5 truncate whitespace-nowrap w-full">
+            <span className="sm:hidden">
+              {runningMonthBreakdown.paidCustKeys.size} জন · {formatTaka(runningMonthShare)}
+            </span>
+            <span className="hidden sm:inline">
+              {runningMonthBreakdown.paidCustKeys.size} জন পেইড · ৫০%: {formatTaka(runningMonthShare)}
+            </span>
           </p>
         </button>
 
         <div className="glass-panel rounded-2xl p-3.5 sm:p-5 border-sky-400/40 flex flex-col justify-between min-w-0">
-          <div className="flex items-start justify-between gap-2">
-            <span className="text-[11px] sm:text-xs font-semibold text-slate-600 dark:text-slate-400 leading-snug">
-              সর্বমোট পরিশোধিত বিল
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="text-[11px] sm:text-xs font-semibold text-slate-600 dark:text-slate-400 truncate whitespace-nowrap">
+              <span className="sm:hidden">মোট পরিশোধিত বিল</span>
+              <span className="hidden sm:inline">সর্বমোট পরিশোধিত বিল</span>
             </span>
             <FileText className="h-4 w-4 sm:h-4.5 sm:w-4.5 text-sky-600 dark:text-sky-400 shrink-0" />
           </div>
           <p className="font-mono-num text-xl sm:text-2xl xl:text-3xl font-extrabold tracking-tight whitespace-nowrap text-sky-700 dark:text-sky-400 mt-2">
             {formatTaka(paidMetrics.paidBillsTotal)}
           </p>
-          <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mt-1.5">
-            {paidMetrics.totalReceiptsCount} টি সংরক্ষিত ইনভয়েস
+          <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mt-1.5 truncate whitespace-nowrap">
+            <span className="sm:hidden">{paidMetrics.totalReceiptsCount} টি ইনভয়েস</span>
+            <span className="hidden sm:inline">{paidMetrics.totalReceiptsCount} টি সংরক্ষিত ইনভয়েস</span>
           </p>
         </div>
 
         <div className="glass-panel rounded-2xl p-3.5 sm:p-5 border-violet-400/40 flex flex-col justify-between min-w-0">
-          <div className="flex items-start justify-between gap-2">
-            <span className="text-[11px] sm:text-xs font-semibold text-slate-600 dark:text-slate-400 leading-snug">
-              আজকের সংগৃহীত বিল
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="text-[11px] sm:text-xs font-semibold text-slate-600 dark:text-slate-400 truncate whitespace-nowrap">
+              <span className="sm:hidden">আজকের বিল</span>
+              <span className="hidden sm:inline">আজকের সংগৃহীত বিল</span>
             </span>
             <CalendarCheck className="h-4 w-4 sm:h-4.5 sm:w-4.5 text-violet-600 dark:text-violet-400 shrink-0" />
           </div>
           <p className="font-mono-num text-xl sm:text-2xl xl:text-3xl font-extrabold tracking-tight whitespace-nowrap text-violet-700 dark:text-violet-400 mt-2">
             {formatTaka(paidMetrics.todayCollectedAmount)}
           </p>
-          <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mt-1.5">
-            {paidMetrics.todayTransactionsCount} টি আজকের ট্রানজেকশন
+          <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mt-1.5 truncate whitespace-nowrap">
+            <span className="sm:hidden">{paidMetrics.todayTransactionsCount} টি পেমেন্ট</span>
+            <span className="hidden sm:inline">{paidMetrics.todayTransactionsCount} টি আজকের ট্রানজেকশন</span>
           </p>
         </div>
       </section>
 
       {/* Search + Segmented Toggle Bar */}
-      <section className="glass-panel rounded-2xl p-4 flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 no-print">
+      <section className="glass-panel rounded-2xl p-3.5 sm:p-4 flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 no-print">
         <div className="relative flex-1">
           <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
           <input
@@ -352,55 +369,59 @@ export function PaidCustomersView({
           />
         </div>
 
-        <div className="inline-flex flex-wrap items-center rounded-xl bg-slate-900/[0.05] dark:bg-white/[0.06] p-1 gap-1 shrink-0">
+        <div className="flex items-center overflow-x-auto no-scrollbar sm:inline-flex sm:flex-wrap rounded-xl bg-slate-900/[0.05] dark:bg-white/[0.06] p-1 gap-1 shrink-0">
           <button
             type="button"
             onClick={() => setTab('runningMonth')}
-            className={`rounded-lg px-3.5 py-2 text-xs font-bold transition-colors whitespace-nowrap ${
+            className={`rounded-lg px-2.5 sm:px-3.5 py-2 text-[11px] sm:text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
               tab === 'runningMonth'
                 ? 'bg-emerald-600 text-white shadow-xs'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            Running Month ({runningMonthLabel}) · {runningMonthBreakdown.paidCustKeys.size}
+            <span className="sm:hidden">Running ({runningMonthLabel.slice(0, 3)}) · {runningMonthBreakdown.paidCustKeys.size}</span>
+            <span className="hidden sm:inline">Running Month ({runningMonthLabel}) · {runningMonthBreakdown.paidCustKeys.size}</span>
           </button>
           <button
             type="button"
             onClick={() => setTab('paid')}
-            className={`rounded-lg px-3.5 py-2 text-xs font-bold transition-colors whitespace-nowrap ${
+            className={`rounded-lg px-2.5 sm:px-3.5 py-2 text-[11px] sm:text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
               tab === 'paid'
                 ? 'bg-white dark:bg-slate-800 text-emerald-700 dark:text-emerald-400 shadow-xs'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            সকল পেইড গ্রাহক ({paidMetrics.paidCustomersCount})
+            <span className="sm:hidden">সকল পেইড ({paidMetrics.paidCustomersCount})</span>
+            <span className="hidden sm:inline">সকল পেইড গ্রাহক ({paidMetrics.paidCustomersCount})</span>
           </button>
           <button
             type="button"
             onClick={() => setTab('history')}
-            className={`rounded-lg px-3.5 py-2 text-xs font-bold transition-colors whitespace-nowrap ${
+            className={`rounded-lg px-2.5 sm:px-3.5 py-2 text-[11px] sm:text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
               tab === 'history'
                 ? 'bg-white dark:bg-slate-800 text-emerald-700 dark:text-emerald-400 shadow-xs'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            ইনভয়েস হিস্ট্রি ({paidMetrics.totalReceiptsCount})
+            <span className="sm:hidden">হিস্ট্রি ({paidMetrics.totalReceiptsCount})</span>
+            <span className="hidden sm:inline">ইনভয়েস হিস্ট্রি ({paidMetrics.totalReceiptsCount})</span>
           </button>
         </div>
       </section>
 
       {/* Running Month Summary Strip */}
       {tab === 'runningMonth' && (
-        <section className="glass-panel rounded-2xl px-4 py-3 sm:px-5 flex flex-wrap items-center justify-between gap-3 border-emerald-500/35 bg-emerald-500/[0.06]">
-          <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
-            চলতি মাস ({runningMonthLabel}) পেইড তালিকা — {activeCustomerList.length} জন গ্রাহক (সিরিয়াল অনুযায়ী মেয়াদ)
+        <section className="glass-panel rounded-2xl px-4 py-3 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-emerald-500/35 bg-emerald-500/[0.06]">
+          <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
+            <span className="sm:hidden">চলতি মাস ({runningMonthCompact}) — {activeCustomerList.length} জন</span>
+            <span className="hidden sm:inline">চলতি মাস ({runningMonthLabel}) পেইড তালিকা — {activeCustomerList.length} জন গ্রাহক (সিরিয়াল অনুযায়ী মেয়াদ)</span>
           </div>
-          <div className="flex flex-wrap items-center gap-3 text-xs sm:text-sm font-extrabold font-mono-num">
+          <div className="flex items-center gap-3 text-xs sm:text-sm font-extrabold font-mono-num whitespace-nowrap">
             <span className="text-slate-800 dark:text-slate-100">
-              মোট বিল: {formatTaka(activeGrossTotal)}/-
+              মোট: {formatTaka(activeGrossTotal)}/-
             </span>
             <span className="text-emerald-700 dark:text-emerald-400">
-              My Revenue (50%): {formatTaka(Math.round(activeGrossTotal * REVENUE_SHARE_RATE))}
+              My Share: {formatTaka(Math.round(activeGrossTotal * REVENUE_SHARE_RATE))}
             </span>
           </div>
         </section>
@@ -441,20 +462,20 @@ export function PaidCustomersView({
                             </span>
                           )}
                         </div>
-                        <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400">
+                        <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 truncate">
                           ID: {c.custId} · {c.mobile} · {c.packageName}
                         </p>
                       </div>
-                      <p className="font-mono-num text-sm font-extrabold text-emerald-700 dark:text-emerald-400 shrink-0">
+                      <p className="font-mono-num text-sm font-extrabold text-emerald-700 dark:text-emerald-400 shrink-0 whitespace-nowrap">
                         {formatTaka(rowAmount)}/-
                       </p>
                     </div>
-                    <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
-                      <p className="text-slate-600 dark:text-slate-300">
-                        Next Exp: <span className="font-semibold">{formatLongDate(c.expDate)}</span>
+                    <div className="flex items-center justify-between gap-2 text-[11px] sm:text-xs">
+                      <p className="text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0">
+                        Exp: <span className="font-semibold">{formatLongDate(c.expDate)}</span>
                       </p>
                       {paymentAgo && (
-                        <span className="font-semibold text-teal-700 dark:text-teal-400">
+                        <span className="font-semibold text-teal-700 dark:text-teal-400 truncate">
                           {paymentAgo.bengali}
                         </span>
                       )}
@@ -463,7 +484,7 @@ export function PaidCustomersView({
                       <button
                         type="button"
                         onClick={() => openCustomerInvoice(c, isRunningTab)}
-                        className="inline-flex items-center justify-center gap-1 rounded-xl border border-sky-500/30 bg-sky-500/10 py-2 font-mono-num text-[11px] font-bold text-sky-700 dark:text-sky-300 active:scale-95 transition-transform truncate px-1.5"
+                        className="inline-flex items-center justify-center gap-1 rounded-xl border border-sky-500/30 bg-sky-500/10 py-2 font-mono-num text-[11px] font-bold text-sky-700 dark:text-sky-300 active:scale-95 transition-transform truncate px-1.5 whitespace-nowrap"
                       >
                         <FileText className="h-3.5 w-3.5 shrink-0" />
                         <span className="truncate">{invNo}</span>
@@ -471,9 +492,9 @@ export function PaidCustomersView({
                       <button
                         type="button"
                         onClick={() => openCustomerInvoice(c, isRunningTab)}
-                        className="inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 py-2 text-xs font-bold text-white shadow-xs active:scale-95 transition-transform"
+                        className="inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 py-2 text-[11px] sm:text-xs font-bold text-white shadow-xs active:scale-95 transition-transform whitespace-nowrap"
                       >
-                        <Eye className="h-3.5 w-3.5" />
+                        <Eye className="h-3.5 w-3.5 shrink-0" />
                         Invoice
                       </button>
                       <button
@@ -488,9 +509,9 @@ export function PaidCustomersView({
                             invoiceReceipt: rowReceipt,
                           })
                         }
-                        className="inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 py-2 text-xs font-bold text-white shadow-xs active:scale-95 transition-transform"
+                        className="inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 py-2 text-[11px] sm:text-xs font-bold text-white shadow-xs active:scale-95 transition-transform whitespace-nowrap"
                       >
-                        <MessageCircle className="h-3.5 w-3.5" />
+                        <MessageCircle className="h-3.5 w-3.5 shrink-0" />
                         WhatsApp
                       </button>
                     </div>
@@ -512,22 +533,22 @@ export function PaidCustomersView({
                     <p className="font-extrabold text-sm text-slate-900 dark:text-white truncate">
                       {r.customerName}
                     </p>
-                    <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400">
+                    <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 truncate">
                       ID: {r.custId} · {r.customerMobile} · {r.method}
                     </p>
                   </div>
-                  <p className="font-mono-num text-sm font-extrabold text-emerald-700 dark:text-emerald-400 shrink-0">
+                  <p className="font-mono-num text-sm font-extrabold text-emerald-700 dark:text-emerald-400 shrink-0 whitespace-nowrap">
                     {formatTaka(r.amount)}/-
                   </p>
                 </div>
-                <p className="text-xs text-slate-600 dark:text-slate-300">
+                <p className="text-[11px] sm:text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap truncate">
                   Next Exp: <span className="font-semibold">{formatLongDate(r.newExpDate)}</span>
                 </p>
                 <div className="grid grid-cols-3 gap-2">
                   <button
                     type="button"
                     onClick={() => onOpenInvoice(r)}
-                    className="inline-flex items-center justify-center gap-1 rounded-xl border border-sky-500/30 bg-sky-500/10 py-2 font-mono-num text-[11px] font-bold text-sky-700 dark:text-sky-300 active:scale-95 transition-transform truncate px-1.5"
+                    className="inline-flex items-center justify-center gap-1 rounded-xl border border-sky-500/30 bg-sky-500/10 py-2 font-mono-num text-[11px] font-bold text-sky-700 dark:text-sky-300 active:scale-95 transition-transform truncate px-1.5 whitespace-nowrap"
                   >
                     <FileText className="h-3.5 w-3.5 shrink-0" />
                     <span className="truncate">{r.invoiceNo}</span>
@@ -535,9 +556,9 @@ export function PaidCustomersView({
                   <button
                     type="button"
                     onClick={() => onOpenInvoice(r)}
-                    className="inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 py-2 text-xs font-bold text-white shadow-xs active:scale-95 transition-transform"
+                    className="inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 py-2 text-[11px] sm:text-xs font-bold text-white shadow-xs active:scale-95 transition-transform whitespace-nowrap"
                   >
-                    <Eye className="h-3.5 w-3.5" />
+                    <Eye className="h-3.5 w-3.5 shrink-0" />
                     Invoice
                   </button>
                   <button
@@ -552,9 +573,9 @@ export function PaidCustomersView({
                         invoiceReceipt: r,
                       })
                     }
-                    className="inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 py-2 text-xs font-bold text-white shadow-xs active:scale-95 transition-transform"
+                    className="inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 py-2 text-[11px] sm:text-xs font-bold text-white shadow-xs active:scale-95 transition-transform whitespace-nowrap"
                   >
-                    <MessageCircle className="h-3.5 w-3.5" />
+                    <MessageCircle className="h-3.5 w-3.5 shrink-0" />
                     WhatsApp
                   </button>
                 </div>

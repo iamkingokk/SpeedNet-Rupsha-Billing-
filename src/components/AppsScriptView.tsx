@@ -243,12 +243,18 @@ export function AppsScriptView({
             <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white shadow-lg shadow-emerald-500/25">
               <FileCode2 className="h-6 w-6" />
             </div>
-            <div>
-              <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white tracking-tight">
-                Google Apps Script API (গুগল শিট ডাটাবেজ কানেকশন)
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-xl font-extrabold text-slate-900 dark:text-white tracking-tight truncate">
+                <span className="sm:hidden">Google Apps Script API</span>
+                <span className="hidden sm:inline">Google Apps Script API (গুগল শিট ডাটাবেজ কানেকশন)</span>
               </h2>
               <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 mt-1 max-w-2xl leading-relaxed">
-                আপনার Google Sheet-এর deployed Web App URL এখানেই সাবমিট করুন। সাবমিট করার সাথে সাথেই কানেকশন ভেরিফাই হয়ে সব গ্রাহক, পেমেন্ট ইনভয়েস ও কর্মচারী ডাটা সবসময় Google Sheet-এ লাইভ সিঙ্ক থাকবে।
+                <span className="sm:hidden">
+                  আপনার Google Sheet Web App URL সাবমিট করলে সব ডাটা লাইভ সিঙ্ক থাকবে।
+                </span>
+                <span className="hidden sm:inline">
+                  আপনার Google Sheet-এর deployed Web App URL এখানেই সাবমিট করুন। সাবমিট করার সাথে সাথেই কানেকশন ভেরিফাই হয়ে সব গ্রাহক, পেমেন্ট ইনভয়েস ও কর্মচারী ডাটা সবসময় Google Sheet-এ লাইভ সিঙ্ক থাকবে।
+                </span>
               </p>
               <p className="text-xs font-semibold mt-2 text-slate-600 dark:text-slate-400">
                 Status:{' '}
@@ -324,12 +330,13 @@ export function AppsScriptView({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label
               htmlFor="apps-script-url-input"
-              className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-2"
+              className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5 sm:gap-2 min-w-0 truncate"
             >
-              <Link2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-              Google Apps Script Web App URL (এখানে আপনার /exec URL দিন)
+              <Link2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span className="sm:hidden truncate">Apps Script Web App URL (/exec)</span>
+              <span className="hidden sm:inline">Google Apps Script Web App URL (এখানে আপনার /exec URL দিন)</span>
             </label>
-            <span className="font-mono-num text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+            <span className="hidden sm:inline font-mono-num text-[11px] font-semibold text-slate-500 dark:text-slate-400">
               Allowed host: script.google.com/macros/.../exec
             </span>
           </div>
@@ -404,52 +411,58 @@ export function AppsScriptView({
       )}
 
       {/* Synced Dataset Summary */}
-      <section className="grid grid-cols-3 gap-3 sm:gap-4">
-        <div className="glass-panel rounded-2xl p-4 sm:p-5">
-          <p className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400">
-            Customers Tab
+      <section className="grid grid-cols-3 gap-2.5 sm:gap-4">
+        <div className="glass-panel rounded-2xl p-3 sm:p-5 min-w-0">
+          <p className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap truncate">
+            <span className="sm:hidden">Customers</span>
+            <span className="hidden sm:inline">Customers Tab</span>
           </p>
-          <p className="font-mono-num text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white mt-1">
+          <p className="font-mono-num text-xl sm:text-3xl font-extrabold text-slate-900 dark:text-white mt-1 whitespace-nowrap">
             {customerCount}
           </p>
-          <p className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium mt-0.5">
+          <p className="text-[10.5px] sm:text-[11px] text-emerald-700 dark:text-emerald-400 font-medium mt-0.5 whitespace-nowrap truncate">
             Synced rows
           </p>
         </div>
-        <div className="glass-panel rounded-2xl p-4 sm:p-5">
-          <p className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400">
-            Payments_Invoices
+        <div className="glass-panel rounded-2xl p-3 sm:p-5 min-w-0">
+          <p className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap truncate">
+            <span className="sm:hidden">Invoices</span>
+            <span className="hidden sm:inline">Payments_Invoices</span>
           </p>
-          <p className="font-mono-num text-2xl sm:text-3xl font-extrabold text-sky-700 dark:text-sky-400 mt-1">
+          <p className="font-mono-num text-xl sm:text-3xl font-extrabold text-sky-700 dark:text-sky-400 mt-1 whitespace-nowrap">
             {receiptCount}
           </p>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium mt-0.5">
-            Invoice receipts
+          <p className="text-[10.5px] sm:text-[11px] text-slate-500 dark:text-slate-400 font-medium mt-0.5 whitespace-nowrap truncate">
+            <span className="sm:hidden">Receipts</span>
+            <span className="hidden sm:inline">Invoice receipts</span>
           </p>
         </div>
-        <div className="glass-panel rounded-2xl p-4 sm:p-5">
-          <p className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400">
-            Employees Tab
+        <div className="glass-panel rounded-2xl p-3 sm:p-5 min-w-0">
+          <p className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap truncate">
+            <span className="sm:hidden">Employees</span>
+            <span className="hidden sm:inline">Employees Tab</span>
           </p>
-          <p className="font-mono-num text-2xl sm:text-3xl font-extrabold text-violet-700 dark:text-violet-400 mt-1">
+          <p className="font-mono-num text-xl sm:text-3xl font-extrabold text-violet-700 dark:text-violet-400 mt-1 whitespace-nowrap">
             {employeeCount}
           </p>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium mt-0.5">
-            Staff accounts
+          <p className="text-[10.5px] sm:text-[11px] text-slate-500 dark:text-slate-400 font-medium mt-0.5 whitespace-nowrap truncate">
+            <span className="sm:hidden">Staff</span>
+            <span className="hidden sm:inline">Staff accounts</span>
           </p>
         </div>
       </section>
 
       {/* Setup Steps */}
       <section className="glass-panel rounded-3xl p-5 sm:p-6 space-y-5">
-        <div className="flex items-center gap-2.5">
-          <Database className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
-          <div>
-            <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
-              Step-by-Step Deployment Guide (কিভাবে গুগল শিট কানেক্ট করবেন)
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Database className="h-5 w-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+          <div className="min-w-0">
+            <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+              <span className="sm:hidden">Deployment Guide</span>
+              <span className="hidden sm:inline">Step-by-Step Deployment Guide (কিভাবে গুগল শিট কানেক্ট করবেন)</span>
             </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Deploy Code.gs once and submit your Web App URL above — no technical config files needed.
+            <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+              Deploy Code.gs once and submit your Web App URL above.
             </p>
           </div>
         </div>
@@ -479,14 +492,15 @@ export function AppsScriptView({
 
       {/* Sheet Tabs Schema */}
       <section className="glass-panel rounded-3xl p-5 sm:p-6 space-y-4">
-        <div className="flex items-center gap-2.5">
-          <Table2 className="h-5 w-5 text-sky-600 dark:text-sky-400" />
-          <div>
-            <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
-              Auto-Created Google Sheet Tabs (স্বয়ংক্রিয় শিট স্ট্রাকচার)
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Table2 className="h-5 w-5 text-sky-600 dark:text-sky-400 shrink-0" />
+          <div className="min-w-0">
+            <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+              <span className="sm:hidden">Google Sheet Tabs Structure</span>
+              <span className="hidden sm:inline">Auto-Created Google Sheet Tabs (স্বয়ংক্রিয় শিট স্ট্রাকচার)</span>
             </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Code.gs automatically initializes these 4 tabs when you connect your Web App URL.
+            <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+              Code.gs auto-initializes these 4 tabs when connected.
             </p>
           </div>
         </div>
@@ -497,11 +511,11 @@ export function AppsScriptView({
               key={tab.name}
               className="rounded-2xl border border-slate-200/80 dark:border-slate-700/70 bg-white/55 dark:bg-slate-900/45 p-4"
             >
-              <div className="flex items-baseline justify-between gap-2">
-                <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white">
+              <div className="flex items-baseline justify-between gap-2 min-w-0">
+                <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white truncate">
                   {tab.name}
                 </p>
-                <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0">
                   {tab.bengali}
                 </span>
               </div>
@@ -516,12 +530,13 @@ export function AppsScriptView({
       {/* Ready-to-Deploy Code.gs Script Viewer */}
       <section className="glass-panel rounded-3xl overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200/70 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
-              Code.gs — Google Apps Script Web App Source
+          <div className="min-w-0">
+            <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+              <span className="sm:hidden">Code.gs — Apps Script Source</span>
+              <span className="hidden sm:inline">Code.gs — Google Apps Script Web App Source</span>
             </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Copy or download this file and paste it into your Google Sheet Apps Script editor.
+            <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+              Copy or download this file into your Google Sheet Apps Script editor.
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">

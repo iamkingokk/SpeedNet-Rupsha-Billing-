@@ -237,16 +237,22 @@ export function DashboardView({
 
       {/* Quick Customer Lookup Search Bar */}
       <section className="glass-panel rounded-2xl p-4 sm:p-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
-          <div>
-            <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-              Quick Customer Lookup · দ্রুত গ্রাহক খুঁজুন
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Search by Internet ID, Customer Name, Mobile Number, or Package
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 sm:gap-3 mb-3">
+          <div className="min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                Quick Customer Lookup<span className="hidden sm:inline"> · দ্রুত গ্রাহক খুঁজুন</span>
+              </h2>
+              <p className="sm:hidden text-[11px] text-slate-500 dark:text-slate-400 font-mono-num shrink-0 whitespace-nowrap">
+                {formatLongDate(referenceDate)}
+              </p>
+            </div>
+            <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+              <span className="sm:hidden">Search by ID, Name, Mobile, or Package</span>
+              <span className="hidden sm:inline">Search by Internet ID, Customer Name, Mobile Number, or Package</span>
             </p>
           </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
+          <p className="hidden sm:block text-xs text-slate-500 dark:text-slate-400 font-mono-num shrink-0 whitespace-nowrap">
             Date: {formatLongDate(referenceDate)}
           </p>
         </div>
@@ -388,7 +394,7 @@ export function DashboardView({
           }`}
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-300 truncate">
+            <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-300 truncate whitespace-nowrap">
               Total Net Bill<span className="hidden sm:inline"> · মোট বিল</span>
             </span>
             <span className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-blue-600 text-white shadow-md shadow-sky-500/30 shrink-0">
@@ -398,8 +404,11 @@ export function DashboardView({
           <p className="font-mono-num text-lg sm:text-2xl xl:text-[28px] font-extrabold text-slate-900 dark:text-white mt-2.5 tracking-tight whitespace-nowrap">
             {formatTaka(metrics.totalNetBill)}
           </p>
-          <p className="text-[11px] sm:text-xs text-sky-700 dark:text-sky-300 font-semibold mt-1.5 flex items-center gap-1 flex-wrap">
-            <span>50% Target: {formatTaka(metrics.myRevenue)}</span>
+          <p className="text-[11px] sm:text-xs text-sky-700 dark:text-sky-300 font-semibold mt-1.5 flex items-center gap-1 whitespace-nowrap min-w-0">
+            <span className="truncate">
+              <span className="sm:hidden">50%: {formatTaka(metrics.myRevenue)}</span>
+              <span className="hidden sm:inline">50% Target: {formatTaka(metrics.myRevenue)}</span>
+            </span>
             <ArrowRight className="h-3 w-3 shrink-0" />
           </p>
         </button>
@@ -413,8 +422,9 @@ export function DashboardView({
           }`}
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-300 truncate">
-              My Revenue (50%)<span className="hidden sm:inline"> · প্রাপ্ত</span>
+            <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-300 truncate whitespace-nowrap">
+              <span className="sm:hidden">My Revenue</span>
+              <span className="hidden sm:inline">My Revenue (50%) · প্রাপ্ত</span>
             </span>
             <span className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white shadow-md shadow-emerald-500/30 shrink-0">
               <TrendingUp className="h-4 w-4" />
@@ -423,14 +433,16 @@ export function DashboardView({
           <p className="font-mono-num text-lg sm:text-2xl xl:text-[28px] font-extrabold text-emerald-700 dark:text-emerald-300 mt-2.5 tracking-tight whitespace-nowrap">
             {formatTaka(metrics.receivedMoney)}
           </p>
-          <p className="text-[11px] sm:text-xs text-emerald-800 dark:text-emerald-300 font-semibold mt-1.5 flex items-center gap-1 flex-wrap">
-            <span>
-              {runningMonthLabel}: {formatTaka(metrics.receivedGrossMoney)}
+          <p className="text-[11px] sm:text-xs text-emerald-800 dark:text-emerald-300 font-semibold mt-1.5 flex items-center gap-1 whitespace-nowrap min-w-0">
+            <span className="truncate">
+              <span className="sm:hidden">
+                {formatTaka(metrics.receivedGrossMoney)} · {metrics.receivedCustomerCount} paid
+              </span>
+              <span className="hidden sm:inline">
+                {runningMonthLabel}: {formatTaka(metrics.receivedGrossMoney)} · {metrics.receivedCustomerCount} paid
+              </span>
             </span>
-            <span className="inline-flex items-center gap-1 whitespace-nowrap">
-              · {metrics.receivedCustomerCount} paid
-              <ArrowRight className="h-3 w-3 shrink-0" />
-            </span>
+            <ArrowRight className="h-3 w-3 shrink-0" />
           </p>
         </button>
 
@@ -443,8 +455,9 @@ export function DashboardView({
           }`}
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-300 truncate">
-              Total Due (Full)<span className="hidden sm:inline"> · বকেয়া</span>
+            <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-300 truncate whitespace-nowrap">
+              <span className="sm:hidden">Total Due</span>
+              <span className="hidden sm:inline">Total Due (Full) · বকেয়া</span>
             </span>
             <span className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl bg-gradient-to-br from-rose-500 to-pink-600 text-white shadow-md shadow-rose-500/30 shrink-0">
               <AlertCircle className="h-4 w-4" />
@@ -453,8 +466,11 @@ export function DashboardView({
           <p className="font-mono-num text-lg sm:text-2xl xl:text-[28px] font-extrabold text-rose-600 dark:text-rose-300 mt-2.5 tracking-tight whitespace-nowrap">
             {formatTaka(metrics.totalDue)}
           </p>
-          <p className="text-[11px] sm:text-xs text-rose-700 dark:text-rose-300 font-semibold mt-1.5 inline-flex items-center gap-1">
-            {metrics.dueCustomerCount} due · Click to filter
+          <p className="text-[11px] sm:text-xs text-rose-700 dark:text-rose-300 font-semibold mt-1.5 flex items-center gap-1 whitespace-nowrap min-w-0">
+            <span className="truncate">
+              <span className="sm:hidden">{metrics.dueCustomerCount} due · Filter</span>
+              <span className="hidden sm:inline">{metrics.dueCustomerCount} due · Click to filter</span>
+            </span>
             <ArrowRight className="h-3 w-3 shrink-0" />
           </p>
         </button>
@@ -468,7 +484,7 @@ export function DashboardView({
           }`}
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-300 truncate">
+            <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-300 truncate whitespace-nowrap">
               Upcoming<span className="hidden sm:inline"> · আসন্ন মেয়াদ</span>
             </span>
             <span className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl bg-gradient-to-br from-amber-500 to-orange-500 text-white shadow-md shadow-amber-500/30 shrink-0">
@@ -478,12 +494,12 @@ export function DashboardView({
           <p className="font-mono-num text-lg sm:text-2xl xl:text-[28px] font-extrabold text-amber-700 dark:text-amber-300 mt-2.5 tracking-tight whitespace-nowrap">
             {upcomingExpiryCustomers.length}
           </p>
-          <p className="text-[11px] sm:text-xs text-slate-700 dark:text-slate-300 font-semibold mt-1.5 flex items-center gap-1 flex-wrap">
-            <span>All upcoming</span>
-            <span className="inline-flex items-center gap-1 whitespace-nowrap">
-              · Click to filter
-              <ArrowRight className="h-3 w-3 shrink-0" />
+          <p className="text-[11px] sm:text-xs text-slate-700 dark:text-slate-300 font-semibold mt-1.5 flex items-center gap-1 whitespace-nowrap min-w-0">
+            <span className="truncate">
+              <span className="sm:hidden">All due & soon</span>
+              <span className="hidden sm:inline">All upcoming · Click to filter</span>
             </span>
+            <ArrowRight className="h-3 w-3 shrink-0" />
           </p>
         </button>
       </section>
@@ -659,19 +675,30 @@ export function DashboardView({
 
       {/* Upcoming List (সকল আপকামিং মেয়াদ ও বকেয়া গ্রাহক) */}
       <section className="glass-panel rounded-2xl overflow-hidden">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-4 sm:px-5 py-4 border-b border-slate-200/70 dark:border-slate-800">
-          <div>
-            <h2 className="text-base font-extrabold text-slate-900 dark:text-white">
-              Upcoming ({upcomingExpiryCustomers.length})
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              সকল আপকামিং মেয়াদ ও বকেয়া গ্রাহক · Direct Call & WhatsApp
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-4 sm:px-5 py-4 border-b border-slate-200/70 dark:border-slate-800">
+          <div className="min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-base font-extrabold text-slate-900 dark:text-white truncate">
+                Upcoming ({upcomingExpiryCustomers.length})
+              </h2>
+              <button
+                type="button"
+                onClick={() => onNavigateDueBucket('all')}
+                className="sm:hidden inline-flex items-center gap-1 text-xs font-bold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap shrink-0"
+              >
+                Due Alert
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+              <span className="sm:hidden">আপকামিং মেয়াদ ও বকেয়া গ্রাহক তালিকা</span>
+              <span className="hidden sm:inline">সকল আপকামিং মেয়াদ ও বকেয়া গ্রাহক · Direct Call & WhatsApp</span>
             </p>
           </div>
           <button
             type="button"
             onClick={() => onNavigateDueBucket('all')}
-            className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap self-start sm:self-auto"
+            className="hidden sm:inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap shrink-0"
           >
             Open Due Alert & Bulk Messages
             <ArrowRight className="h-3.5 w-3.5" />
@@ -719,26 +746,26 @@ export function DashboardView({
                           </span>
                         )}
                       </div>
-                      <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
                         ID: {c.custId} · {c.mobile} · {c.packageName}
                       </p>
                     </div>
                     <div className="text-right shrink-0">
-                      <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white">
+                      <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white whitespace-nowrap">
                         {formatTaka(due > 0 ? due : c.netBill)}
                       </p>
-                      <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                      <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap">
                         {due > 0 ? 'Due' : 'Net Bill'}
                       </p>
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-600 dark:text-slate-300 font-medium">
+                  <div className="flex items-center justify-between gap-2 text-[11px] sm:text-xs">
+                    <span className="text-slate-600 dark:text-slate-300 font-medium whitespace-nowrap shrink-0">
                       Exp: {formatLongDate(c.expDate)}
                     </span>
                     <span
-                      className={`font-bold ${
+                      className={`font-bold truncate ${
                         isExpired
                           ? 'text-rose-600 dark:text-rose-400'
                           : cat === 'today'

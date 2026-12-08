@@ -404,12 +404,14 @@ export function DiscordView({ customers, referenceDate }: DiscordViewProps) {
             <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-sky-500 to-indigo-600 text-white shadow-lg shadow-sky-500/25">
               <BellRing className="h-6 w-6" />
             </div>
-            <div>
-              <p className="text-[11px] font-extrabold uppercase tracking-wider text-sky-700 dark:text-sky-400">
-                Channel 01 · Daily 1-Day-Before Reminder
+            <div className="min-w-0">
+              <p className="text-[11px] font-extrabold uppercase tracking-wider text-sky-700 dark:text-sky-400 truncate">
+                <span className="sm:hidden">Channel 01 · Daily Reminder</span>
+                <span className="hidden sm:inline">Channel 01 · Daily 1-Day-Before Reminder</span>
               </p>
-              <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white tracking-tight">
-                আসন্ন মেয়াদ শেষ হবে ১ দিন পরে (প্রতিদিন সকাল {sendTime})
+              <h2 className="text-base sm:text-xl font-extrabold text-slate-900 dark:text-white tracking-tight truncate">
+                <span className="sm:hidden">১ দিন আগে রিমাইন্ডার ({sendTime})</span>
+                <span className="hidden sm:inline">আসন্ন মেয়াদ শেষ হবে ১ দিন পরে (প্রতিদিন সকাল {sendTime})</span>
               </h2>
               <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 mt-1 max-w-2xl leading-relaxed">
                 প্রতিদিন সকাল <strong className="text-indigo-700 dark:text-indigo-300">{sendTime}</strong>{' '}
@@ -522,15 +524,18 @@ export function DiscordView({ customers, referenceDate }: DiscordViewProps) {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label
               htmlFor="discord-webhook-url-input"
-              className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-2"
+              className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5 sm:gap-2 min-w-0 truncate"
             >
-              <Link2 className="h-4 w-4 text-sky-600 dark:text-sky-400" />
-              1-Day Before Webhook URL{' '}
-              <span className="font-semibold text-slate-500 dark:text-slate-400">
-                {configured ? '(বদলাতে চাইলে নতুন URL দিন)' : '(এখানে পেস্ট করুন)'}
+              <Link2 className="h-4 w-4 text-sky-600 dark:text-sky-400 shrink-0" />
+              <span className="sm:hidden truncate">1-Day Webhook URL</span>
+              <span className="hidden sm:inline">
+                1-Day Before Webhook URL{' '}
+                <span className="font-semibold text-slate-500 dark:text-slate-400">
+                  {configured ? '(বদলাতে চাইলে নতুন URL দিন)' : '(এখানে পেস্ট করুন)'}
+                </span>
               </span>
             </label>
-            <span className="font-mono-num text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+            <span className="hidden sm:inline font-mono-num text-[11px] font-semibold text-slate-500 dark:text-slate-400">
               Daily · Only Tomorrow Expiring
             </span>
           </div>
@@ -629,12 +634,18 @@ export function DiscordView({ customers, referenceDate }: DiscordViewProps) {
             <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-rose-500 to-orange-600 text-white shadow-lg shadow-rose-500/25">
               <WifiOff className="h-6 w-6" />
             </div>
-            <div>
-              <p className="text-[11px] font-extrabold uppercase tracking-wider text-rose-600 dark:text-rose-400">
-                Channel 02 · All Expired / Off-Line List (Every {expIntervalDays} Days)
+            <div className="min-w-0">
+              <p className="text-[11px] font-extrabold uppercase tracking-wider text-rose-600 dark:text-rose-400 truncate">
+                <span className="sm:hidden">Channel 02 · Expired List ({expIntervalDays}d)</span>
+                <span className="hidden sm:inline">
+                  Channel 02 · All Expired / Off-Line List (Every {expIntervalDays} Days)
+                </span>
               </p>
-              <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white tracking-tight">
-                সকল মেয়াদোত্তীর্ণ / অফ লাইন তালিকা (প্রতি {toBengaliDigits(expIntervalDays)} দিন পর পর)
+              <h2 className="text-base sm:text-xl font-extrabold text-slate-900 dark:text-white tracking-tight truncate">
+                <span className="sm:hidden">মেয়াদোত্তীর্ণ তালিকা ({toBengaliDigits(expIntervalDays)} দিন পর)</span>
+                <span className="hidden sm:inline">
+                  সকল মেয়াদোত্তীর্ণ / অফ লাইন তালিকা (প্রতি {toBengaliDigits(expIntervalDays)} দিন পর পর)
+                </span>
               </h2>
               <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 mt-1 max-w-2xl leading-relaxed">
                 যাদের লাইন ইতিমধ্যে অফ হয়ে গেছে (মোট{' '}
@@ -758,15 +769,18 @@ export function DiscordView({ customers, referenceDate }: DiscordViewProps) {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label
               htmlFor="discord-expired-webhook-url-input"
-              className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-2"
+              className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5 sm:gap-2 min-w-0 truncate"
             >
-              <Link2 className="h-4 w-4 text-rose-600 dark:text-rose-400" />
-              Expired List Webhook URL{' '}
-              <span className="font-semibold text-slate-500 dark:text-slate-400">
-                {expConfigured ? '(বদলাতে চাইলে নতুন URL দিন)' : '(আলাদা চ্যানেলের URL এখানে দিন)'}
+              <Link2 className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0" />
+              <span className="sm:hidden truncate">Expired Webhook URL</span>
+              <span className="hidden sm:inline">
+                Expired List Webhook URL{' '}
+                <span className="font-semibold text-slate-500 dark:text-slate-400">
+                  {expConfigured ? '(বদলাতে চাইলে নতুন URL দিন)' : '(আলাদা চ্যানেলের URL এখানে দিন)'}
+                </span>
               </span>
             </label>
-            <span className="font-mono-num text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+            <span className="hidden sm:inline font-mono-num text-[11px] font-semibold text-slate-500 dark:text-slate-400">
               All Off-Line Users · Every {expIntervalDays} Days
             </span>
           </div>
@@ -890,46 +904,50 @@ export function DiscordView({ customers, referenceDate }: DiscordViewProps) {
       {/* Dual-Channel Summary KPI Strip */}
       <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
         <div className="glass-panel rounded-2xl p-3.5 sm:p-5 flex flex-col justify-between min-w-0">
-          <p className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400">
-            Tomorrow Expiring (১ দিন আগে)
+          <p className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap truncate">
+            <span className="sm:hidden">Tomorrow (১ দিন আগে)</span>
+            <span className="hidden sm:inline">Tomorrow Expiring (১ দিন আগে)</span>
           </p>
           <p className="font-mono-num text-xl sm:text-2xl lg:text-3xl font-extrabold tracking-tight whitespace-nowrap text-sky-600 dark:text-sky-400 mt-1">
             {summary.tomorrowExpiring.length}
           </p>
-          <p className="text-[11px] text-sky-700/80 dark:text-sky-300/80 font-medium mt-0.5">
+          <p className="text-[11px] text-sky-700/80 dark:text-sky-300/80 font-medium mt-0.5 whitespace-nowrap truncate">
             Channel 01 · Daily {sendTime}
           </p>
         </div>
         <div className="glass-panel rounded-2xl p-3.5 sm:p-5 flex flex-col justify-between min-w-0">
-          <p className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400">
-            All Expired / Off (মেয়াদোত্তীর্ণ)
+          <p className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap truncate">
+            <span className="sm:hidden">Expired / Off</span>
+            <span className="hidden sm:inline">All Expired / Off (মেয়াদোত্তীর্ণ)</span>
           </p>
           <p className="font-mono-num text-xl sm:text-2xl lg:text-3xl font-extrabold tracking-tight whitespace-nowrap text-rose-600 dark:text-rose-400 mt-1">
             {summary.expiredUsers.length}
           </p>
-          <p className="text-[11px] text-rose-700/80 dark:text-rose-300/80 font-medium mt-0.5">
+          <p className="text-[11px] text-rose-700/80 dark:text-rose-300/80 font-medium mt-0.5 whitespace-nowrap truncate">
             Channel 02 · Every {expIntervalDays} Days
           </p>
         </div>
         <div className="glass-panel rounded-2xl p-3.5 sm:p-5 flex flex-col justify-between min-w-0">
-          <p className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400">
-            Expired Total Due (বকেয়া / বিল)
+          <p className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap truncate">
+            <span className="sm:hidden">Expired Due</span>
+            <span className="hidden sm:inline">Expired Total Due (বকেয়া / বিল)</span>
           </p>
           <p className="font-mono-num text-xl sm:text-2xl lg:text-3xl font-extrabold tracking-tight whitespace-nowrap text-slate-900 dark:text-white mt-1">
             {formatTaka(summary.expiredTotalAmount)}
           </p>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium mt-0.5">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium mt-0.5 whitespace-nowrap truncate">
             Across {summary.expiredUsers.length} off-line users
           </p>
         </div>
         <div className="glass-panel rounded-2xl p-3.5 sm:p-5 flex flex-col justify-between min-w-0">
-          <p className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400">
-            Next Expired Auto-Send
+          <p className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap truncate">
+            <span className="sm:hidden">Next Auto-Send</span>
+            <span className="hidden sm:inline">Next Expired Auto-Send</span>
           </p>
           <p className="text-base sm:text-xl font-extrabold tracking-tight whitespace-nowrap text-indigo-600 dark:text-indigo-400 mt-1.5">
             {formatLongDate(expNextSendDate)}
           </p>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium mt-0.5">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium mt-0.5 whitespace-nowrap truncate">
             {expSendTime} BD Time · Every {expIntervalDays}d
           </p>
         </div>
@@ -938,14 +956,18 @@ export function DiscordView({ customers, referenceDate }: DiscordViewProps) {
       {/* Live Discord Message Preview (Switchable between Channel 1 & Channel 2) */}
       <section className="glass-panel rounded-3xl p-5 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <MessageSquareText className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
-            <div>
-              <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
-                Live Discord Message Preview (ডিসকর্ডে যেভাবে মেসেজ যাবে)
+          <div className="flex items-center gap-2.5 min-w-0">
+            <MessageSquareText className="h-5 w-5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+            <div className="min-w-0">
+              <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+                <span className="sm:hidden">Live Discord Preview</span>
+                <span className="hidden sm:inline">Live Discord Message Preview (ডিসকর্ডে যেভাবে মেসেজ যাবে)</span>
               </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Switch tabs to preview both your 1-Day-Before channel and your Every-{expIntervalDays}-Days Expired List channel.
+              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                <span className="sm:hidden">Preview both 1-Day and Expired channels</span>
+                <span className="hidden sm:inline">
+                  Switch tabs to preview both your 1-Day-Before channel and your Every-{expIntervalDays}-Days Expired List channel.
+                </span>
               </p>
             </div>
           </div>
@@ -1162,14 +1184,15 @@ export function DiscordView({ customers, referenceDate }: DiscordViewProps) {
 
       {/* 4-Step Setup Guide */}
       <section className="glass-panel rounded-3xl p-5 sm:p-6 space-y-5">
-        <div className="flex items-center gap-2.5">
-          <AlertTriangle className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
-          <div>
-            <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
-              Step-by-Step Setup Guide (কিভাবে দুটি আলাদা Discord Webhook যুক্ত করবেন)
+        <div className="flex items-center gap-2.5 min-w-0">
+          <AlertTriangle className="h-5 w-5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+          <div className="min-w-0">
+            <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+              <span className="sm:hidden">Discord Setup Guide</span>
+              <span className="hidden sm:inline">Step-by-Step Setup Guide (কিভাবে দুটি আলাদা Discord Webhook যুক্ত করবেন)</span>
             </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Create two Discord channel webhooks — one for daily 1-day-before reminders and another for your every-3-days Expired Users list.
+            <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+              Create two Discord channel webhooks — one for 1-Day reminders and one for Expired List.
             </p>
           </div>
         </div>

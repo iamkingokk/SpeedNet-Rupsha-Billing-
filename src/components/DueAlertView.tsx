@@ -148,49 +148,56 @@ export function DueAlertView({
   return (
     <div className="space-y-5">
       {/* Top Banner + Bulk Message Controls */}
-      <section className="glass-panel rounded-2xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="flex items-start gap-3">
-          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-rose-500/15 text-rose-600 dark:text-rose-400">
+      <section className="glass-panel rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3.5 sm:gap-4">
+        <div className="flex items-start gap-3 min-w-0">
+          <div className="flex h-10 w-10 sm:h-11 sm:w-11 shrink-0 items-center justify-center rounded-xl bg-rose-500/15 text-rose-600 dark:text-rose-400">
             <AlertTriangle className="h-5 w-5" />
           </div>
-          <div>
-            <h2 className="text-lg font-extrabold text-slate-900 dark:text-white">
-              Due Alert & Expiry Center (বকেয়া ও মেয়াদ এলার্ট)
+          <div className="min-w-0">
+            <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white truncate">
+              <span className="sm:hidden">Due Alert & Expiry</span>
+              <span className="hidden sm:inline">Due Alert & Expiry Center (বকেয়া ও মেয়াদ এলার্ট)</span>
             </h2>
-            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-0.5">
-              Track Expired (Red), Today, and 1–5 Days upcoming expiries · Send individual or bulk WhatsApp reminders.
+            <p className="text-[11px] sm:text-sm text-slate-600 dark:text-slate-400 mt-0.5 truncate sm:whitespace-normal">
+              <span className="sm:hidden">মেয়াদোত্তীর্ণ ও বকেয়া গ্রাহকের রিমাইন্ডার পাঠান।</span>
+              <span className="hidden sm:inline">
+                Track Expired (Red), Today, and 1–5 Days upcoming expiries · Send individual or bulk WhatsApp reminders.
+              </span>
             </p>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 shrink-0">
           {onOpenDiscord && (
             <button
               type="button"
               onClick={onOpenDiscord}
-              className="inline-flex items-center gap-2 rounded-xl border border-indigo-500/35 bg-indigo-500/12 hover:bg-indigo-500/20 px-3.5 py-2.5 text-xs sm:text-sm font-bold text-indigo-800 dark:text-indigo-200 transition-colors whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-indigo-500/35 bg-indigo-500/12 hover:bg-indigo-500/20 px-3 sm:px-3.5 py-2 sm:py-2.5 text-xs sm:text-sm font-bold text-indigo-800 dark:text-indigo-200 transition-colors whitespace-nowrap"
             >
-              <BellRing className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-              Discord Webhook
+              <BellRing className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              <span className="sm:hidden">Discord</span>
+              <span className="hidden sm:inline">Discord Webhook</span>
             </button>
           )}
 
           <button
             type="button"
             onClick={handleGenerateOwnerDueSummary}
-            className="inline-flex items-center gap-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-800/80 px-4 py-2.5 text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap"
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-800/80 px-3 sm:px-4 py-2 sm:py-2.5 text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap"
           >
-            <FileText className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-            Generate Due Summary List ({allDueCustomers.length})
+            <FileText className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span className="sm:hidden">Due Summary ({allDueCustomers.length})</span>
+            <span className="hidden sm:inline">Generate Due Summary List ({allDueCustomers.length})</span>
           </button>
 
           <button
             type="button"
             onClick={() => setBulkQueueOpen((v) => !v)}
-            className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-4 py-2.5 text-xs sm:text-sm font-bold text-white shadow-sm transition-colors whitespace-nowrap"
+            className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-4 py-2.5 text-xs sm:text-sm font-bold text-white shadow-sm transition-colors whitespace-nowrap"
           >
-            <Send className="h-4 w-4" />
-            Bulk WhatsApp Messages ({filteredCustomers.length})
+            <Send className="h-4 w-4 shrink-0" />
+            <span className="sm:hidden">Bulk WhatsApp ({filteredCustomers.length})</span>
+            <span className="hidden sm:inline">Bulk WhatsApp Messages ({filteredCustomers.length})</span>
           </button>
         </div>
       </section>
@@ -368,13 +375,13 @@ export function DueAlertView({
                       >
                         {c.name}
                       </p>
-                      <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
                         ID: {c.custId} · {c.mobile} · {c.packageName}
                       </p>
                     </div>
                     <div className="text-right shrink-0">
                       <p
-                        className={`font-mono-num text-sm font-extrabold ${
+                        className={`font-mono-num text-sm font-extrabold whitespace-nowrap ${
                           isExpired || due > 0
                             ? 'text-rose-600 dark:text-rose-400'
                             : 'text-slate-900 dark:text-white'
@@ -382,18 +389,18 @@ export function DueAlertView({
                       >
                         {formatTaka(due > 0 ? due : c.netBill)}
                       </p>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
                         Net: {formatTaka(c.netBill)}
                       </p>
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-600 dark:text-slate-300 font-medium">
+                  <div className="flex items-center justify-between gap-2 text-[11px] sm:text-xs">
+                    <span className="text-slate-600 dark:text-slate-300 font-medium whitespace-nowrap shrink-0">
                       {formatLongDate(c.expDate)}
                     </span>
                     <span
-                      className={`inline-flex items-center gap-1 font-extrabold ${
+                      className={`inline-flex items-center gap-1 font-extrabold truncate ${
                         isExpired
                           ? 'text-rose-600 dark:text-rose-400'
                           : cat === 'today'
@@ -402,7 +409,7 @@ export function DueAlertView({
                       }`}
                     >
                       {isExpired && <AlertTriangle className="h-3.5 w-3.5 shrink-0" />}
-                      {rem.short} · {rem.bengali}
+                      <span className="truncate">{rem.short} · {rem.bengali}</span>
                     </span>
                   </div>
 

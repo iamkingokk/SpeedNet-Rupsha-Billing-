@@ -222,14 +222,14 @@ export function CustomersView({
             />
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar sm:flex-wrap pb-0.5 sm:pb-0">
             {(['all', 'New Connection', 'Active', 'Expiring Soon', 'Expired', 'Due'] as StatusFilter[]).map(
               (sf) => (
                 <button
                   key={sf}
                   type="button"
                   onClick={() => setStatusFilter(sf)}
-                  className={`rounded-xl px-3 py-2 text-xs font-bold transition-colors whitespace-nowrap ${
+                  className={`rounded-xl px-3 py-2 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
                     statusFilter === sf
                       ? sf === 'New Connection'
                         ? 'bg-sky-600 text-white'
@@ -290,16 +290,16 @@ export function CustomersView({
                           </span>
                         )}
                       </div>
-                      <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400">
+                      <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 truncate">
                         ID: {c.custId} · {c.mobile} · {c.packageName}
                       </p>
                     </div>
                     <div className="text-right shrink-0">
-                      <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white">
+                      <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white whitespace-nowrap">
                         {formatTaka(c.netBill)}
                       </p>
                       <p
-                        className={`font-mono-num text-[11px] font-bold ${
+                        className={`font-mono-num text-[11px] font-bold whitespace-nowrap ${
                           c.balance < 0
                             ? 'text-rose-600 dark:text-rose-400'
                             : paid
@@ -315,13 +315,13 @@ export function CustomersView({
                       </p>
                     </div>
                   </div>
-                  <div className="flex items-center justify-between text-xs gap-2">
-                    <span className="text-slate-600 dark:text-slate-300">
+                  <div className="flex items-center justify-between text-[11px] sm:text-xs gap-2">
+                    <span className="text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0">
                       Exp: {formatLongDate(c.expDate)}
                     </span>
-                    <div className="text-right">
+                    <div className="text-right min-w-0">
                       <span
-                        className={`font-bold ${
+                        className={`font-bold whitespace-nowrap ${
                           isExpired
                             ? 'text-rose-600 dark:text-rose-400'
                             : isExpiringSoon
@@ -334,7 +334,7 @@ export function CustomersView({
                         {effective}
                       </span>
                       {paymentAgo && (
-                        <p className="text-[11px] font-semibold text-teal-700 dark:text-teal-400">
+                        <p className="text-[11px] font-semibold text-teal-700 dark:text-teal-400 truncate">
                           {paymentAgo.bengali}
                         </p>
                       )}

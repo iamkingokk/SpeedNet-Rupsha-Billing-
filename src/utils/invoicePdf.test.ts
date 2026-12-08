@@ -10,6 +10,7 @@ import {
   getInvoiceImageFilename,
   getInvoicePaymentGuideData,
   getInvoicePdfFilename,
+  getInvoiceSpecialNotesData,
   INVOICE_MODERN_THEME,
   INVOICE_PAGE_SIZE_MM,
 } from './invoicePdf';
@@ -59,8 +60,19 @@ test('getInvoicePaymentGuideData formats Bengali title and ১-৫ vertical step
   assert.ok(guide.helpline.includes('01986068012'));
 });
 
-test('buildInvoicePdfDocument uses A5 landscape size, modern emerald green header/PAID theme, and Online method', () => {
+test('getInvoiceSpecialNotesData provides বিশেষ দ্রষ্টব্য organized billing notices', () => {
+  const notes = getInvoiceSpecialNotesData();
+  assert.equal(notes.title, 'বিশেষ দ্রষ্টব্য:');
+  assert.equal(notes.notes.length, 2);
+  assert.ok(notes.notes[0].text.includes('মেয়াদ'));
+  assert.ok(notes.notes[1].text.includes('01986068012'));
+});
+
+test('buildInvoicePdfDocument uses A5 landscape size, modern emerald theme, APPROVED seal, and blank right side', () => {
+  assert.equal(INVOICE_PAGE_SIZE_MM.format, 'a5');
   assert.equal(INVOICE_PAGE_SIZE_MM.orientation, 'landscape');
+  assert.equal(INVOICE_PAGE_SIZE_MM.width, 210);
+  assert.equal(INVOICE_PAGE_SIZE_MM.height, 148);
   const doc = buildInvoicePdfDocument(sampleReceipt);
   const widthMm = doc.internal.pageSize.getWidth();
   const heightMm = doc.internal.pageSize.getHeight();
@@ -83,6 +95,9 @@ test('buildInvoicePdfDocument uses A5 landscape size, modern emerald green heade
   assert.ok(raw.includes('Seam'), 'PDF must contain customer name');
   assert.ok(raw.includes('Online'), 'PDF must show Online payment method');
   assert.ok(raw.includes('BDT 400/-'), 'PDF must contain paid amount');
+  assert.ok(raw.includes('APPROVED'), 'PDF must include APPROVED official seal');
+  assert.ok(raw.includes('SpeedNet Rupsha'), 'PDF seal must include SpeedNet Rupsha');
+  assert.ok(!raw.includes('Authorized Signature'), 'PDF must not include right-side Authorized Signature');
   assert.ok(raw.includes('01400003080'), 'PDF must include merchant number');
   assert.ok(raw.includes('01986068012'), 'PDF must include helpline number');
 });

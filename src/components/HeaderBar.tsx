@@ -13,15 +13,15 @@ interface HeaderBarProps {
   onOpenMobileMenu: () => void;
 }
 
-const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
+const SECTION_META: Record<NavSection, { title: string; mobileTitle?: string; subtitle: string }> = {
   dashboard: { title: 'Dashboard', subtitle: 'সারসংক্ষেপ ও মেয়াদ সতর্কতা' },
-  dueAlert: { title: 'Due Alert', subtitle: 'বকেয়া ও আসন্ন মেয়াদ রিমাইন্ডার' },
+  dueAlert: { title: 'Due Alert', subtitle: 'বকেয়া ও আসন্ন মেয়াদ' },
   accounts: { title: 'Paid Customers', subtitle: 'পেইড গ্রাহক ও ইনভয়েস' },
   paidCustomers: { title: 'Paid Customers', subtitle: 'পেইড গ্রাহক ও ইনভয়েস' },
-  customers: { title: 'Customers', subtitle: 'সকল ইন্টারনেট গ্রাহক তালিকা' },
-  dataUpload: { title: 'Data Upload', subtitle: '২৯ কলাম এক্সেল ও সিএসভি সিঙ্ক' },
+  customers: { title: 'Customers', subtitle: 'সকল ইন্টারনেট গ্রাহক' },
+  dataUpload: { title: 'Data Upload', subtitle: '২৯ কলাম এক্সেল ও সিএসভি' },
   appsScript: { title: 'Apps Script', subtitle: 'গুগল শিট ডাটাবেজ API' },
-  discord: { title: 'Discord Webhook', subtitle: 'সকাল ১০টা অটো রিমাইন্ডার ও টেস্ট মেসেজ' },
+  discord: { title: 'Discord Webhook', mobileTitle: 'Discord', subtitle: 'অটো রিমাইন্ডার ও ওয়েবহুক' },
   employees: { title: 'Employee', subtitle: 'কর্মচারী ও সেকশন পারমিশন' },
 };
 
@@ -38,8 +38,8 @@ export function HeaderBar({
   const meta = SECTION_META[activeSection];
 
   return (
-    <header className="glass-header sticky top-0 lg:top-3 z-30 lg:mx-6 lg:mt-3 lg:rounded-2xl px-3.5 sm:px-5 py-2.5 sm:py-3 flex items-center justify-between gap-2.5 no-print">
-      <div className="flex items-center gap-2.5 min-w-0">
+    <header className="glass-header sticky top-0 lg:top-3 z-30 lg:mx-6 lg:mt-3 lg:rounded-2xl px-3 sm:px-5 py-2.5 sm:py-3 flex items-center justify-between gap-2 no-print">
+      <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
         <button
           type="button"
           onClick={onOpenMobileMenu}
@@ -52,7 +52,14 @@ export function HeaderBar({
         <div className="min-w-0">
           <div className="flex items-baseline gap-2 min-w-0">
             <h1 className="text-[15px] sm:text-lg font-extrabold tracking-tight text-slate-900 dark:text-white truncate leading-tight">
-              {meta.title}
+              {meta.mobileTitle ? (
+                <>
+                  <span className="sm:hidden">{meta.mobileTitle}</span>
+                  <span className="hidden sm:inline">{meta.title}</span>
+                </>
+              ) : (
+                meta.title
+              )}
             </h1>
             <span className="hidden sm:inline text-xs text-slate-400 dark:text-slate-500">/</span>
             <span className="hidden sm:inline text-xs font-medium text-slate-600 dark:text-slate-300 truncate">

@@ -33,6 +33,7 @@ import {
   DEFAULT_INVOICE_VIEW_FORMAT,
   downloadFileBlob,
   getInvoicePaymentGuideData,
+  getInvoiceSpecialNotesData,
   type InvoiceExportFormat,
   type InvoiceFileBundle,
   shareInvoiceFileToWhatsApp,
@@ -171,6 +172,7 @@ export function InvoiceModal({ receipt, onClose, onOpenWhatsApp }: InvoiceModalP
   const formatUpper = viewMode.toUpperCase();
   const formattedAmount = `BDT ${Math.round(receipt.amount).toLocaleString('en-US')}/-`;
   const paymentGuide = getInvoicePaymentGuideData(receipt);
+  const specialNotes = getInvoiceSpecialNotesData();
 
   async function ensureActiveBundle(): Promise<InvoiceFileBundle | null> {
     if (activeBundle) return activeBundle;
@@ -460,7 +462,7 @@ export function InvoiceModal({ receipt, onClose, onOpenWhatsApp }: InvoiceModalP
                 <div className="h-1 bg-[#10B981]" />
 
                 {/* A5 Landscape Body */}
-                <div className="p-4 sm:p-5 space-y-3.5">
+                <div className="p-4 sm:p-5 space-y-3">
                   {/* Full-width Metadata Strip */}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5">
                     <div>
@@ -487,9 +489,9 @@ export function InvoiceModal({ receipt, onClose, onOpenWhatsApp }: InvoiceModalP
                     </div>
                   </div>
 
-                  {/* Two-Column Landscape Details + Payment Instructions */}
+                  {/* Two-Column A5 Landscape Details + Compact Payment Instructions & Special Notice */}
                   <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-stretch">
-                    <div className="md:col-span-7 flex flex-col justify-between space-y-3">
+                    <div className="md:col-span-7 flex flex-col justify-between space-y-2.5">
                       <div>
                         <p className="text-[9px] font-extrabold tracking-wider text-slate-900 mb-1">
                           BILL TO (CUSTOMER DETAILS)
@@ -572,47 +574,66 @@ export function InvoiceModal({ receipt, onClose, onOpenWhatsApp }: InvoiceModalP
                       </div>
                     </div>
 
-                    <div className="md:col-span-5 flex flex-col">
-                      <p className="text-[9px] font-extrabold tracking-wider text-slate-900 mb-1">
-                        PAYMENT INSTRUCTIONS
-                      </p>
-                      <div className="flex-1 flex flex-col justify-between rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-3">
-                        <div className="space-y-2.5">
-                          <p className="text-xs font-bold text-slate-900 pb-1.5 border-b border-slate-200/80">
+                    <div className="md:col-span-5 flex flex-col justify-between gap-2.5">
+                      <div>
+                        <p className="text-[9px] font-extrabold tracking-wider text-slate-900 mb-1">
+                          PAYMENT INSTRUCTIONS
+                        </p>
+                        <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 font-['Hind_Siliguri',sans-serif]">
+                          <p className="text-[11.5px] font-bold text-slate-900 pb-1 border-b border-slate-200/80 leading-snug">
                             {paymentGuide.title}
                           </p>
-                          <ol className="space-y-2 text-[11px] text-slate-700 leading-relaxed">
+                          <ol className="mt-1.5 space-y-0.5 text-[10.5px] text-slate-700 leading-snug">
                             {paymentGuide.steps.map((step) => (
-                              <li key={step.serial} className="flex items-start gap-2">
-                                <span className="font-bold text-[#059669] shrink-0 w-4">
+                              <li key={step.serial} className="flex items-baseline gap-1.5">
+                                <span className="font-bold text-[#059669] shrink-0 w-3.5">
                                   {step.serial}
                                 </span>
                                 <span className="font-medium">{step.text}</span>
                               </li>
                             ))}
                           </ol>
+                          <p className="text-[10.5px] font-bold text-[#047857] pt-1.5 mt-1.5 border-t border-slate-200/80 leading-snug">
+                            {paymentGuide.helpline}
+                          </p>
                         </div>
-                        <p className="text-[11px] font-bold text-[#047857] pt-2.5 mt-2 border-t border-slate-200/80">
-                          {paymentGuide.helpline}
+                      </div>
+
+                      {/* Organized Special Notice ("বিশেষ দ্রষ্টব্য:") */}
+                      <div className="flex-1 rounded-lg bg-[#F0FDF4] border border-[#BBF7D0] px-3 py-2 font-['Hind_Siliguri',sans-serif]">
+                        <p className="text-[11px] font-bold text-[#065F46] pb-1 border-b border-emerald-200/70 leading-snug">
+                          {specialNotes.title}
+                        </p>
+                        <ul className="mt-1.5 space-y-1 text-[10.5px] text-slate-800 leading-snug">
+                          {specialNotes.notes.map((note, idx) => (
+                            <li key={idx} className="flex items-baseline gap-1.5">
+                              <span className="font-bold text-[#059669] shrink-0">{note.serial}</span>
+                              <span className="font-medium">{note.text}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Bottom-Left Official Approval Seal ("APPROVED" / "SpeedNet Rupsha") — Right side blank */}
+                  <div className="pt-1.5 flex items-center justify-start">
+                    <div className="inline-flex flex-col rounded-lg border-2 border-[#047857] bg-[#F0FDF4] p-0.5 shadow-2xs">
+                      <div className="rounded-md border border-[#10B981] px-5 py-1.5 text-center">
+                        <p className="text-[11px] font-black tracking-[0.14em] text-[#047857] leading-none">
+                          APPROVED
+                        </p>
+                        <div className="my-1 border-t border-[#A7F3D0]" />
+                        <p className="text-[10px] font-extrabold text-[#064E3B] leading-none">
+                          {BRAND_NAME}
                         </p>
                       </div>
                     </div>
                   </div>
 
-                  {/* Signature & Footer */}
-                  <div className="pt-3 space-y-2">
-                    <div className="flex items-end justify-between gap-4 text-[9.5px] font-bold text-slate-700">
-                      <div className="w-40 border-t border-slate-300 pt-1">
-                        Received By: {receipt.receivedBy}
-                      </div>
-                      <div className="w-36 border-t border-slate-300 pt-1 text-right">
-                        Authorized Signature
-                      </div>
-                    </div>
-                    <p className="text-center text-[9.5px] text-slate-400">
-                      Thank you for staying connected with {BRAND_NAME}. This is a computer-generated receipt.
-                    </p>
-                  </div>
+                  <p className="text-center text-[9.5px] text-slate-400 pt-0.5">
+                    Thank you for staying connected with {BRAND_NAME}. This is a computer-generated receipt.
+                  </p>
                 </div>
               </div>
             )}
