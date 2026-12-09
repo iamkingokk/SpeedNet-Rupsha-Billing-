@@ -13,7 +13,13 @@ import {
   X,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import type { Customer, PonArea, PonGroup } from '../types/portal';
+import type {
+  Customer,
+  MikrotikSession,
+  PonArea,
+  PonGroup,
+  VsolOnuRecord,
+} from '../types/portal';
 import {
   buildCustomerReminderMessage,
   formatLongDate,
@@ -33,12 +39,15 @@ import {
   summarizePonGroups,
   type PonSelection,
 } from '../utils/pon';
+import { CustomerTelemetryInline } from './CustomerTelemetryInline';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
 interface PonViewProps {
   pons: PonGroup[];
   areas: PonArea[];
   customers: Customer[];
+  mikrotikSessions?: MikrotikSession[];
+  oltOnus?: VsolOnuRecord[];
   referenceDate: string;
   loading?: boolean;
   onCreatePon: (payload: { name: string; description?: string }) => Promise<void>;
@@ -60,6 +69,8 @@ export function PonView({
   pons,
   areas,
   customers,
+  mikrotikSessions = [],
+  oltOnus = [],
   referenceDate,
   loading = false,
   onCreatePon,
@@ -809,6 +820,11 @@ export function PonView({
                           </span>
                         )}
                       </p>
+                      <CustomerTelemetryInline
+                        customer={c}
+                        mikrotikSessions={mikrotikSessions}
+                        oltOnus={oltOnus}
+                      />
                     </div>
                     <div className="text-right shrink-0">
                       <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white">
@@ -866,14 +882,14 @@ export function PonView({
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-200/70 dark:border-slate-800 text-xs font-bold text-slate-500 dark:text-slate-400 bg-slate-900/[0.02] dark:bg-white/[0.02]">
-                <th className="py-3.5 px-4">Cust ID</th>
-                <th className="py-3.5 px-4">Customer Name</th>
-                <th className="py-3.5 px-4">PON · Area · TJ</th>
-                <th className="py-3.5 px-4">Mobile & Package</th>
-                <th className="py-3.5 px-4 text-right">Net Bill</th>
-                <th className="py-3.5 px-4 text-right">Due / Status</th>
-                <th className="py-3.5 px-4">Exp Date</th>
-                <th className="py-3.5 px-4 text-right">Actions</th>
+                <th className="py-3.5 px-3">Cust ID</th>
+                <th className="py-3.5 px-3">Customer Name</th>
+                <th className="py-3.5 px-3">PON · Area · TJ</th>
+                <th className="py-3.5 px-3">Mobile & Package</th>
+                <th className="py-3.5 px-3 text-right">Net Bill</th>
+                <th className="py-3.5 px-3 text-right">Due / Status</th>
+                <th className="py-3.5 px-3">Exp Date</th>
+                <th className="py-3.5 px-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/80 text-sm">
@@ -898,13 +914,18 @@ export function PonView({
                       key={c.id}
                       className="hover:bg-slate-900/[0.02] dark:hover:bg-white/[0.02]"
                     >
-                      <td className="py-3.5 px-4 font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                      <td className="py-3.5 px-3 font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
                         {c.custId}
                       </td>
-                      <td className="py-3.5 px-4 font-bold text-slate-900 dark:text-white">
-                        {c.name}
+                      <td className="py-3.5 px-3 max-w-[230px]">
+                        <p className="font-bold text-slate-900 dark:text-white">{c.name}</p>
+                        <CustomerTelemetryInline
+                          customer={c}
+                          mikrotikSessions={mikrotikSessions}
+                          oltOnus={oltOnus}
+                        />
                       </td>
-                      <td className="py-3.5 px-4 text-xs whitespace-nowrap">
+                      <td className="py-3.5 px-3 text-xs whitespace-nowrap">
                         <span
                           className={`font-bold ${
                             ponName
@@ -927,18 +948,18 @@ export function PonView({
                           </span>
                         )}
                       </td>
-                      <td className="py-3.5 px-4">
-                        <p className="font-mono-num text-slate-800 dark:text-slate-200">
+                      <td className="py-3.5 px-3">
+                        <p className="font-mono-num text-xs text-slate-800 dark:text-slate-200">
                           {c.mobile}
                         </p>
                         <p className="text-xs text-slate-500 dark:text-slate-400">
                           {c.packageName}
                         </p>
                       </td>
-                      <td className="py-3.5 px-4 text-right font-mono-num font-semibold text-slate-900 dark:text-white whitespace-nowrap">
+                      <td className="py-3.5 px-3 text-right font-mono-num text-xs font-semibold text-slate-900 dark:text-white whitespace-nowrap">
                         {formatTaka(c.netBill)}
                       </td>
-                      <td className="py-3.5 px-4 text-right font-mono-num font-bold whitespace-nowrap">
+                      <td className="py-3.5 px-3 text-right font-mono-num text-xs font-bold whitespace-nowrap">
                         {due > 0 ? (
                           <span className="text-rose-600 dark:text-rose-400">
                             Due -{formatTaka(due)}
@@ -949,10 +970,10 @@ export function PonView({
                           <span className="text-rose-600 dark:text-rose-400">{effective}</span>
                         )}
                       </td>
-                      <td className="py-3.5 px-4 text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                      <td className="py-3.5 px-3 text-xs text-slate-800 dark:text-slate-200 whitespace-nowrap">
                         {formatLongDate(c.expDate)}
                       </td>
-                      <td className="py-3.5 px-4">
+                      <td className="py-3.5 px-3">
                         <div className="flex items-center justify-end gap-1.5">
                           <a
                             href={`tel:${sanitizePhoneForTel(c.mobile)}`}

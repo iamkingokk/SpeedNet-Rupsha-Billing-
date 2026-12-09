@@ -48,6 +48,17 @@ import {
   readAppsScriptTemplate,
   validateAppsScriptUrl,
 } from './sheetsStorage.js';
+import {
+  buildDemoMikrotikSessions,
+  buildDemoVsolOnus,
+  buildMikrotikPublicSnapshot,
+  buildVsolOltPublicSnapshot,
+  generateIngestToken,
+  pullMikrotikRestSessions,
+  pullVsolOltOnus,
+  validateExternalHardwareUrl,
+  verifyConstantTimeSecret,
+} from './networkApi.js';
 import type {
   Customer,
   EmployeePublic,
@@ -68,6 +79,11 @@ import {
   normalizeBdMobile,
   parseFlexibleDate,
 } from '../src/utils/billing.js';
+import {
+  normalizeMacAddress,
+  parseMikrotikSessionsPayload,
+  parseVsolOltOnuPayload,
+} from '../src/utils/network.js';
 import { createDefaultPonGroups } from '../src/utils/pon.js';
 import { inferPaymentDateFromUpload, mergeUploadedCustomers } from '../src/utils/uploadMerge.js';
 
@@ -186,6 +202,20 @@ function syncEnvAdminOverrides(database: PortalDatabase): boolean {
       };
       changed = true;
     }
+    if (typeof emp.permissions?.mikrotik !== 'boolean') {
+      emp.permissions = {
+        ...emp.permissions,
+        mikrotik: emp.role === 'Admin' || emp.role === 'Support',
+      };
+      changed = true;
+    }
+    if (typeof emp.permissions?.olt !== 'boolean') {
+      emp.permissions = {
+        ...emp.permissions,
+        olt: emp.role === 'Admin' || emp.role === 'Support',
+      };
+      changed = true;
+    }
   }
   const envMobileRaw = (process.env.ADMIN_MOBILE || '').trim();
   const envPinRaw = normalizePin(process.env.ADMIN_PIN || '');
@@ -201,6 +231,14 @@ function syncEnvAdminOverrides(database: PortalDatabase): boolean {
     }
     if (!admin.permissions.pon) {
       admin.permissions.pon = true;
+      changed = true;
+    }
+    if (!admin.permissions.mikrotik) {
+      admin.permissions.mikrotik = true;
+      changed = true;
+    }
+    if (!admin.permissions.olt) {
+      admin.permissions.olt = true;
       changed = true;
     }
     if (envMobileRaw) {
@@ -363,6 +401,10 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
       appsScriptUrl: db.appsScriptUrl,
       discordWebhook: db.discordWebhook,
       discordExpiredWebhook: db.discordExpiredWebhook,
+      mikrotikConfig: db.mikrotikConfig,
+      oltConfig: db.oltConfig,
+      mikrotikSessions: db.mikrotikSessions || [],
+      oltOnus: db.oltOnus || [],
       customers: remote.customers,
       receipts: Array.isArray(remote.receipts) ? remote.receipts : [],
       employees: remote.employees,
@@ -561,6 +603,8 @@ function sanitizePermissions(input: unknown): SectionPermissions {
     paidCustomers: Boolean(obj.paidCustomers),
     customers: Boolean(obj.customers),
     pon: Boolean(obj.pon),
+    mikrotik: Boolean(obj.mikrotik),
+    olt: Boolean(obj.olt),
     dataUpload: Boolean(obj.dataUpload),
     appsScript: Boolean(obj.appsScript),
     discord: Boolean(obj.discord),
@@ -971,11 +1015,19 @@ export function createApiApp(): express.Express {
       emp.permissions.paidCustomers ||
       emp.permissions.customers ||
       emp.permissions.pon ||
+      emp.permissions.mikrotik ||
+      emp.permissions.olt ||
       emp.permissions.dataUpload ||
       emp.permissions.discord;
     const canSeeReceipts =
       emp.permissions.dashboard || emp.permissions.accounts || emp.permissions.paidCustomers;
     const canSeePon = canSeeCustomers || emp.permissions.pon;
+    const canSeeTelemetry =
+      emp.permissions.dashboard ||
+      emp.permissions.customers ||
+      emp.permissions.pon ||
+      emp.permissions.mikrotik ||
+      emp.permissions.olt;
 
     res.json({
       customers: canSeeCustomers ? db.customers : [],
@@ -985,6 +1037,8 @@ export function createApiApp(): express.Express {
         : [toPublicEmployee(emp)],
       pons: canSeePon ? db.pons || [] : [],
       areas: canSeePon ? db.areas || [] : [],
+      mikrotikSessions: canSeeTelemetry ? db.mikrotikSessions || [] : [],
+      oltOnus: canSeeTelemetry ? db.oltOnus || [] : [],
       referenceDate: getLocalISODate(),
     });
   });
@@ -1710,6 +1764,9 @@ export function createApiApp(): express.Express {
         rawPonId && (db.pons || []).some((p) => p.id === rawPonId) ? rawPonId : undefined;
       const area = String(req.body?.area ?? '').trim().slice(0, 80);
       const tjNumber = String(req.body?.tjNumber ?? '').trim().slice(0, 40);
+      const pppoeUsername = String(req.body?.pppoeUsername ?? '').trim().slice(0, 80);
+      const rawOnuMac = String(req.body?.onuMac ?? '').trim().slice(0, 40);
+      const onuMac = rawOnuMac ? normalizeMacAddress(rawOnuMac) : '';
 
       if (!custId || !name || mobile.length < 10) {
         res.status(400).json({ error: 'Cust ID, Name, and valid Mobile number are required.' });
@@ -1743,6 +1800,8 @@ export function createApiApp(): express.Express {
         ...(validPonId ? { ponId: validPonId } : {}),
         area,
         ...(tjNumber ? { tjNumber } : {}),
+        ...(pppoeUsername ? { pppoeUsername } : {}),
+        ...(onuMac ? { onuMac } : {}),
         ...(lastPaymentDate ? { lastPaymentDate } : {}),
         ...(newConnectionUntil ? { newConnectionUntil } : {}),
         updatedAt: new Date().toISOString(),
@@ -1779,6 +1838,15 @@ export function createApiApp(): express.Express {
       const area = String(req.body?.area ?? target.area ?? '').trim().slice(0, 80);
       const hasTjField = req.body?.tjNumber !== undefined;
       const tjNumber = hasTjField ? String(req.body.tjNumber ?? '').trim().slice(0, 40) : target.tjNumber || '';
+      const hasPppoeField = req.body?.pppoeUsername !== undefined;
+      const pppoeUsername = hasPppoeField
+        ? String(req.body.pppoeUsername ?? '').trim().slice(0, 80)
+        : target.pppoeUsername || '';
+      const hasOnuMacField = req.body?.onuMac !== undefined;
+      const rawOnuMac = hasOnuMacField
+        ? String(req.body.onuMac ?? '').trim().slice(0, 40)
+        : target.onuMac || '';
+      const onuMac = rawOnuMac ? normalizeMacAddress(rawOnuMac) : '';
 
       if (!custId || !name || mobile.length < 10) {
         res.status(400).json({ error: 'Cust ID, Name, and valid Mobile number are required.' });
@@ -1816,6 +1884,16 @@ export function createApiApp(): express.Express {
         target.tjNumber = tjNumber;
       } else if (hasTjField) {
         delete target.tjNumber;
+      }
+      if (pppoeUsername) {
+        target.pppoeUsername = pppoeUsername;
+      } else if (hasPppoeField) {
+        delete target.pppoeUsername;
+      }
+      if (onuMac) {
+        target.onuMac = onuMac;
+      } else if (hasOnuMacField) {
+        delete target.onuMac;
       }
       target.status = nextStatus;
 
@@ -2383,6 +2461,486 @@ export function createApiApp(): express.Express {
       res.json({ ok: true });
     }
   );
+
+  // ============================================================================
+  // MikroTik RouterOS API & LAN Push Telemetry
+  // ============================================================================
+  app.get('/api/mikrotik/status', requireAuth, requirePermission('mikrotik'), (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(buildMikrotikPublicSnapshot(db.mikrotikConfig, db.mikrotikSessions || []));
+  });
+
+  app.post(
+    '/api/mikrotik/config',
+    requireAuth,
+    requirePermission('mikrotik'),
+    async (req, res) => {
+      const mode: 'rest' | 'push' = req.body?.mode === 'push' ? 'push' : 'rest';
+      const apiUrl = String(req.body?.apiUrl ?? '').trim().slice(0, 500);
+      const username = String(req.body?.username ?? '').trim().slice(0, 80);
+      const newPassword =
+        req.body?.password !== undefined ? String(req.body.password).slice(0, 120) : undefined;
+      const routerName = String(req.body?.routerName ?? 'SpeedNet Core MikroTik')
+        .trim()
+        .slice(0, 80);
+      const autoSyncEnabled = Boolean(req.body?.autoSyncEnabled);
+
+      if (mode === 'rest' && apiUrl) {
+        const check = await validateExternalHardwareUrl(apiUrl);
+        if (!check.ok) {
+          res.status(400).json({ error: check.error });
+          return;
+        }
+      }
+
+      const prev = db.mikrotikConfig;
+      const ingestSecret =
+        prev?.ingestSecret || process.env.MIKROTIK_INGEST_SECRET || generateIngestToken('mk');
+      const resolvedPassword =
+        newPassword && newPassword.trim() !== '' ? newPassword : prev?.password || '';
+
+      db.mikrotikConfig = {
+        apiUrl,
+        username,
+        password: resolvedPassword,
+        routerName: routerName || 'SpeedNet Core MikroTik',
+        mode,
+        autoSyncEnabled,
+        ingestSecret,
+        lastSyncAt: prev?.lastSyncAt,
+        lastError: undefined,
+        isDemoPreview: prev?.isDemoPreview,
+      };
+      saveDatabase(db);
+
+      res.json({
+        ok: true,
+        message: 'MikroTik API কনফিগারেশন সেভ হয়েছে।',
+        snapshot: buildMikrotikPublicSnapshot(db.mikrotikConfig, db.mikrotikSessions || []),
+      });
+    }
+  );
+
+  app.delete('/api/mikrotik/config', requireAuth, requirePermission('mikrotik'), (_req, res) => {
+    delete db.mikrotikConfig;
+    db.mikrotikSessions = [];
+    saveDatabase(db);
+    res.json({
+      ok: true,
+      snapshot: buildMikrotikPublicSnapshot(undefined, []),
+    });
+  });
+
+  app.post(
+    '/api/mikrotik/rotate-secret',
+    requireAuth,
+    requirePermission('mikrotik'),
+    (_req, res) => {
+      const secret = generateIngestToken('mk');
+      db.mikrotikConfig = {
+        apiUrl: db.mikrotikConfig?.apiUrl || '',
+        username: db.mikrotikConfig?.username || '',
+        password: db.mikrotikConfig?.password || '',
+        routerName: db.mikrotikConfig?.routerName || 'SpeedNet Core MikroTik',
+        mode: db.mikrotikConfig?.mode || 'push',
+        autoSyncEnabled: Boolean(db.mikrotikConfig?.autoSyncEnabled),
+        ingestSecret: secret,
+        lastSyncAt: db.mikrotikConfig?.lastSyncAt,
+        lastError: db.mikrotikConfig?.lastError,
+        isDemoPreview: db.mikrotikConfig?.isDemoPreview,
+      };
+      saveDatabase(db);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        ingestSecret: secret,
+        snapshot: buildMikrotikPublicSnapshot(db.mikrotikConfig, db.mikrotikSessions || []),
+      });
+    }
+  );
+
+  app.post('/api/mikrotik/sync', requireAuth, requirePermission('mikrotik'), async (_req, res) => {
+    const cfg = db.mikrotikConfig;
+    const apiUrl = (cfg?.apiUrl || process.env.MIKROTIK_API_URL || '').trim();
+    const username = (cfg?.username || process.env.MIKROTIK_USERNAME || '').trim();
+    const password = cfg?.password || process.env.MIKROTIK_PASSWORD || '';
+
+    if (!apiUrl) {
+      res.status(400).json({
+        error: 'প্রথমে MikroTik REST API URL সেভ করুন অথবা Push Script / Sample Preview ব্যবহার করুন।',
+      });
+      return;
+    }
+
+    const result = await pullMikrotikRestSessions({ apiUrl, username, password });
+    const nowIso = new Date().toISOString();
+    if (!result.ok) {
+      if (db.mikrotikConfig) {
+        db.mikrotikConfig.lastError = result.error;
+        saveDatabase(db);
+      }
+      res.status(502).json({
+        error: result.error,
+        snapshot: buildMikrotikPublicSnapshot(db.mikrotikConfig, db.mikrotikSessions || []),
+      });
+      return;
+    }
+
+    db.mikrotikSessions = result.sessions;
+    if (db.mikrotikConfig) {
+      db.mikrotikConfig.lastSyncAt = nowIso;
+      db.mikrotikConfig.lastError = undefined;
+      db.mikrotikConfig.isDemoPreview = false;
+    }
+    saveDatabase(db);
+
+    res.json({
+      ok: true,
+      count: result.sessions.length,
+      message: `MikroTik থেকে ${result.sessions.length}টি লাইভ PPPoE সেশন সিঙ্ক হয়েছে।`,
+      snapshot: buildMikrotikPublicSnapshot(db.mikrotikConfig, db.mikrotikSessions),
+    });
+  });
+
+  app.post(
+    '/api/mikrotik/demo-preview',
+    requireAuth,
+    requirePermission('mikrotik'),
+    (_req, res) => {
+      const sessions = buildDemoMikrotikSessions(db.customers);
+      const nowIso = new Date().toISOString();
+      db.mikrotikSessions = sessions;
+      db.mikrotikConfig = {
+        apiUrl: db.mikrotikConfig?.apiUrl || '',
+        username: db.mikrotikConfig?.username || 'api-read',
+        password: db.mikrotikConfig?.password || '',
+        routerName: db.mikrotikConfig?.routerName || 'SpeedNet Core MikroTik',
+        mode: db.mikrotikConfig?.mode || 'rest',
+        autoSyncEnabled: Boolean(db.mikrotikConfig?.autoSyncEnabled),
+        ingestSecret:
+          db.mikrotikConfig?.ingestSecret ||
+          process.env.MIKROTIK_INGEST_SECRET ||
+          generateIngestToken('mk'),
+        lastSyncAt: nowIso,
+        lastError: undefined,
+        isDemoPreview: true,
+      };
+      saveDatabase(db);
+      res.json({
+        ok: true,
+        message: `${sessions.length} জন কাস্টমারের জন্য MikroTik স্যাম্পল প্রিভিউ লোড হয়েছে।`,
+        snapshot: buildMikrotikPublicSnapshot(db.mikrotikConfig, db.mikrotikSessions),
+      });
+    }
+  );
+
+  app.delete(
+    '/api/mikrotik/sessions',
+    requireAuth,
+    requirePermission('mikrotik'),
+    (_req, res) => {
+      db.mikrotikSessions = [];
+      if (db.mikrotikConfig) {
+        db.mikrotikConfig.isDemoPreview = false;
+        db.mikrotikConfig.lastError = undefined;
+      }
+      saveDatabase(db);
+      res.json({
+        ok: true,
+        snapshot: buildMikrotikPublicSnapshot(db.mikrotikConfig, []),
+      });
+    }
+  );
+
+  // Accepts either authenticated portal user (mikrotik perm) OR MikroTik /tool fetch webhook with X-Ingest-Secret
+  app.post('/api/mikrotik/ingest', async (req: AuthedRequest, res, next) => {
+    try {
+      const providedSecret = String(
+        req.get('x-ingest-secret') ?? req.body?.secret ?? ''
+      ).trim();
+      const expectedSecret =
+        db.mikrotikConfig?.ingestSecret || process.env.MIKROTIK_INGEST_SECRET || '';
+      const secretOk = Boolean(
+        providedSecret && expectedSecret && verifyConstantTimeSecret(providedSecret, expectedSecret)
+      );
+
+      if (!secretOk) {
+        const authResult = getAuthenticatedEmployee(req);
+        if (!authResult || !authResult.employee.permissions.mikrotik) {
+          res.status(401).json({ error: 'Unauthorized MikroTik ingest token or session.' });
+          return;
+        }
+        if (authResult.viaCookie && !verifyCsrfForCookieMutation(req)) {
+          res.status(403).json({ error: 'Cross-site request rejected.' });
+          return;
+        }
+      }
+
+      const rawPayload = req.body?.sessions ?? req.body?.data ?? req.body;
+      const sessions = parseMikrotikSessionsPayload(rawPayload);
+      const nowIso = new Date().toISOString();
+
+      db.mikrotikSessions = sessions;
+      db.mikrotikConfig = {
+        apiUrl: db.mikrotikConfig?.apiUrl || '',
+        username: db.mikrotikConfig?.username || '',
+        password: db.mikrotikConfig?.password || '',
+        routerName: db.mikrotikConfig?.routerName || 'SpeedNet Core MikroTik',
+        mode: db.mikrotikConfig?.mode || 'push',
+        autoSyncEnabled: Boolean(db.mikrotikConfig?.autoSyncEnabled),
+        ingestSecret: expectedSecret || generateIngestToken('mk'),
+        lastSyncAt: nowIso,
+        lastError: undefined,
+        isDemoPreview: false,
+      };
+      saveDatabase(db);
+
+      res.json({
+        ok: true,
+        count: sessions.length,
+        message: `${sessions.length}টি MikroTik PPPoE সেশন আপডেট হয়েছে।`,
+        snapshot: buildMikrotikPublicSnapshot(db.mikrotikConfig, db.mikrotikSessions),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ============================================================================
+  // VSOL OLT Optical Telemetry API & LAN Push Ingest
+  // ============================================================================
+  app.get('/api/olt/status', requireAuth, requirePermission('olt'), (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(buildVsolOltPublicSnapshot(db.oltConfig, db.oltOnus || []));
+  });
+
+  app.post('/api/olt/config', requireAuth, requirePermission('olt'), async (req, res) => {
+    const mode: 'api' | 'push' = req.body?.mode === 'push' ? 'push' : 'api';
+    const apiUrl = String(req.body?.apiUrl ?? '').trim().slice(0, 500);
+    const oltModel = String(req.body?.oltModel ?? 'VSOL EPON V1600D').trim().slice(0, 80);
+    const username = String(req.body?.username ?? '').trim().slice(0, 80);
+    const newPassword =
+      req.body?.password !== undefined ? String(req.body.password).slice(0, 120) : undefined;
+    const opticalEndpointPath = String(req.body?.opticalEndpointPath ?? '/api/olt/onus')
+      .trim()
+      .slice(0, 200);
+    const autoSyncEnabled = Boolean(req.body?.autoSyncEnabled);
+
+    if (mode === 'api' && apiUrl) {
+      const check = await validateExternalHardwareUrl(apiUrl);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+    }
+
+    const prev = db.oltConfig;
+    const ingestSecret =
+      prev?.ingestSecret || process.env.VSOL_OLT_INGEST_SECRET || generateIngestToken('olt');
+    const resolvedPassword =
+      newPassword && newPassword.trim() !== '' ? newPassword : prev?.password || '';
+
+    db.oltConfig = {
+      apiUrl,
+      oltModel: oltModel || 'VSOL EPON V1600D',
+      username,
+      password: resolvedPassword,
+      opticalEndpointPath: opticalEndpointPath || '/api/olt/onus',
+      mode,
+      autoSyncEnabled,
+      ingestSecret,
+      lastSyncAt: prev?.lastSyncAt,
+      lastError: undefined,
+      isDemoPreview: prev?.isDemoPreview,
+    };
+    saveDatabase(db);
+
+    res.json({
+      ok: true,
+      message: 'VSOL OLT API কনফিগারেশন সেভ হয়েছে।',
+      snapshot: buildVsolOltPublicSnapshot(db.oltConfig, db.oltOnus || []),
+    });
+  });
+
+  app.delete('/api/olt/config', requireAuth, requirePermission('olt'), (_req, res) => {
+    delete db.oltConfig;
+    db.oltOnus = [];
+    saveDatabase(db);
+    res.json({
+      ok: true,
+      snapshot: buildVsolOltPublicSnapshot(undefined, []),
+    });
+  });
+
+  app.post('/api/olt/rotate-secret', requireAuth, requirePermission('olt'), (_req, res) => {
+    const secret = generateIngestToken('olt');
+    db.oltConfig = {
+      apiUrl: db.oltConfig?.apiUrl || '',
+      oltModel: db.oltConfig?.oltModel || 'VSOL EPON V1600D',
+      username: db.oltConfig?.username || '',
+      password: db.oltConfig?.password || '',
+      opticalEndpointPath: db.oltConfig?.opticalEndpointPath || '/api/olt/onus',
+      mode: db.oltConfig?.mode || 'push',
+      autoSyncEnabled: Boolean(db.oltConfig?.autoSyncEnabled),
+      ingestSecret: secret,
+      lastSyncAt: db.oltConfig?.lastSyncAt,
+      lastError: db.oltConfig?.lastError,
+      isDemoPreview: db.oltConfig?.isDemoPreview,
+    };
+    saveDatabase(db);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      ingestSecret: secret,
+      snapshot: buildVsolOltPublicSnapshot(db.oltConfig, db.oltOnus || []),
+    });
+  });
+
+  app.post('/api/olt/sync', requireAuth, requirePermission('olt'), async (_req, res) => {
+    const cfg = db.oltConfig;
+    const apiUrl = (cfg?.apiUrl || process.env.VSOL_OLT_API_URL || '').trim();
+    const opticalEndpointPath = cfg?.opticalEndpointPath || '/api/olt/onus';
+    const username = (cfg?.username || process.env.VSOL_OLT_USERNAME || '').trim();
+    const password = cfg?.password || process.env.VSOL_OLT_PASSWORD || '';
+
+    if (!apiUrl) {
+      res.status(400).json({
+        error: 'প্রথমে VSOL OLT API URL সেভ করুন অথবা Collector Push / Sample Preview ব্যবহার করুন।',
+      });
+      return;
+    }
+
+    const result = await pullVsolOltOnus({
+      apiUrl,
+      opticalEndpointPath,
+      username,
+      password,
+    });
+    const nowIso = new Date().toISOString();
+
+    if (!result.ok) {
+      if (db.oltConfig) {
+        db.oltConfig.lastError = result.error;
+        saveDatabase(db);
+      }
+      res.status(502).json({
+        error: result.error,
+        snapshot: buildVsolOltPublicSnapshot(db.oltConfig, db.oltOnus || []),
+      });
+      return;
+    }
+
+    db.oltOnus = result.onus;
+    if (db.oltConfig) {
+      db.oltConfig.lastSyncAt = nowIso;
+      db.oltConfig.lastError = undefined;
+      db.oltConfig.isDemoPreview = false;
+    }
+    saveDatabase(db);
+
+    res.json({
+      ok: true,
+      count: result.onus.length,
+      message: `VSOL OLT থেকে ${result.onus.length}টি ONU-এর অপটিক্যাল ডাটা (dBm, Laser, Distance) সিঙ্ক হয়েছে।`,
+      snapshot: buildVsolOltPublicSnapshot(db.oltConfig, db.oltOnus),
+    });
+  });
+
+  app.post('/api/olt/demo-preview', requireAuth, requirePermission('olt'), (_req, res) => {
+    const onus = buildDemoVsolOnus(db.customers);
+    const nowIso = new Date().toISOString();
+    db.oltOnus = onus;
+    db.oltConfig = {
+      apiUrl: db.oltConfig?.apiUrl || '',
+      oltModel: db.oltConfig?.oltModel || 'VSOL EPON V1600D',
+      username: db.oltConfig?.username || 'admin',
+      password: db.oltConfig?.password || '',
+      opticalEndpointPath: db.oltConfig?.opticalEndpointPath || '/api/olt/onus',
+      mode: db.oltConfig?.mode || 'api',
+      autoSyncEnabled: Boolean(db.oltConfig?.autoSyncEnabled),
+      ingestSecret:
+        db.oltConfig?.ingestSecret ||
+        process.env.VSOL_OLT_INGEST_SECRET ||
+        generateIngestToken('olt'),
+      lastSyncAt: nowIso,
+      lastError: undefined,
+      isDemoPreview: true,
+    };
+    saveDatabase(db);
+    res.json({
+      ok: true,
+      message: `${onus.length}টি ONU-এর অপটিক্যাল স্যাম্পল প্রিভিউ (dBm, Laser, Distance) লোড হয়েছে।`,
+      snapshot: buildVsolOltPublicSnapshot(db.oltConfig, db.oltOnus),
+    });
+  });
+
+  app.delete('/api/olt/onus', requireAuth, requirePermission('olt'), (_req, res) => {
+    db.oltOnus = [];
+    if (db.oltConfig) {
+      db.oltConfig.isDemoPreview = false;
+      db.oltConfig.lastError = undefined;
+    }
+    saveDatabase(db);
+    res.json({
+      ok: true,
+      snapshot: buildVsolOltPublicSnapshot(db.oltConfig, []),
+    });
+  });
+
+  // Accepts either authenticated portal user (olt perm) OR LAN VSOL OLT collector with X-Ingest-Secret
+  app.post('/api/olt/ingest', async (req: AuthedRequest, res, next) => {
+    try {
+      const providedSecret = String(
+        req.get('x-ingest-secret') ?? req.body?.secret ?? ''
+      ).trim();
+      const expectedSecret =
+        db.oltConfig?.ingestSecret || process.env.VSOL_OLT_INGEST_SECRET || '';
+      const secretOk = Boolean(
+        providedSecret && expectedSecret && verifyConstantTimeSecret(providedSecret, expectedSecret)
+      );
+
+      if (!secretOk) {
+        const authResult = getAuthenticatedEmployee(req);
+        if (!authResult || !authResult.employee.permissions.olt) {
+          res.status(401).json({ error: 'Unauthorized VSOL OLT ingest token or session.' });
+          return;
+        }
+        if (authResult.viaCookie && !verifyCsrfForCookieMutation(req)) {
+          res.status(403).json({ error: 'Cross-site request rejected.' });
+          return;
+        }
+      }
+
+      const rawPayload = req.body?.onus ?? req.body?.data ?? req.body;
+      const onus = parseVsolOltOnuPayload(rawPayload);
+      const nowIso = new Date().toISOString();
+
+      db.oltOnus = onus;
+      db.oltConfig = {
+        apiUrl: db.oltConfig?.apiUrl || '',
+        oltModel: db.oltConfig?.oltModel || 'VSOL EPON V1600D',
+        username: db.oltConfig?.username || '',
+        password: db.oltConfig?.password || '',
+        opticalEndpointPath: db.oltConfig?.opticalEndpointPath || '/api/olt/onus',
+        mode: db.oltConfig?.mode || 'push',
+        autoSyncEnabled: Boolean(db.oltConfig?.autoSyncEnabled),
+        ingestSecret: expectedSecret || generateIngestToken('olt'),
+        lastSyncAt: nowIso,
+        lastError: undefined,
+        isDemoPreview: false,
+      };
+      saveDatabase(db);
+
+      res.json({
+        ok: true,
+        count: onus.length,
+        message: `${onus.length}টি VSOL OLT ONU অপটিক্যাল ডাটা আপডেট হয়েছে।`,
+        snapshot: buildVsolOltPublicSnapshot(db.oltConfig, db.oltOnus),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
 
   // Express JSON error fallback so serverless routes never return opaque blank 500 HTML
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {

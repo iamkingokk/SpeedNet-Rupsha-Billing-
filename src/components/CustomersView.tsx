@@ -8,7 +8,14 @@ import {
   X,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import type { Customer, CustomerStatus, PonArea, PonGroup } from '../types/portal';
+import type {
+  Customer,
+  CustomerStatus,
+  MikrotikSession,
+  PonArea,
+  PonGroup,
+  VsolOnuRecord,
+} from '../types/portal';
 import {
   addDaysToISO,
   buildCustomerReminderMessage,
@@ -29,12 +36,15 @@ import {
   toBengaliDigits,
 } from '../utils/billing';
 import { formatTjLabel, getAreasForPon, getCustomerLocationTagParts, resolveCustomerPonId } from '../utils/pon';
+import { CustomerTelemetryInline } from './CustomerTelemetryInline';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
 interface CustomersViewProps {
   customers: Customer[];
   pons?: PonGroup[];
   areas?: PonArea[];
+  mikrotikSessions?: MikrotikSession[];
+  oltOnus?: VsolOnuRecord[];
   referenceDate: string;
   onCreateCustomer: (payload: {
     custId: string;
@@ -48,6 +58,8 @@ interface CustomersViewProps {
     ponId?: string;
     area?: string;
     tjNumber?: string;
+    pppoeUsername?: string;
+    onuMac?: string;
     lastPaymentDate?: string;
     isNewConnection?: boolean;
   }) => Promise<void>;
@@ -65,6 +77,8 @@ interface CustomersViewProps {
       ponId?: string;
       area?: string;
       tjNumber?: string;
+      pppoeUsername?: string;
+      onuMac?: string;
       lastPaymentDate?: string;
       isNewConnection?: boolean;
     }
@@ -79,6 +93,8 @@ export function CustomersView({
   customers,
   pons = [],
   areas = [],
+  mikrotikSessions = [],
+  oltOnus = [],
   referenceDate,
   onCreateCustomer,
   onUpdateCustomer,
@@ -104,6 +120,8 @@ export function CustomersView({
   const [ponId, setPonId] = useState('');
   const [area, setArea] = useState('');
   const [tjNumber, setTjNumber] = useState('');
+  const [pppoeUsername, setPppoeUsername] = useState('');
+  const [onuMac, setOnuMac] = useState('');
   const [customAreaMode, setCustomAreaMode] = useState(false);
   const [lastPaymentDate, setLastPaymentDate] = useState('');
   const [isNewConnection, setIsNewConnection] = useState(true);
@@ -173,6 +191,8 @@ export function CustomersView({
     setPonId('');
     setArea('');
     setTjNumber('');
+    setPppoeUsername('');
+    setOnuMac('');
     setCustomAreaMode(false);
     setLastPaymentDate('');
     setIsNewConnection(true);
@@ -200,6 +220,8 @@ export function CustomersView({
     setPonId(resolvedPon);
     setArea(curArea);
     setTjNumber(c.tjNumber || '');
+    setPppoeUsername(c.pppoeUsername || '');
+    setOnuMac(c.onuMac || '');
     setCustomAreaMode(Boolean(curArea) && !matchesDefinedArea);
     setLastPaymentDate(c.lastPaymentDate || '');
     setIsNewConnection(isNewConnectionCustomer(c, referenceDate));
@@ -224,6 +246,8 @@ export function CustomersView({
         ponId: ponId.trim(),
         area: area.trim(),
         tjNumber: tjNumber.trim(),
+        pppoeUsername: pppoeUsername.trim(),
+        onuMac: onuMac.trim(),
         ...(lastPaymentDate.trim() ? { lastPaymentDate: lastPaymentDate.trim() } : {}),
         isNewConnection,
       };
@@ -373,6 +397,11 @@ export function CustomersView({
                           )}
                         </p>
                       )}
+                      <CustomerTelemetryInline
+                        customer={c}
+                        mikrotikSessions={mikrotikSessions}
+                        oltOnus={oltOnus}
+                      />
                     </div>
                     <div className="text-right shrink-0">
                       <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white whitespace-nowrap">
@@ -457,15 +486,15 @@ export function CustomersView({
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-200/70 dark:border-slate-800 text-xs font-bold text-slate-500 dark:text-slate-400 bg-slate-900/[0.02] dark:bg-white/[0.02]">
-                <th className="py-3.5 px-4">Cust ID</th>
-                <th className="py-3.5 px-4">Customer Name</th>
-                <th className="py-3.5 px-4">Mobile</th>
-                <th className="py-3.5 px-4">Package</th>
-                <th className="py-3.5 px-4 text-right">Net Bill</th>
-                <th className="py-3.5 px-4 text-right">Balance</th>
-                <th className="py-3.5 px-4">Exp Date</th>
-                <th className="py-3.5 px-4">Status</th>
-                <th className="py-3.5 px-4 text-right">Actions</th>
+                <th className="py-3.5 px-3">Cust ID</th>
+                <th className="py-3.5 px-3">Customer Name</th>
+                <th className="py-3.5 px-3">Mobile</th>
+                <th className="py-3.5 px-3">Package</th>
+                <th className="py-3.5 px-3 text-right">Net Bill</th>
+                <th className="py-3.5 px-3 text-right">Balance</th>
+                <th className="py-3.5 px-3">Exp Date</th>
+                <th className="py-3.5 px-3">Status</th>
+                <th className="py-3.5 px-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/80 text-sm">
@@ -491,10 +520,10 @@ export function CustomersView({
                       key={c.id}
                       className="hover:bg-slate-900/[0.02] dark:hover:bg-white/[0.02]"
                     >
-                      <td className="py-3.5 px-4 font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                      <td className="py-3.5 px-3 font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
                         {c.custId}
                       </td>
-                      <td className="py-3.5 px-4">
+                      <td className="py-3.5 px-3 max-w-[260px]">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <p className="font-bold text-slate-900 dark:text-white">{c.name}</p>
                           {newConnDays !== null && (
@@ -523,18 +552,23 @@ export function CustomersView({
                             )}
                           </p>
                         )}
+                        <CustomerTelemetryInline
+                          customer={c}
+                          mikrotikSessions={mikrotikSessions}
+                          oltOnus={oltOnus}
+                        />
                       </td>
-                      <td className="py-3.5 px-4 font-mono-num text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                      <td className="py-3.5 px-3 font-mono-num text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
                         {c.mobile}
                       </td>
-                      <td className="py-3.5 px-4 text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                      <td className="py-3.5 px-3 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
                         {c.packageName}
                       </td>
-                      <td className="py-3.5 px-4 text-right font-mono-num font-semibold text-slate-900 dark:text-white whitespace-nowrap">
+                      <td className="py-3.5 px-3 text-right font-mono-num text-xs font-semibold text-slate-900 dark:text-white whitespace-nowrap">
                         {formatTaka(c.netBill)}
                       </td>
                       <td
-                        className={`py-3.5 px-4 text-right font-mono-num font-bold whitespace-nowrap ${
+                        className={`py-3.5 px-3 text-right font-mono-num text-xs font-bold whitespace-nowrap ${
                           c.balance < 0
                             ? 'text-rose-600 dark:text-rose-400'
                             : paid
@@ -550,10 +584,10 @@ export function CustomersView({
                           <span>{formatTaka(c.balance)}</span>
                         )}
                       </td>
-                      <td className="py-3.5 px-4 text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                      <td className="py-3.5 px-3 text-xs text-slate-800 dark:text-slate-200 whitespace-nowrap">
                         {formatLongDate(c.expDate)}
                       </td>
-                      <td className="py-3.5 px-4 whitespace-nowrap">
+                      <td className="py-3.5 px-3 whitespace-nowrap">
                         <span
                           className={`text-xs font-bold ${
                             isExpired
@@ -576,7 +610,7 @@ export function CustomersView({
                           </p>
                         )}
                       </td>
-                      <td className="py-3.5 px-4">
+                      <td className="py-3.5 px-3">
                         <div className="flex items-center justify-end gap-1.5">
                           <a
                             href={`tel:${sanitizePhoneForTel(c.mobile)}`}
@@ -643,10 +677,10 @@ export function CustomersView({
           onClick={() => setModalOpen(false)}
         >
           <div
-            className="glass-panel w-full max-w-lg rounded-2xl overflow-hidden shadow-2xl"
+            className="glass-panel w-full max-w-lg rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[90vh]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200/80 dark:border-slate-800">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200/80 dark:border-slate-800 shrink-0">
               <h2
                 id="customer-form-title"
                 className="text-base font-extrabold text-slate-900 dark:text-white"
@@ -663,7 +697,7 @@ export function CustomersView({
               </button>
             </div>
 
-            <form onSubmit={handleSaveCustomer} className="p-5 space-y-4">
+            <form onSubmit={handleSaveCustomer} className="p-5 space-y-4 overflow-y-auto">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
                   <label
@@ -938,6 +972,40 @@ export function CustomersView({
                       </p>
                     ) : null;
                   })()}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="cust-pppoe-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    PPPoE Username (MikroTik · Optional)
+                  </label>
+                  <input
+                    id="cust-pppoe-input"
+                    type="text"
+                    value={pppoeUsername}
+                    onChange={(e) => setPppoeUsername(e.target.value)}
+                    placeholder="Defaults to Cust ID if blank"
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="cust-onumac-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    ONU MAC / SN (VSOL OLT · Optional)
+                  </label>
+                  <input
+                    id="cust-onumac-input"
+                    type="text"
+                    value={onuMac}
+                    onChange={(e) => setOnuMac(e.target.value)}
+                    placeholder="A4:2B:B0:15:01:01"
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                  />
                 </div>
               </div>
 

@@ -36,6 +36,8 @@ var CUSTOMER_HEADERS = [
   'New Connection Until',
   'PON ID',
   'TJ Number',
+  'PPPoE Username',
+  'ONU MAC',
 ];
 
 var RECEIPT_HEADERS = [
@@ -157,6 +159,8 @@ function readAllData() {
         newConnectionUntil: formatDateCell(r[13]) || undefined,
         ponId: r.length > 14 ? String(r[14] || '') || undefined : undefined,
         tjNumber: r.length > 15 ? String(r[15] || '') || undefined : undefined,
+        pppoeUsername: r.length > 16 ? String(r[16] || '') || undefined : undefined,
+        onuMac: r.length > 17 ? String(r[17] || '') || undefined : undefined,
       });
     }
   }
@@ -287,6 +291,8 @@ function writeAllData(db) {
         c.newConnectionUntil ? "'" + String(c.newConnectionUntil) : '',
         c.ponId || '',
         c.tjNumber || '',
+        c.pppoeUsername || '',
+        c.onuMac || '',
       ];
     });
     replaceSheetRows(custSheet, CUSTOMER_HEADERS, custRows);

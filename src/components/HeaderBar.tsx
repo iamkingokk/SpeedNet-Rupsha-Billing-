@@ -20,6 +20,8 @@ const SECTION_META: Record<NavSection, { title: string; mobileTitle?: string; su
   paidCustomers: { title: 'Paid Customers', subtitle: 'পেইড গ্রাহক ও ইনভয়েস' },
   customers: { title: 'Customers', subtitle: 'সকল ইন্টারনেট গ্রাহক' },
   pon: { title: 'PON & Area', mobileTitle: 'PON', subtitle: 'পন ও এরিয়া গ্রুপ ব্যবস্থাপনা' },
+  mikrotik: { title: 'MikroTik API', mobileTitle: 'MikroTik', subtitle: 'লাইভ PPPoE অনলাইন ও সেশন মনিটর' },
+  olt: { title: 'VSOL OLT API', mobileTitle: 'VSOL OLT', subtitle: 'ONU dBm · লেজার পাওয়ার · দূরত্ব (মিটার)' },
   dataUpload: { title: 'Data Upload', subtitle: '২৯ কলাম এক্সেল ও সিএসভি' },
   appsScript: { title: 'Apps Script', subtitle: 'গুগল শিট ডাটাবেজ API' },
   discord: { title: 'Discord Webhook', mobileTitle: 'Discord', subtitle: 'অটো রিমাইন্ডার ও ওয়েবহুক' },

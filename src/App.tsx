@@ -10,8 +10,10 @@ import { EmployeesView } from './components/EmployeesView';
 import { HeaderBar } from './components/HeaderBar';
 import { InvoiceModal } from './components/InvoiceModal';
 import { LoginPage } from './components/LoginPage';
+import { MikrotikView } from './components/MikrotikView';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { OltView } from './components/OltView';
 import { PaidCustomersView } from './components/PaidCustomersView';
 import { PonView } from './components/PonView';
 import { NAV_ITEMS, Sidebar } from './components/Sidebar';
@@ -20,11 +22,13 @@ import type {
   Customer,
   EmployeePublic,
   ExpiryCategory,
+  MikrotikSession,
   NavSection,
   PaymentReceipt,
   PonArea,
   PonGroup,
   UploadPreviewRow,
+  VsolOnuRecord,
 } from './types/portal';
 import { getDaysUntilExpiry, getLocalISODate } from './utils/billing';
 
@@ -47,6 +51,8 @@ export default function App() {
   const [employees, setEmployees] = useState<EmployeePublic[]>([]);
   const [pons, setPons] = useState<PonGroup[]>([]);
   const [areas, setAreas] = useState<PonArea[]>([]);
+  const [mikrotikSessions, setMikrotikSessions] = useState<MikrotikSession[]>([]);
+  const [oltOnus, setOltOnus] = useState<VsolOnuRecord[]>([]);
   const [referenceDate, setReferenceDate] = useState<string>(getLocalISODate());
   const [refreshing, setRefreshing] = useState(false);
 
@@ -91,6 +97,8 @@ export default function App() {
         setEmployees(data.employees);
         setPons(data.pons || []);
         setAreas(data.areas || []);
+        setMikrotikSessions(data.mikrotikSessions || []);
+        setOltOnus(data.oltOnus || []);
         setReferenceDate(data.referenceDate || getLocalISODate());
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to refresh portal data');
@@ -160,6 +168,8 @@ export default function App() {
       setEmployees([]);
       setPons([]);
       setAreas([]);
+      setMikrotikSessions([]);
+      setOltOnus([]);
       void loadAuthStatus();
     });
     return () => setOnUnauthorized(null);
@@ -178,6 +188,8 @@ export default function App() {
     setEmployees([]);
     setPons([]);
     setAreas([]);
+    setMikrotikSessions([]);
+    setOltOnus([]);
     try {
       if (window.location.hash) {
         window.history.replaceState(null, '', window.location.pathname + window.location.search);
@@ -419,6 +431,8 @@ export default function App() {
                   receipts={receipts}
                   pons={pons}
                   areas={areas}
+                  mikrotikSessions={mikrotikSessions}
+                  oltOnus={oltOnus}
                   referenceDate={referenceDate}
                   onOpenWhatsApp={setWhatsAppPayload}
                   onNavigateDueBucket={(bucket) => {
@@ -465,6 +479,8 @@ export default function App() {
                   customers={customers}
                   pons={pons}
                   areas={areas}
+                  mikrotikSessions={mikrotikSessions}
+                  oltOnus={oltOnus}
                   referenceDate={referenceDate}
                   onCreateCustomer={handleCreateCustomer}
                   onUpdateCustomer={handleUpdateCustomer}
@@ -478,6 +494,8 @@ export default function App() {
                   pons={pons}
                   areas={areas}
                   customers={customers}
+                  mikrotikSessions={mikrotikSessions}
+                  oltOnus={oltOnus}
                   referenceDate={referenceDate}
                   loading={refreshing}
                   onCreatePon={handleCreatePon}
@@ -489,6 +507,18 @@ export default function App() {
                   onAssignCustomers={handleAssignCustomersToPon}
                   onOpenWhatsApp={setWhatsAppPayload}
                 />
+              )}
+
+              {activeSection === 'mikrotik' && (
+                <MikrotikView
+                  customers={customers}
+                  referenceDate={referenceDate}
+                  onSessionsChange={setMikrotikSessions}
+                />
+              )}
+
+              {activeSection === 'olt' && (
+                <OltView customers={customers} onOnusChange={setOltOnus} />
               )}
 
               {activeSection === 'dataUpload' && (

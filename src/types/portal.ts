@@ -5,6 +5,8 @@ export type NavSection =
   | 'paidCustomers'
   | 'customers'
   | 'pon'
+  | 'mikrotik'
+  | 'olt'
   | 'dataUpload'
   | 'appsScript'
   | 'discord'
@@ -17,6 +19,8 @@ export interface SectionPermissions {
   paidCustomers: boolean;
   customers: boolean;
   pon: boolean;
+  mikrotik: boolean;
+  olt: boolean;
   dataUpload: boolean;
   appsScript: boolean;
   discord: boolean;
@@ -66,11 +70,86 @@ export interface Customer {
   ponId?: string;
   area?: string;
   tjNumber?: string;
+  /** Optional MikroTik PPPoE username (defaults to custId matching if blank) */
+  pppoeUsername?: string;
+  /** Optional VSOL ONU MAC address or GPON SN */
+  onuMac?: string;
   lastPaymentDate?: string;
   lastInvoiceNo?: string;
   /** ISO YYYY-MM-DD expiry of automatic 30-day "নিউ কানেকশন" tag */
   newConnectionUntil?: string;
   updatedAt: string;
+}
+
+export interface MikrotikSession {
+  id: string;
+  username: string;
+  online: boolean;
+  ipAddress?: string;
+  callerId?: string;
+  uptime?: string;
+  service?: string;
+  profile?: string;
+  rxBytes?: number;
+  txBytes?: number;
+  lastSeenAt?: string;
+}
+
+export interface MikrotikStatusSnapshot {
+  configured: boolean;
+  apiUrl: string;
+  username: string;
+  hasPassword: boolean;
+  routerName: string;
+  mode: 'rest' | 'push';
+  autoSyncEnabled: boolean;
+  ingestSecretPreview: string;
+  ingestEndpoint: string;
+  lastSyncAt: string | null;
+  lastError: string | null;
+  isDemoPreview?: boolean;
+  sessions: MikrotikSession[];
+}
+
+export type OnuLinkStatus = 'Online' | 'Offline' | 'LOS' | 'DyingGasp';
+
+export interface VsolOnuRecord {
+  id: string;
+  ponPort: string;
+  onuId: string;
+  onuName?: string;
+  macOrSn: string;
+  status: OnuLinkStatus;
+  /** ONU Optical Rx power (dBm) — "ONU er dB" */
+  onuRxDbm: number | null;
+  /** OLT Optical Rx / Laser power (dBm) — "Laser koto pacche" */
+  oltRxDbm: number | null;
+  /** Optional ONU Tx bias/laser power (dBm) */
+  txPowerDbm?: number | null;
+  /** Ranging distance from OLT in meters — "OLT theke koto meter dure" */
+  distanceMeters: number | null;
+  temperatureC?: number | null;
+  description?: string;
+  custId?: string;
+  pppoeUsername?: string;
+  lastUpdatedAt?: string;
+}
+
+export interface VsolOltStatusSnapshot {
+  configured: boolean;
+  apiUrl: string;
+  oltModel: string;
+  username: string;
+  hasPassword: boolean;
+  opticalEndpointPath: string;
+  mode: 'api' | 'push';
+  autoSyncEnabled: boolean;
+  ingestSecretPreview: string;
+  ingestEndpoint: string;
+  lastSyncAt: string | null;
+  lastError: string | null;
+  isDemoPreview?: boolean;
+  onus: VsolOnuRecord[];
 }
 
 export type PaymentMethod = 'Online' | 'Cash' | 'bKash' | 'Nagad' | 'Bank';
@@ -133,5 +212,7 @@ export interface PortalDataSnapshot {
   employees: EmployeePublic[];
   pons: PonGroup[];
   areas: PonArea[];
+  mikrotikSessions?: MikrotikSession[];
+  oltOnus?: VsolOnuRecord[];
   referenceDate: string;
 }

@@ -2,6 +2,7 @@ import type {
   Customer,
   EmployeePublic,
   EmployeeRole,
+  MikrotikStatusSnapshot,
   PaymentMethod,
   PaymentReceipt,
   PonArea,
@@ -9,6 +10,7 @@ import type {
   PortalDataSnapshot,
   SectionPermissions,
   UploadPreviewRow,
+  VsolOltStatusSnapshot,
 } from '../types/portal';
 
 // In-memory Bearer token fallback alongside HttpOnly Partitioned session cookie
@@ -281,6 +283,8 @@ export const api = {
     ponId?: string;
     area?: string;
     tjNumber?: string;
+    pppoeUsername?: string;
+    onuMac?: string;
     lastPaymentDate?: string;
     isNewConnection?: boolean;
   }) =>
@@ -303,6 +307,8 @@ export const api = {
       ponId?: string;
       area?: string;
       tjNumber?: string;
+      pppoeUsername?: string;
+      onuMac?: string;
       lastPaymentDate?: string;
       isNewConnection?: boolean;
     }
@@ -425,4 +431,112 @@ export const api = {
     apiFetch<{ ok: boolean }>(`/api/employees/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+
+  getMikrotikStatus: () => apiFetch<MikrotikStatusSnapshot>('/api/mikrotik/status'),
+
+  saveMikrotikConfig: (payload: {
+    apiUrl: string;
+    username: string;
+    password?: string;
+    routerName?: string;
+    mode: 'rest' | 'push';
+    autoSyncEnabled: boolean;
+  }) =>
+    apiFetch<{ ok: boolean; message: string; snapshot: MikrotikStatusSnapshot }>(
+      '/api/mikrotik/config',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  clearMikrotikConfig: () =>
+    apiFetch<{ ok: boolean; snapshot: MikrotikStatusSnapshot }>('/api/mikrotik/config', {
+      method: 'DELETE',
+    }),
+
+  rotateMikrotikSecret: () =>
+    apiFetch<{ ok: boolean; ingestSecret: string; snapshot: MikrotikStatusSnapshot }>(
+      '/api/mikrotik/rotate-secret',
+      { method: 'POST' }
+    ),
+
+  syncMikrotikNow: () =>
+    apiFetch<{ ok: boolean; count: number; message: string; snapshot: MikrotikStatusSnapshot }>(
+      '/api/mikrotik/sync',
+      { method: 'POST' }
+    ),
+
+  loadMikrotikDemoPreview: () =>
+    apiFetch<{ ok: boolean; message: string; snapshot: MikrotikStatusSnapshot }>(
+      '/api/mikrotik/demo-preview',
+      { method: 'POST' }
+    ),
+
+  clearMikrotikSessions: () =>
+    apiFetch<{ ok: boolean; snapshot: MikrotikStatusSnapshot }>('/api/mikrotik/sessions', {
+      method: 'DELETE',
+    }),
+
+  ingestMikrotikPayload: (payload: unknown) =>
+    apiFetch<{ ok: boolean; count: number; message: string; snapshot: MikrotikStatusSnapshot }>(
+      '/api/mikrotik/ingest',
+      {
+        method: 'POST',
+        body: JSON.stringify({ sessions: payload }),
+      }
+    ),
+
+  getOltStatus: () => apiFetch<VsolOltStatusSnapshot>('/api/olt/status'),
+
+  saveOltConfig: (payload: {
+    apiUrl: string;
+    oltModel?: string;
+    username: string;
+    password?: string;
+    opticalEndpointPath?: string;
+    mode: 'api' | 'push';
+    autoSyncEnabled: boolean;
+  }) =>
+    apiFetch<{ ok: boolean; message: string; snapshot: VsolOltStatusSnapshot }>('/api/olt/config', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  clearOltConfig: () =>
+    apiFetch<{ ok: boolean; snapshot: VsolOltStatusSnapshot }>('/api/olt/config', {
+      method: 'DELETE',
+    }),
+
+  rotateOltSecret: () =>
+    apiFetch<{ ok: boolean; ingestSecret: string; snapshot: VsolOltStatusSnapshot }>(
+      '/api/olt/rotate-secret',
+      { method: 'POST' }
+    ),
+
+  syncOltNow: () =>
+    apiFetch<{ ok: boolean; count: number; message: string; snapshot: VsolOltStatusSnapshot }>(
+      '/api/olt/sync',
+      { method: 'POST' }
+    ),
+
+  loadOltDemoPreview: () =>
+    apiFetch<{ ok: boolean; message: string; snapshot: VsolOltStatusSnapshot }>(
+      '/api/olt/demo-preview',
+      { method: 'POST' }
+    ),
+
+  clearOltOnus: () =>
+    apiFetch<{ ok: boolean; snapshot: VsolOltStatusSnapshot }>('/api/olt/onus', {
+      method: 'DELETE',
+    }),
+
+  ingestOltPayload: (payload: unknown) =>
+    apiFetch<{ ok: boolean; count: number; message: string; snapshot: VsolOltStatusSnapshot }>(
+      '/api/olt/ingest',
+      {
+        method: 'POST',
+        body: JSON.stringify({ onus: payload }),
+      }
+    ),
 };

@@ -15,9 +15,11 @@ import type {
   Customer,
   DashboardKpiFilter,
   ExpiryCategory,
+  MikrotikSession,
   PaymentReceipt,
   PonArea,
   PonGroup,
+  VsolOnuRecord,
 } from '../types/portal';
 import {
   buildCustomerReminderMessage,
@@ -40,6 +42,7 @@ import {
   toBengaliDigits,
 } from '../utils/billing';
 import { getCustomerLocationTagParts } from '../utils/pon';
+import { CustomerTelemetryInline } from './CustomerTelemetryInline';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
 interface DashboardViewProps {
@@ -47,6 +50,8 @@ interface DashboardViewProps {
   receipts: PaymentReceipt[];
   pons?: PonGroup[];
   areas?: PonArea[];
+  mikrotikSessions?: MikrotikSession[];
+  oltOnus?: VsolOnuRecord[];
   referenceDate: string;
   onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
   onNavigateDueBucket: (bucket: ExpiryCategory | 'all') => void;
@@ -57,6 +62,8 @@ export function DashboardView({
   receipts,
   pons = [],
   areas = [],
+  mikrotikSessions = [],
+  oltOnus = [],
   referenceDate,
   onOpenWhatsApp,
   onNavigateDueBucket,
@@ -382,6 +389,11 @@ export function DashboardView({
                           </span>
                         )}
                       </p>
+                      <CustomerTelemetryInline
+                        customer={c}
+                        mikrotikSessions={mikrotikSessions}
+                        oltOnus={oltOnus}
+                      />
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
