@@ -14,7 +14,7 @@
       "destination": "/api/index"
     },
     {
-      "source": "/((?!api/|portfolio-screenshots/|assets/|manifest\\.webmanifest$|sw\\.js$|registerSW\\.js$|workbox-.*|pwa-.*|apple-touch-icon\\.png$|icon.*\\.svg$|favicon.*).*)",
+      "source": "/((?!api/|portfolio-screenshots/|assets/|manifest\\.webmanifest$|sw\\.js$|sw-notifications\\.js$|registerSW\\.js$|workbox-.*|pwa-.*|apple-touch-icon\\.png$|icon.*\\.svg$|favicon.*).*)",
       "destination": "/index.html"
     }
   ]
