@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import type { Customer, ExpiryCategory, PonArea, PonGroup } from '../types/portal';
+import type { Customer, ExpiryCategory, PonArea, PonGroup, PonTjBox } from '../types/portal';
 import {
   buildCustomerReminderMessage,
   buildDueSummaryListMessage,
@@ -25,13 +25,18 @@ import {
   sanitizePhoneForTel,
   sortCustomersByExpiryAsc,
 } from '../utils/billing';
-import { getCustomerLocationTagParts } from '../utils/pon';
+import {
+  collectUniqueAreaOptions,
+  filterCustomersByPonAndArea,
+  getCustomerLocationTagParts,
+} from '../utils/pon';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
 interface DueAlertViewProps {
   customers: Customer[];
   pons?: PonGroup[];
   areas?: PonArea[];
+  tjBoxes?: PonTjBox[];
   referenceDate: string;
   initialBucket: ExpiryCategory | 'all';
   onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
@@ -57,6 +62,7 @@ export function DueAlertView({
   customers,
   pons = [],
   areas = [],
+  tjBoxes = [],
   referenceDate,
   initialBucket,
   onOpenWhatsApp,
@@ -65,6 +71,8 @@ export function DueAlertView({
   const [selectedTab, setSelectedTab] = useState<'all' | Exclude<ExpiryCategory, 'safe'>>(
     initialBucket === 'safe' ? 'all' : initialBucket
   );
+  const [ponFilter, setPonFilter] = useState<string>('all');
+  const [areaFilter, setAreaFilter] = useState<string>('all');
   const [bulkQueueOpen, setBulkQueueOpen] = useState(false);
   const [copiedAllBulk, setCopiedAllBulk] = useState(false);
 
@@ -78,9 +86,34 @@ export function DueAlertView({
     return sortCustomersByExpiryAsc(matched);
   }, [customers, referenceDate]);
 
+  const areaOptions = useMemo(
+    () =>
+      collectUniqueAreaOptions({
+        areas,
+        tjBoxes,
+        customers: alertCustomers,
+        pons,
+        ponId: ponFilter,
+      }),
+    [alertCustomers, areas, ponFilter, pons, tjBoxes]
+  );
+
+  const ponAndAreaAlertCustomers = useMemo(
+    () =>
+      filterCustomersByPonAndArea({
+        customers: alertCustomers,
+        pons,
+        areas,
+        tjBoxes,
+        selectedPonId: ponFilter,
+        selectedAreaName: areaFilter,
+      }),
+    [alertCustomers, areaFilter, areas, ponFilter, pons, tjBoxes]
+  );
+
   const bucketCounts = useMemo(() => {
     const counts: Record<'all' | Exclude<ExpiryCategory, 'safe'>, number> = {
-      all: alertCustomers.length,
+      all: ponAndAreaAlertCustomers.length,
       expired: 0,
       today: 0,
       '1d': 0,
@@ -89,21 +122,21 @@ export function DueAlertView({
       '4d': 0,
       '5d': 0,
     };
-    for (const c of alertCustomers) {
+    for (const c of ponAndAreaAlertCustomers) {
       const cat = getExpiryCategory(c.expDate, referenceDate);
       if (cat !== 'safe') {
         counts[cat] += 1;
       }
     }
     return counts;
-  }, [alertCustomers, referenceDate]);
+  }, [ponAndAreaAlertCustomers, referenceDate]);
 
   const filteredCustomers = useMemo(() => {
-    if (selectedTab === 'all') return alertCustomers;
-    return alertCustomers.filter(
+    if (selectedTab === 'all') return ponAndAreaAlertCustomers;
+    return ponAndAreaAlertCustomers.filter(
       (c) => getExpiryCategory(c.expDate, referenceDate) === selectedTab
     );
-  }, [alertCustomers, referenceDate, selectedTab]);
+  }, [ponAndAreaAlertCustomers, referenceDate, selectedTab]);
 
   const allDueCustomers = useMemo(
     () => customers.filter((c) => getCustomerDueAmount(c) > 0),
@@ -207,8 +240,8 @@ export function DueAlertView({
         </div>
       </section>
 
-      {/* Notification Category Tabs (Expired + Today + 1..5 Days) */}
-      <section className="glass-panel rounded-2xl p-2.5 sm:p-3">
+      {/* Notification Category Tabs + PON & Area Filter */}
+      <section className="glass-panel rounded-2xl p-2.5 sm:p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
         <div
           role="tablist"
           aria-label="Due alert expiry categories"
@@ -251,6 +284,41 @@ export function DueAlertView({
               </button>
             );
           })}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <select
+            aria-label="Filter due alerts by PON"
+            value={ponFilter}
+            onChange={(e) => {
+              setPonFilter(e.target.value);
+              setAreaFilter('all');
+            }}
+            className="glass-input rounded-xl px-2.5 py-2 text-xs font-bold shrink-0"
+          >
+            <option value="all">All PONs ({pons.length})</option>
+            {pons.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+            <option value="unassigned">Unassigned</option>
+          </select>
+
+          <select
+            aria-label="Filter due alerts by Area"
+            value={areaFilter}
+            onChange={(e) => setAreaFilter(e.target.value)}
+            className="glass-input rounded-xl px-2.5 py-2 text-xs font-bold shrink-0"
+          >
+            <option value="all">All Areas ({areaOptions.length})</option>
+            {areaOptions.map((ar) => (
+              <option key={ar} value={ar}>
+                {ar}
+              </option>
+            ))}
+            <option value="__none__">No Area Tagged</option>
+          </select>
         </div>
       </section>
 
@@ -381,7 +449,12 @@ export function DueAlertView({
                       >
                         {c.name}
                       </p>
-                      <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                      {c.pppoeUsername && (
+                        <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-0.5 truncate">
+                          {c.pppoeUsername}
+                        </p>
+                      )}
+                      <p className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
                         ID: {c.custId} · {c.mobile} · {c.packageName}
                       </p>
                       {(ponName || areaName || tjLabel) && (
@@ -510,7 +583,12 @@ export function DueAlertView({
                         >
                           {c.name}
                         </p>
-                        <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400">
+                        {c.pppoeUsername && (
+                          <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                            {c.pppoeUsername}
+                          </p>
+                        )}
+                        <p className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400">
                           ID: {c.custId}
                         </p>
                         {(ponName || areaName || tjLabel) && (

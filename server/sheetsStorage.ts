@@ -1,7 +1,10 @@
 import fs from 'fs';
 import path from 'path';
 import type { PortalDatabase } from './seedData';
+import type { OnuLinkStatus, PonTjBox, VsolOnuRecord } from '../src/types/portal';
 import { parseFlexibleDate } from '../src/utils/billing.js';
+import { normalizeMacAddress } from '../src/utils/network.js';
+import { createDefaultPonGroups, formatTjLabel } from '../src/utils/pon.js';
 
 function normalizeSheetDate(value: unknown): string {
   const raw = String(value ?? '').trim();
@@ -9,21 +12,268 @@ function normalizeSheetDate(value: unknown): string {
   return parseFlexibleDate(raw) || raw;
 }
 
-export function normalizeDatabaseDates(database: PortalDatabase): PortalDatabase {
-  return {
-    ...database,
-    customers: (database.customers || []).map((c) => ({
-      ...c,
-      expDate: normalizeSheetDate(c.expDate),
-      lastPaymentDate: c.lastPaymentDate ? normalizeSheetDate(c.lastPaymentDate) : undefined,
-      newConnectionUntil: c.newConnectionUntil ? normalizeSheetDate(c.newConnectionUntil) : undefined,
-    })),
-    receipts: (database.receipts || []).map((r) => ({
+function cleanOptionalMeters(value: unknown): number | undefined {
+  if (value === null || value === undefined || value === '') return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : undefined;
+}
+
+function cleanNullableNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function cleanOptionalDbm(value: unknown): number | undefined {
+  if (value === null || value === undefined || value === '') return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= -60 && n <= 15 ? Number(n.toFixed(2)) : undefined;
+}
+
+function cleanOnuStatus(value: unknown): OnuLinkStatus {
+  const s = String(value ?? '').trim();
+  if (s === 'Online' || s === 'Offline' || s === 'LOS' || s === 'DyingGasp') return s;
+  const low = s.toLowerCase();
+  if (low.includes('los')) return 'LOS';
+  if (low.includes('dying') || low.includes('power')) return 'DyingGasp';
+  if (low === 'offline' || low === 'down') return 'Offline';
+  return 'Online';
+}
+
+export interface DatabaseIntegrityReport {
+  healthy: boolean;
+  repairedCount: number;
+  repairs: string[];
+}
+
+/**
+ * Validates and normalizes every collection and relational link in PortalDatabase:
+ * - Normalizes ISO dates & numeric fields (no NaN or empty-string numbers)
+ * - Guarantees default PONs exist
+ * - Prunes orphaned Area/TJ ponIds and prevents cyclic/invalid parentTjId chains
+ * - Canonicalizes TJ labels & MAC addresses
+ */
+export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
+  database: PortalDatabase;
+  report: DatabaseIntegrityReport;
+} {
+  const repairs: string[] = [];
+
+  // 1. PONs
+  const rawPons = Array.isArray(database.pons) ? database.pons : [];
+  const seenPonIds = new Set<string>();
+  const pons = rawPons.filter((p) => {
+    if (!p || !p.id || !String(p.name || '').trim() || seenPonIds.has(p.id)) {
+      repairs.push('Removed invalid or duplicate PON entry');
+      return false;
+    }
+    seenPonIds.add(p.id);
+    return true;
+  });
+  const finalPons = pons.length > 0 ? pons : createDefaultPonGroups();
+  if (pons.length === 0 && rawPons.length === 0 && !Array.isArray(database.pons)) {
+    repairs.push('Initialized default PON-1..PON-4 groups');
+  }
+  const validPonIdSet = new Set(finalPons.map((p) => p.id));
+
+  // 2. Areas
+  const seenAreaIds = new Set<string>();
+  const areas = (Array.isArray(database.areas) ? database.areas : []).filter((a) => {
+    if (!a || !a.id || !String(a.name || '').trim() || seenAreaIds.has(a.id)) {
+      repairs.push('Removed invalid or duplicate Area entry');
+      return false;
+    }
+    if (!validPonIdSet.has(a.ponId)) {
+      repairs.push(`Removed orphaned Area "${a.name}" (missing PON ${a.ponId})`);
+      return false;
+    }
+    seenAreaIds.add(a.id);
+    return true;
+  });
+
+  // 3. TJ Boxes / Splitters (canonicalize & break invalid/cyclic parentTjId links)
+  const seenTjIds = new Set<string>();
+  const prelimTjs: PonTjBox[] = [];
+  for (const rawTj of Array.isArray(database.tjBoxes) ? database.tjBoxes : []) {
+    if (!rawTj || !rawTj.id || seenTjIds.has(rawTj.id)) {
+      repairs.push('Removed invalid or duplicate TJ Box entry');
+      continue;
+    }
+    const formattedName = formatTjLabel(rawTj.name);
+    if (!formattedName || !validPonIdSet.has(rawTj.ponId)) {
+      repairs.push(`Removed orphaned/unnamed TJ Box (${rawTj.id})`);
+      continue;
+    }
+    seenTjIds.add(rawTj.id);
+    const cleanedOltDist = cleanOptionalMeters(rawTj.oltToTjMeters);
+    const cleanedPower = cleanOptionalDbm(rawTj.measuredPowerDbm);
+    const cleanedArea = String(rawTj.area || '').trim();
+    const cleanedRatio = String(rawTj.splitterRatio || '').trim();
+    const cleanedParent = String(rawTj.parentTjId || '').trim();
+    prelimTjs.push({
+      id: rawTj.id,
+      ponId: rawTj.ponId,
+      name: formattedName,
+      ...(cleanedArea ? { area: cleanedArea } : {}),
+      ...(cleanedParent ? { parentTjId: cleanedParent } : {}),
+      ...(cleanedRatio ? { splitterRatio: cleanedRatio } : {}),
+      ...(cleanedOltDist !== undefined ? { oltToTjMeters: cleanedOltDist } : {}),
+      ...(cleanedPower !== undefined ? { measuredPowerDbm: cleanedPower } : {}),
+      createdAt: rawTj.createdAt || new Date().toISOString(),
+    });
+  }
+
+  const tjById = new Map(prelimTjs.map((t) => [t.id, t]));
+  const tjBoxes = prelimTjs.map((tj) => {
+    if (!tj.parentTjId) return tj;
+    const parent = tjById.get(tj.parentTjId);
+    if (!parent || parent.id === tj.id || parent.ponId !== tj.ponId) {
+      repairs.push(`Cleared invalid parentTjId on ${tj.name}`);
+      const { parentTjId: _removed, ...rest } = tj;
+      return rest;
+    }
+    // Check for cycle
+    const visited = new Set<string>([tj.id]);
+    let cursor: PonTjBox | undefined = parent;
+    while (cursor) {
+      if (visited.has(cursor.id)) {
+        repairs.push(`Broke cyclic parentTjId chain on ${tj.name}`);
+        const { parentTjId: _removed, ...rest } = tj;
+        return rest;
+      }
+      visited.add(cursor.id);
+      cursor = cursor.parentTjId ? tjById.get(cursor.parentTjId) : undefined;
+    }
+    return tj;
+  });
+
+  // 4. Customers
+  const seenCustIds = new Set<string>();
+  const customers = (Array.isArray(database.customers) ? database.customers : [])
+    .filter((c) => {
+      if (!c || !c.id || seenCustIds.has(c.id)) {
+        repairs.push('Removed duplicate or malformed customer record');
+        return false;
+      }
+      seenCustIds.add(c.id);
+      return true;
+    })
+    .map((c) => {
+      const ponId = c.ponId && validPonIdSet.has(c.ponId) ? c.ponId : undefined;
+      if (c.ponId && !ponId) {
+        repairs.push(`Cleared orphaned ponId on customer ${c.custId}`);
+      }
+      const tjNumber = formatTjLabel(c.tjNumber) || undefined;
+      const oltToTjMeters = cleanOptionalMeters(c.oltToTjMeters);
+      const tjDistanceMeters = cleanOptionalMeters(c.tjDistanceMeters);
+      const onuMac = c.onuMac ? normalizeMacAddress(c.onuMac) : undefined;
+      const netBillNum = Number(c.netBill);
+      const balNum = Number(c.balance);
+      return {
+        ...c,
+        netBill: Number.isFinite(netBillNum) && netBillNum >= 0 ? Math.round(netBillNum) : 0,
+        balance: Number.isFinite(balNum) ? Math.round(balNum) : 0,
+        expDate: normalizeSheetDate(c.expDate),
+        ponId,
+        tjNumber,
+        oltToTjMeters,
+        tjDistanceMeters,
+        onuMac,
+        lastPaymentDate: c.lastPaymentDate ? normalizeSheetDate(c.lastPaymentDate) : undefined,
+        newConnectionUntil: c.newConnectionUntil
+          ? normalizeSheetDate(c.newConnectionUntil)
+          : undefined,
+      };
+    });
+
+  // 5. Receipts
+  const seenRcptIds = new Set<string>();
+  const receipts = (Array.isArray(database.receipts) ? database.receipts : [])
+    .filter((r) => {
+      if (!r || !r.id || seenRcptIds.has(r.id)) {
+        repairs.push('Removed duplicate or malformed receipt record');
+        return false;
+      }
+      seenRcptIds.add(r.id);
+      return true;
+    })
+    .map((r) => ({
       ...r,
+      amount: Number.isFinite(Number(r.amount)) ? Number(r.amount) : 0,
+      extendDays: Number.isFinite(Number(r.extendDays)) ? Number(r.extendDays) : 30,
       paymentDate: normalizeSheetDate(r.paymentDate),
       previousExpDate: normalizeSheetDate(r.previousExpDate),
       newExpDate: normalizeSheetDate(r.newExpDate),
-    })),
+    }));
+
+  // 6. OLT ONUs
+  const seenOnuIds = new Set<string>();
+  const oltOnus: VsolOnuRecord[] = [];
+  for (const rawOnu of Array.isArray(database.oltOnus) ? database.oltOnus : []) {
+    if (!rawOnu || !rawOnu.id || seenOnuIds.has(rawOnu.id)) continue;
+    seenOnuIds.add(rawOnu.id);
+    const tjNumber = formatTjLabel(rawOnu.tjNumber) || undefined;
+    const oltToTjMeters = cleanNullableNumber(rawOnu.oltToTjMeters);
+    const tjDistanceMeters = cleanNullableNumber(rawOnu.tjDistanceMeters);
+    const distanceMeters = cleanNullableNumber(rawOnu.distanceMeters);
+    oltOnus.push({
+      ...rawOnu,
+      ponPort: String(rawOnu.ponPort || 'EPON0/1').trim(),
+      onuId: String(rawOnu.onuId || '1').trim(),
+      macOrSn: rawOnu.macOrSn ? normalizeMacAddress(rawOnu.macOrSn) : rawOnu.id,
+      status: cleanOnuStatus(rawOnu.status),
+      onuRxDbm: cleanNullableNumber(rawOnu.onuRxDbm),
+      oltRxDbm: cleanNullableNumber(rawOnu.oltRxDbm),
+      txPowerDbm:
+        rawOnu.txPowerDbm !== undefined ? cleanNullableNumber(rawOnu.txPowerDbm) : undefined,
+      distanceMeters: distanceMeters !== null ? Math.round(distanceMeters) : null,
+      ...(tjNumber ? { tjNumber } : { tjNumber: undefined }),
+      ...(oltToTjMeters !== null ? { oltToTjMeters: Math.round(oltToTjMeters) } : {}),
+      ...(tjDistanceMeters !== null ? { tjDistanceMeters: Math.round(tjDistanceMeters) } : {}),
+    });
+  }
+
+  const normalizedDb: PortalDatabase = {
+    ...database,
+    customers,
+    receipts,
+    employees: Array.isArray(database.employees) ? database.employees : [],
+    pons: finalPons,
+    areas,
+    tjBoxes,
+    oltOnus,
+    mikrotikSessions: Array.isArray(database.mikrotikSessions) ? database.mikrotikSessions : [],
+  };
+
+  return {
+    database: normalizedDb,
+    report: {
+      healthy: repairs.length === 0,
+      repairedCount: repairs.length,
+      repairs,
+    },
+  };
+}
+
+export function normalizeDatabaseDates(database: PortalDatabase): PortalDatabase {
+  return sanitizeAndNormalizeDatabase(database).database;
+}
+
+/**
+ * Strips local-only secret configs (API passwords, webhook tokens, ingest secrets, appsScriptUrl)
+ * for safe Google Sheets sync or downloadable JSON database backups.
+ */
+export function buildSanitizedPortableDatabase(database: PortalDatabase): PortalDatabase {
+  const { database: normalized } = sanitizeAndNormalizeDatabase(database);
+  return {
+    adminClaimed: Boolean(normalized.adminClaimed),
+    customers: normalized.customers,
+    receipts: normalized.receipts,
+    employees: normalized.employees,
+    pons: normalized.pons || [],
+    areas: normalized.areas || [],
+    tjBoxes: normalized.tjBoxes || [],
+    oltOnus: normalized.oltOnus || [],
   };
 }
 
@@ -228,15 +478,8 @@ export async function pushDatabaseToSheets(
     return { ok: false, error: 'Google Apps Script URL is not configured.' };
   }
 
-  // Strip local-only appsScriptUrl before pushing to spreadsheet payload
-  const sanitizedDb: PortalDatabase = {
-    adminClaimed: Boolean(database.adminClaimed),
-    customers: database.customers,
-    receipts: database.receipts,
-    employees: database.employees,
-    pons: Array.isArray(database.pons) ? database.pons : [],
-    areas: Array.isArray(database.areas) ? database.areas : [],
-  };
+  // Strip local-only secret configs before pushing to spreadsheet payload (includes all 8 tabs' data)
+  const sanitizedDb = buildSanitizedPortableDatabase(database);
 
   try {
     const res = await postAppsScriptJson<{

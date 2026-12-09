@@ -2,6 +2,7 @@ import {
   Check,
   Edit3,
   FolderPlus,
+  GitBranch,
   MapPin,
   MessageCircle,
   Network,
@@ -18,6 +19,7 @@ import type {
   MikrotikSession,
   PonArea,
   PonGroup,
+  PonTjBox,
   VsolOnuRecord,
 } from '../types/portal';
 import {
@@ -30,13 +32,18 @@ import {
   isCustomerPaid,
   sanitizePhoneForTel,
 } from '../utils/billing';
+import { buildOltDashboardSummary, formatDbm, formatDistanceMeters } from '../utils/network';
 import {
+  collectUniqueAreaOptions,
+  collectUniqueTjOptions,
   filterCustomersByPonAndArea,
   formatTjLabel,
   getAreasForPon,
   getCustomerLocationTagParts,
+  getTjsForPon,
   resolveCustomerPonId,
   summarizePonGroups,
+  summarizePonTjs,
   type PonSelection,
 } from '../utils/pon';
 import { CustomerTelemetryInline } from './CustomerTelemetryInline';
@@ -45,6 +52,7 @@ import type { WhatsAppModalPayload } from './WhatsAppModal';
 interface PonViewProps {
   pons: PonGroup[];
   areas: PonArea[];
+  tjBoxes?: PonTjBox[];
   customers: Customer[];
   mikrotikSessions?: MikrotikSession[];
   oltOnus?: VsolOnuRecord[];
@@ -56,11 +64,36 @@ interface PonViewProps {
   onCreateArea: (payload: { ponId: string; name: string }) => Promise<void>;
   onUpdateArea: (id: string, payload: { ponId: string; name: string }) => Promise<void>;
   onDeleteArea: (id: string) => Promise<void>;
+  onCreateTjBox?: (payload: {
+    ponId: string;
+    name: string;
+    area?: string;
+    parentTjId?: string;
+    splitterRatio?: string;
+    oltToTjMeters?: number;
+    measuredPowerDbm?: number;
+  }) => Promise<void>;
+  onUpdateTjBox?: (
+    id: string,
+    payload: {
+      ponId: string;
+      name: string;
+      area?: string;
+      parentTjId?: string | null;
+      splitterRatio?: string | null;
+      oltToTjMeters?: number | null;
+      measuredPowerDbm?: number | null;
+    }
+  ) => Promise<void>;
+  onDeleteTjBox?: (id: string) => Promise<void>;
+  onOpenDiagram?: () => void;
   onAssignCustomers: (payload: {
     customerIds: string[];
     ponId: string;
     area?: string;
     tjNumber?: string;
+    oltToTjMeters?: number;
+    tjDistanceMeters?: number;
   }) => Promise<void>;
   onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
 }
@@ -68,6 +101,7 @@ interface PonViewProps {
 export function PonView({
   pons,
   areas,
+  tjBoxes = [],
   customers,
   mikrotikSessions = [],
   oltOnus = [],
@@ -79,16 +113,22 @@ export function PonView({
   onCreateArea,
   onUpdateArea,
   onDeleteArea,
+  onCreateTjBox,
+  onUpdateTjBox,
+  onDeleteTjBox,
+  onOpenDiagram,
   onAssignCustomers,
   onOpenWhatsApp,
 }: PonViewProps) {
   const [selectedPonId, setSelectedPonId] = useState<PonSelection>('all');
+  const [selectedTjLabel, setSelectedTjLabel] = useState<string>('all');
   const [selectedAreaName, setSelectedAreaName] = useState<string>('all');
   const [search, setSearch] = useState('');
 
   // Confirm deletes
   const [confirmDeletePonId, setConfirmDeletePonId] = useState<string | null>(null);
   const [confirmDeleteAreaId, setConfirmDeleteAreaId] = useState<string | null>(null);
+  const [confirmDeleteTjId, setConfirmDeleteTjId] = useState<string | null>(null);
 
   // Create/Edit PON Modal
   const [ponModalOpen, setPonModalOpen] = useState(false);
@@ -97,6 +137,16 @@ export function PonView({
   const [ponDesc, setPonDesc] = useState('');
   const [ponSaving, setPonSaving] = useState(false);
   const [ponError, setPonError] = useState<string | null>(null);
+
+  // Create/Edit TJ inside PON Modal
+  const [tjModalOpen, setTjModalOpen] = useState(false);
+  const [editingTj, setEditingTj] = useState<PonTjBox | null>(null);
+  const [tjPonId, setTjPonId] = useState('');
+  const [tjName, setTjName] = useState('');
+  const [tjArea, setTjArea] = useState('');
+  const [tjMeasuredPower, setTjMeasuredPower] = useState('');
+  const [tjSaving, setTjSaving] = useState(false);
+  const [tjError, setTjError] = useState<string | null>(null);
 
   // Create/Edit Area Modal
   const [areaModalOpen, setAreaModalOpen] = useState(false);
@@ -111,6 +161,9 @@ export function PonView({
   const [assignPonId, setAssignPonId] = useState('');
   const [assignAreaName, setAssignAreaName] = useState('');
   const [assignTjNumber, setAssignTjNumber] = useState('');
+  const [assignCustomTjMode, setAssignCustomTjMode] = useState(false);
+  const [assignOltToTj, setAssignOltToTj] = useState('');
+  const [assignTjDistance, setAssignTjDistance] = useState('');
   const [assignClearTj, setAssignClearTj] = useState(false);
   const [assignCustomAreaMode, setAssignCustomAreaMode] = useState(false);
   const [assignSearch, setAssignSearch] = useState('');
@@ -153,22 +206,154 @@ export function PonView({
     }));
   }, [activePonSummary, effectivePonId, overview.ponSummaries]);
 
+  const oltSummary = useMemo(
+    () =>
+      buildOltDashboardSummary({
+        onus: oltOnus,
+        mikrotikSessions,
+        customers,
+        pons,
+        areas,
+        tjBoxes,
+        referenceDate,
+      }),
+    [areas, customers, mikrotikSessions, oltOnus, pons, referenceDate, tjBoxes]
+  );
+
+  const tjOpticalByPonAndName = useMemo(() => {
+    const byPonAndName = new Map<string, (typeof oltSummary.tjBreakdown)[number]>();
+    const byNameOnly = new Map<string, (typeof oltSummary.tjBreakdown)[number]>();
+    for (const tb of oltSummary.tjBreakdown) {
+      const normName = tb.tjLabel.trim().toLowerCase();
+      if (tb.portalPonId) {
+        byPonAndName.set(`${tb.portalPonId}::${normName}`, tb);
+      }
+      if (!byNameOnly.has(normName)) {
+        byNameOnly.set(normName, tb);
+      }
+    }
+    return { byPonAndName, byNameOnly };
+  }, [oltSummary]);
+
+  const allTjSummaries = useMemo(
+    () =>
+      summarizePonTjs({
+        pons,
+        areas,
+        tjBoxes,
+        customers,
+        referenceDate,
+      }),
+    [areas, customers, pons, referenceDate, tjBoxes]
+  );
+
+  const visibleTjSummaries = useMemo(() => {
+    if (effectivePonId === 'unassigned') return [];
+    const base =
+      effectivePonId === 'all'
+        ? allTjSummaries
+        : allTjSummaries.filter((t) => t.ponId === effectivePonId);
+    if (selectedAreaName === 'all') return base;
+    if (selectedAreaName === '__none__') return base.filter((t) => !t.area?.trim());
+    const normArea = selectedAreaName.trim().toLowerCase();
+    return base.filter((t) => (t.area || '').trim().toLowerCase() === normArea);
+  }, [allTjSummaries, effectivePonId, selectedAreaName]);
+
+  const allAreaOptions = useMemo(
+    () =>
+      collectUniqueAreaOptions({
+        areas,
+        tjBoxes,
+        customers,
+        pons,
+        ponId: effectivePonId,
+      }),
+    [areas, customers, effectivePonId, pons, tjBoxes]
+  );
+
+  const ponTjDropdownOptions = useMemo(
+    () =>
+      collectUniqueTjOptions({
+        tjBoxes,
+        customers,
+        areas,
+        pons,
+        ponId: effectivePonId,
+      }),
+    [areas, customers, effectivePonId, pons, tjBoxes]
+  );
+
+  const tjSummariesByPonId = useMemo(() => {
+    const m = new Map<string, typeof allTjSummaries>();
+    for (const item of visibleTjSummaries) {
+      const list = m.get(item.ponId) || [];
+      list.push(item);
+      m.set(item.ponId, list);
+    }
+    return m;
+  }, [visibleTjSummaries]);
+
+  function getTjOpticalStats(ponId: string, tjName: string, fallbackPower?: number | null) {
+    const key = `${ponId}::${tjName.trim().toLowerCase()}`;
+    const stat =
+      tjOpticalByPonAndName.byPonAndName.get(key) ||
+      tjOpticalByPonAndName.byNameOnly.get(tjName.trim().toLowerCase());
+    if (stat) {
+      return {
+        dbm: stat.bestOnuRxDbm ?? stat.avgOnuRxDbm ?? fallbackPower ?? null,
+        avgDbm: stat.avgOnuRxDbm,
+        level: stat.signalHealth.level,
+        label: stat.signalHealth.label,
+        avgDist: stat.avgOltDistanceMeters,
+      };
+    }
+    if (fallbackPower !== null && fallbackPower !== undefined) {
+      return {
+        dbm: fallbackPower,
+        avgDbm: fallbackPower,
+        level:
+          fallbackPower > -8
+            ? ('high' as const)
+            : fallbackPower >= -24.9
+              ? ('good' as const)
+              : fallbackPower >= -27.9
+                ? ('weak' as const)
+                : ('critical' as const),
+        label:
+          fallbackPower >= -24.9
+            ? 'Good (Meter)'
+            : fallbackPower >= -27.9
+              ? 'Weak (Meter)'
+              : 'Critical (Meter)',
+        avgDist: null,
+      };
+    }
+    return null;
+  }
+
   const filteredCustomers = useMemo(
     () =>
       filterCustomersByPonAndArea({
         customers,
         pons,
         areas,
+        tjBoxes,
         selectedPonId: effectivePonId,
         selectedAreaName,
+        selectedTjLabel,
         searchQuery: search,
       }),
-    [areas, customers, effectivePonId, pons, search, selectedAreaName]
+    [areas, customers, effectivePonId, pons, search, selectedAreaName, selectedTjLabel, tjBoxes]
   );
 
   const assignModalAreas = useMemo(
     () => (assignPonId ? getAreasForPon(areas, assignPonId) : []),
     [areas, assignPonId]
+  );
+
+  const assignModalTjs = useMemo(
+    () => (assignPonId ? getTjsForPon(tjBoxes, assignPonId) : []),
+    [assignPonId, tjBoxes]
   );
 
   const assignCandidateCustomers = useMemo(() => {
@@ -191,6 +376,79 @@ export function PonView({
   function selectPon(id: PonSelection) {
     setSelectedPonId(id);
     setSelectedAreaName('all');
+    setSelectedTjLabel('all');
+  }
+
+  function openCreateTjModal(presetPonId?: string, presetTjName?: string) {
+    setEditingTj(null);
+    const defaultPon =
+      presetPonId ||
+      (effectivePonId !== 'all' && effectivePonId !== 'unassigned'
+        ? effectivePonId
+        : pons[0]?.id || '');
+    setTjPonId(defaultPon);
+    setTjName(presetTjName || '');
+    setTjArea(selectedAreaName !== 'all' ? selectedAreaName : '');
+    setTjMeasuredPower('');
+    setTjError(null);
+    setTjModalOpen(true);
+  }
+
+  function openEditTjModal(tj: PonTjBox) {
+    setEditingTj(tj);
+    setTjPonId(tj.ponId);
+    setTjName(tj.name);
+    setTjArea(tj.area || '');
+    setTjMeasuredPower(
+      tj.measuredPowerDbm !== undefined && tj.measuredPowerDbm !== null
+        ? String(tj.measuredPowerDbm)
+        : ''
+    );
+    setTjError(null);
+    setTjModalOpen(true);
+  }
+
+  async function handleSaveTjBox(e: React.FormEvent) {
+    e.preventDefault();
+    setTjError(null);
+    if (!tjPonId) {
+      setTjError('Please select which PON this TJ belongs to.');
+      return;
+    }
+    const formatted = formatTjLabel(tjName);
+    if (!formatted) {
+      setTjError('TJ name/number is required (e.g. TJ-01).');
+      return;
+    }
+    const parsedPower = tjMeasuredPower.trim() ? Number(tjMeasuredPower.trim()) : Number.NaN;
+    const validPower =
+      Number.isFinite(parsedPower) && parsedPower >= -60 && parsedPower <= 15
+        ? Number(parsedPower.toFixed(2))
+        : null;
+
+    setTjSaving(true);
+    try {
+      if (editingTj && onUpdateTjBox) {
+        await onUpdateTjBox(editingTj.id, {
+          ponId: tjPonId,
+          name: formatted,
+          area: tjArea.trim(),
+          measuredPowerDbm: validPower,
+        });
+      } else if (onCreateTjBox) {
+        await onCreateTjBox({
+          ponId: tjPonId,
+          name: formatted,
+          area: tjArea.trim(),
+          ...(validPower !== null ? { measuredPowerDbm: validPower } : {}),
+        });
+      }
+      setTjModalOpen(false);
+    } catch (err) {
+      setTjError(err instanceof Error ? err.message : 'Failed to save TJ Box.');
+    } finally {
+      setTjSaving(false);
+    }
   }
 
   function openCreatePonModal() {
@@ -299,7 +557,7 @@ export function PonView({
         ? customers.find((c) => c.id === presetCustomerIds[0]) || null
         : null;
     const singleResolvedPon = singleCustomer
-      ? resolveCustomerPonId(singleCustomer, pons, areas) || ''
+      ? resolveCustomerPonId(singleCustomer, pons, areas, tjBoxes) || ''
       : '';
 
     const defaultPon = singleCustomer
@@ -307,11 +565,18 @@ export function PonView({
       : effectivePonId !== 'all' && effectivePonId !== 'unassigned'
         ? effectivePonId
         : pons[0]?.id || '';
+    const ponTjs = defaultPon ? getTjsForPon(tjBoxes, defaultPon) : [];
+    const presetTj =
+      singleCustomer?.tjNumber ||
+      (selectedTjLabel !== 'all' ? selectedTjLabel : '');
+    const presetTjNorm = (formatTjLabel(presetTj) || presetTj).toLowerCase();
+    const matchedSavedTj = presetTjNorm
+      ? ponTjs.find((t) => t.name.toLowerCase() === presetTjNorm)
+      : undefined;
+
     const nextArea = singleCustomer
       ? singleCustomer.area || ''
-      : selectedAreaName !== 'all'
-        ? selectedAreaName
-        : '';
+      : matchedSavedTj?.area || (selectedAreaName !== 'all' ? selectedAreaName : '');
     const ponAreas = defaultPon ? getAreasForPon(areas, defaultPon) : [];
     const matchesKnownArea =
       !nextArea ||
@@ -319,7 +584,22 @@ export function PonView({
 
     setAssignPonId(defaultPon);
     setAssignAreaName(nextArea);
-    setAssignTjNumber(singleCustomer ? singleCustomer.tjNumber || '' : '');
+    setAssignTjNumber(matchedSavedTj ? matchedSavedTj.name : presetTj);
+    setAssignCustomTjMode(
+      Boolean(presetTj) && ponTjs.length > 0 && !matchedSavedTj
+    );
+    setAssignOltToTj(
+      singleCustomer?.oltToTjMeters !== undefined && singleCustomer?.oltToTjMeters !== null
+        ? String(singleCustomer.oltToTjMeters)
+        : matchedSavedTj?.oltToTjMeters !== undefined && matchedSavedTj?.oltToTjMeters !== null
+          ? String(matchedSavedTj.oltToTjMeters)
+          : ''
+    );
+    setAssignTjDistance(
+      singleCustomer?.tjDistanceMeters !== undefined && singleCustomer?.tjDistanceMeters !== null
+        ? String(singleCustomer.tjDistanceMeters)
+        : ''
+    );
     setAssignClearTj(false);
     setAssignCustomAreaMode(Boolean(nextArea) && ponAreas.length > 0 && !matchesKnownArea);
     setAssignSearch('');
@@ -350,6 +630,10 @@ export function PonView({
     const isSingle = assignSelectedIds.size === 1;
     const trimmedTj = assignTjNumber.trim();
     const shouldIncludeTj = isSingle || Boolean(trimmedTj) || assignClearTj;
+    const trimmedOltToTj = assignOltToTj.trim();
+    const parsedOltToTj = trimmedOltToTj ? Number(trimmedOltToTj) : Number.NaN;
+    const trimmedTjDist = assignTjDistance.trim();
+    const parsedTjDist = trimmedTjDist ? Number(trimmedTjDist) : Number.NaN;
     setAssignSaving(true);
     try {
       await onAssignCustomers({
@@ -357,6 +641,12 @@ export function PonView({
         ponId: assignPonId,
         area: assignAreaName.trim(),
         ...(shouldIncludeTj ? { tjNumber: assignClearTj ? '' : trimmedTj } : {}),
+        ...(Number.isFinite(parsedOltToTj) && parsedOltToTj >= 0
+          ? { oltToTjMeters: Math.round(parsedOltToTj) }
+          : {}),
+        ...(Number.isFinite(parsedTjDist) && parsedTjDist >= 0
+          ? { tjDistanceMeters: Math.round(parsedTjDist) }
+          : {}),
       });
       setAssignModalOpen(false);
     } catch (err) {
@@ -394,17 +684,17 @@ export function PonView({
           </div>
           <div className="min-w-0">
             <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white truncate">
-              PON & Area Groups (পন ও এরিয়া গ্রুপ)
+              PON &amp; TJ Area Division (কোন PON-এ কোন TJ)
             </h2>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-0.5">
               <span className="font-mono-num font-bold text-slate-800 dark:text-slate-200">
                 {pons.length}
               </span>{' '}
               PONs ·{' '}
-              <span className="font-mono-num font-bold text-slate-800 dark:text-slate-200">
-                {overview.totalAreasCount}
+              <span className="font-mono-num font-bold text-sky-700 dark:text-sky-400">
+                {allTjSummaries.length}
               </span>{' '}
-              Areas ·{' '}
+              TJs ·{' '}
               <span className="font-mono-num font-bold text-emerald-700 dark:text-emerald-400">
                 {overview.totalAssignedCount}
               </span>{' '}
@@ -418,6 +708,29 @@ export function PonView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onOpenDiagram && (
+            <button
+              type="button"
+              onClick={onOpenDiagram}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 px-3.5 py-2.5 text-xs sm:text-sm font-bold text-white shadow-sm whitespace-nowrap"
+            >
+              <Network className="h-4 w-4" />
+              Visual Diagram
+            </button>
+          )}
+
+          {onCreateTjBox && (
+            <button
+              type="button"
+              onClick={() => openCreateTjModal()}
+              disabled={pons.length === 0}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 px-3.5 py-2.5 text-xs sm:text-sm font-bold text-white shadow-sm whitespace-nowrap"
+            >
+              <GitBranch className="h-4 w-4" />
+              {activePonSummary ? `Add TJ to ${activePonSummary.pon.name}` : 'Add TJ Box'}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => openCreateAreaModal()}
@@ -466,7 +779,7 @@ export function PonView({
             </span>
           </div>
           <p className="text-[11px] sm:text-xs text-slate-600 dark:text-slate-300 mt-2.5 sm:mt-3 font-mono-num truncate">
-            {pons.length} PONs · {overview.totalAreasCount} Areas
+            {pons.length} PONs · {allTjSummaries.length} TJs · {overview.totalAreasCount} Areas
           </p>
         </button>
 
@@ -474,6 +787,7 @@ export function PonView({
         {overview.ponSummaries.map((summary) => {
           const { pon } = summary;
           const isSelected = effectivePonId === pon.id;
+          const ponTjList = tjSummariesByPonId.get(pon.id) || [];
           return (
             <div
               key={pon.id}
@@ -493,7 +807,7 @@ export function PonView({
                     {pon.name}
                   </p>
                   <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                    {pon.description || `${summary.areas.length} Areas`}
+                    {pon.description || `${ponTjList.length} TJs`}
                   </p>
                 </button>
 
@@ -531,13 +845,31 @@ export function PonView({
                 </div>
               </div>
 
+              {ponTjList.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-1">
+                  {ponTjList.slice(0, 3).map((t) => (
+                    <span
+                      key={t.id}
+                      className="rounded-md bg-sky-500/12 px-1.5 py-0.5 font-mono-num text-[10px] font-bold text-sky-700 dark:text-sky-300"
+                    >
+                      {t.name}
+                    </span>
+                  ))}
+                  {ponTjList.length > 3 && (
+                    <span className="rounded-md bg-slate-500/10 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                      +{ponTjList.length - 3}
+                    </span>
+                  )}
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={() => selectPon(pon.id)}
                 className="mt-2.5 sm:mt-3 pt-2 sm:pt-2.5 border-t border-slate-200/60 dark:border-slate-800/80 flex items-center justify-between gap-1.5 text-left w-full"
               >
                 <span className="text-[11px] sm:text-xs text-slate-600 dark:text-slate-300 font-mono-num truncate">
-                  {summary.customerCount} Users · {summary.areas.length} Areas
+                  {summary.customerCount} Users · {ponTjList.length} TJs
                 </span>
                 <span
                   className={`font-mono-num text-[11px] sm:text-xs font-bold whitespace-nowrap ${
@@ -585,7 +917,350 @@ export function PonView({
         </button>
       </section>
 
-      {/* Areas Management Panel */}
+      {/* TJs Inside Each PON (Primary Area / Distribution Division) */}
+      {effectivePonId !== 'unassigned' && (
+        <section className="glass-panel rounded-2xl p-4 sm:p-5 space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <GitBranch className="h-4.5 w-4.5 text-sky-600 dark:text-sky-400 shrink-0" />
+              <div className="min-w-0">
+                <h3 className="text-sm font-extrabold text-slate-900 dark:text-white truncate">
+                  {activePonSummary
+                    ? `TJs inside ${activePonSummary.pon.name} (${visibleTjSummaries.length})`
+                    : `TJs by PON · কোন PON-এ কোন TJ আছে (${allTjSummaries.length})`}
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  প্রতিটি PON-এর ভেতর আপনার TJ বক্সগুলো তৈরি ও এরিয়া ভাগ করুন — TJ ক্লিক করলে গ্রাহক ফিল্টার হবে
+                </p>
+              </div>
+            </div>
+
+            {onCreateTjBox && (
+              <button
+                type="button"
+                onClick={() =>
+                  openCreateTjModal(
+                    effectivePonId !== 'all' ? effectivePonId : undefined
+                  )
+                }
+                disabled={pons.length === 0}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 disabled:opacity-50 px-3 py-1.5 text-xs font-bold text-sky-800 dark:text-sky-300 whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {activePonSummary ? `Add TJ to ${activePonSummary.pon.name}` : 'Add TJ Box'}
+              </button>
+            )}
+          </div>
+
+            {allAreaOptions.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 mr-1">
+                  Area Filter:
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedAreaName('all')}
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                    selectedAreaName === 'all'
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-white/75 dark:bg-slate-800/75 border border-slate-200/80 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  All Areas ({allAreaOptions.length})
+                </button>
+                {allAreaOptions.map((ar) => {
+                  const active = selectedAreaName.toLowerCase() === ar.toLowerCase();
+                  return (
+                    <button
+                      key={ar}
+                      type="button"
+                      onClick={() => setSelectedAreaName(active ? 'all' : ar)}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                        active
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-white/75 dark:bg-slate-800/75 border border-slate-200/80 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-500/40'
+                      }`}
+                    >
+                      {ar}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {visibleTjSummaries.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-sky-300/80 dark:border-sky-800/70 p-5 text-center">
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
+                {activePonSummary
+                  ? `${activePonSummary.pon.name}-এর ভেতরে এখনো কোনো TJ বক্স যোগ করা হয়নি।`
+                  : 'এখনো কোনো PON-এর ভেতরে TJ বক্স যোগ করা হয়নি।'}
+              </p>
+              {onCreateTjBox && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    openCreateTjModal(
+                      effectivePonId !== 'all' ? effectivePonId : undefined
+                    )
+                  }
+                  disabled={pons.length === 0}
+                  className="mt-2.5 inline-flex items-center gap-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 px-3.5 py-2 text-xs font-bold text-white"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  {activePonSummary ? `Add First TJ to ${activePonSummary.pon.name}` : 'Add First TJ Box'}
+                </button>
+              )}
+            </div>
+          ) : effectivePonId === 'all' ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {pons.map((pon) => {
+                const ponTjs = tjSummariesByPonId.get(pon.id) || [];
+                return (
+                  <div
+                    key={pon.id}
+                    className="rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-white/55 dark:bg-slate-900/45 p-3 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => selectPon(pon.id)}
+                        className="text-xs font-extrabold text-slate-900 dark:text-white hover:text-emerald-700 dark:hover:text-emerald-300 text-left"
+                      >
+                        {pon.name}
+                        {pon.description ? (
+                          <span className="font-normal text-slate-500 dark:text-slate-400 ml-1.5">
+                            · {pon.description}
+                          </span>
+                        ) : null}
+                      </button>
+                      {onCreateTjBox && (
+                        <button
+                          type="button"
+                          onClick={() => openCreateTjModal(pon.id)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-sky-500/12 hover:bg-sky-500/20 px-2 py-1 text-[11px] font-bold text-sky-700 dark:text-sky-300 shrink-0"
+                        >
+                          <Plus className="h-3 w-3" />
+                          Add TJ
+                        </button>
+                      )}
+                    </div>
+
+                    {ponTjs.length === 0 ? (
+                      <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                        No TJs inside {pon.name} yet
+                      </p>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {ponTjs.map((t) => {
+                          const pStat = getTjOpticalStats(
+                            t.ponId,
+                            t.name,
+                            t.savedRecord?.measuredPowerDbm
+                          );
+                          return (
+                            <div
+                              key={t.id}
+                              className="inline-flex items-center rounded-lg border border-sky-500/30 bg-sky-500/[0.08] text-xs"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedPonId(pon.id);
+                                  setSelectedTjLabel(t.name);
+                                }}
+                                className="px-2.5 py-1.5 text-left flex items-center gap-1.5"
+                              >
+                                <span className="font-mono-num font-extrabold text-sky-800 dark:text-sky-200">
+                                  {t.name}
+                                </span>
+                                {t.area && (
+                                  <span className="text-[11px] text-slate-600 dark:text-slate-300">
+                                    ({t.area})
+                                  </span>
+                                )}
+                                {pStat?.dbm !== null && pStat?.dbm !== undefined && (
+                                  <span
+                                    className={`font-mono-num text-[10px] font-bold px-1.5 py-0.2 rounded ${
+                                      pStat.level === 'good'
+                                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                        : pStat.level === 'weak'
+                                          ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                          : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                    }`}
+                                  >
+                                    {formatDbm(pStat.dbm)}
+                                  </span>
+                                )}
+                                <span className="font-mono-num text-[10px] font-bold text-slate-500 dark:text-slate-400">
+                                  [{t.customerCount}]
+                                </span>
+                              </button>
+                              {t.savedRecord && onUpdateTjBox && (
+                                <button
+                                  type="button"
+                                  onClick={() => openEditTjModal(t.savedRecord!)}
+                                  aria-label={`Edit ${t.name}`}
+                                  className="px-1.5 py-1 text-slate-500 hover:text-slate-800 dark:hover:text-white"
+                                >
+                                  <Edit3 className="h-3 w-3" />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSelectedTjLabel('all')}
+                  className={`rounded-xl px-3.5 py-2 text-xs font-bold transition-colors whitespace-nowrap ${
+                    selectedTjLabel === 'all'
+                      ? 'bg-sky-600 text-white shadow-xs'
+                      : 'bg-white/75 dark:bg-slate-800/75 border border-slate-200/80 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-sky-500/40'
+                  }`}
+                >
+                  All TJs in {activePonSummary?.pon.name}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                {visibleTjSummaries.map((item) => {
+                  const isTjActive =
+                    selectedTjLabel.toLowerCase() === item.name.trim().toLowerCase();
+                  const pStat = getTjOpticalStats(
+                    item.ponId,
+                    item.name,
+                    item.savedRecord?.measuredPowerDbm
+                  );
+                  const powerBadgeClass =
+                    pStat?.level === 'good'
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                      : pStat?.level === 'weak'
+                        ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35'
+                        : pStat?.level === 'critical' || pStat?.level === 'high'
+                          ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35'
+                          : 'bg-slate-500/10 text-slate-600 dark:text-slate-400 border-slate-300/60 dark:border-slate-700';
+                  const oltDistVal = pStat?.avgDist ?? item.oltToTjMeters;
+                  return (
+                    <div
+                      key={item.id}
+                      className={`rounded-xl border p-3 transition-all flex flex-col justify-between gap-2 ${
+                        isTjActive
+                          ? 'border-sky-600 bg-sky-500/12 ring-2 ring-sky-500/70'
+                          : 'border-slate-200/80 dark:border-slate-700 bg-white/75 dark:bg-slate-900/45 hover:border-sky-500/45'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedTjLabel(isTjActive ? 'all' : item.name)}
+                          className="text-left min-w-0 flex-1 space-y-1"
+                        >
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <p className="font-mono-num text-sm font-extrabold text-sky-800 dark:text-sky-200">
+                              {item.name}
+                            </p>
+                            {pStat && pStat.dbm !== null && (
+                              <span
+                                className={`rounded-md border px-1.5 py-0.2 font-mono-num text-[10px] font-extrabold ${powerBadgeClass}`}
+                              >
+                                {formatDbm(pStat.dbm)} · {pStat.label}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
+                            {item.area || 'Area not tagged'}
+                          </p>
+                          <p className="font-mono-num text-[10.5px] font-semibold text-slate-500 dark:text-slate-400 truncate">
+                            {oltDistVal !== null
+                              ? `OLT API Dist: ${formatDistanceMeters(oltDistVal)}`
+                              : 'OLT API sync pending'}
+                          </p>
+                        </button>
+
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          {item.savedRecord && onUpdateTjBox ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditTjModal(item.savedRecord!)}
+                                aria-label={`Edit TJ ${item.name}`}
+                                className="flex h-6 w-6 items-center justify-center rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400"
+                              >
+                                <Edit3 className="h-3 w-3" />
+                              </button>
+                              {onDeleteTjBox &&
+                                (confirmDeleteTjId === item.id ? (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await onDeleteTjBox(item.savedRecord!.id);
+                                      setConfirmDeleteTjId(null);
+                                      if (isTjActive) setSelectedTjLabel('all');
+                                    }}
+                                    aria-label={`Confirm delete TJ ${item.name}`}
+                                    className="rounded-md bg-rose-600 hover:bg-rose-700 px-1.5 py-0.5 text-[10px] font-bold text-white"
+                                  >
+                                    Del
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteTjId(item.id)}
+                                    aria-label={`Delete TJ ${item.name}`}
+                                    className="flex h-6 w-6 items-center justify-center rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-500 dark:text-rose-400"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                ))}
+                            </>
+                          ) : onCreateTjBox ? (
+                            <button
+                              type="button"
+                              onClick={() => openCreateTjModal(item.ponId, item.name)}
+                              className="rounded-md bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300"
+                            >
+                              Save TJ
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setSelectedTjLabel(isTjActive ? 'all' : item.name)}
+                        className="pt-2 border-t border-slate-200/60 dark:border-slate-800/80 flex items-center justify-between text-[11px] font-mono-num"
+                      >
+                        <span className="font-semibold text-slate-600 dark:text-slate-300">
+                          {item.customerCount} Users
+                        </span>
+                        <span
+                          className={
+                            item.totalDue > 0
+                              ? 'font-bold text-rose-600 dark:text-rose-400'
+                              : 'font-bold text-emerald-700 dark:text-emerald-400'
+                          }
+                        >
+                          {item.totalDue > 0 ? `Due ${formatTaka(item.totalDue)}` : 'All Clear'}
+                        </span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Optional Areas Management Panel */}
       {effectivePonId !== 'unassigned' && (
         <section className="glass-panel rounded-2xl p-4 sm:p-5 space-y-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -593,8 +1268,8 @@ export function PonView({
               <MapPin className="h-4.5 w-4.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
               <h3 className="text-sm font-extrabold text-slate-900 dark:text-white truncate">
                 {activePonSummary
-                  ? `Areas in ${activePonSummary.pon.name} (${visibleAreas.length})`
-                  : `All Areas (${visibleAreas.length})`}
+                  ? `Optional Area Labels in ${activePonSummary.pon.name} (${visibleAreas.length})`
+                  : `Optional Area Labels (${visibleAreas.length})`}
               </h3>
             </div>
             <button
@@ -747,6 +1422,7 @@ export function PonView({
                 : effectivePonId === 'unassigned'
                   ? 'Unassigned Customers'
                   : `${activePonSummary?.pon.name || 'PON'} Customers`}
+              {selectedTjLabel !== 'all' ? ` — ${selectedTjLabel}` : ''}
               {selectedAreaName !== 'all' ? ` — ${selectedAreaName}` : ''} (
               <span className="font-mono-num">{filteredCustomers.length}</span>)
             </h3>
@@ -755,8 +1431,53 @@ export function PonView({
             </p>
           </div>
 
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-            <div className="relative">
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Filter by PON"
+              value={effectivePonId}
+              onChange={(e) => selectPon(e.target.value)}
+              className="glass-input rounded-xl px-2.5 py-2 text-xs font-bold shrink-0"
+            >
+              <option value="all">All PONs ({pons.length})</option>
+              {pons.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+              <option value="unassigned">Unassigned</option>
+            </select>
+
+            <select
+              aria-label="Filter by Area"
+              value={selectedAreaName}
+              onChange={(e) => setSelectedAreaName(e.target.value)}
+              className="glass-input rounded-xl px-2.5 py-2 text-xs font-bold shrink-0"
+            >
+              <option value="all">All Areas ({allAreaOptions.length})</option>
+              {allAreaOptions.map((ar) => (
+                <option key={ar} value={ar}>
+                  {ar}
+                </option>
+              ))}
+              <option value="__none__">No Area Tagged</option>
+            </select>
+
+            <select
+              aria-label="Filter by TJ Box"
+              value={selectedTjLabel}
+              onChange={(e) => setSelectedTjLabel(e.target.value)}
+              className="glass-input rounded-xl px-2.5 py-2 text-xs font-bold shrink-0"
+            >
+              <option value="all">All TJs ({ponTjDropdownOptions.length})</option>
+              {ponTjDropdownOptions.map((tj) => (
+                <option key={tj} value={tj}>
+                  {tj}
+                </option>
+              ))}
+              <option value="__none__">No TJ Tagged</option>
+            </select>
+
+            <div className="relative flex-1 sm:flex-initial">
               <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
               <input
                 type="search"
@@ -764,7 +1485,7 @@ export function PonView({
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search ID, Name, Mobile, Area, TJ..."
-                className="glass-input w-full sm:w-60 rounded-xl pl-9 pr-3 py-2 text-xs sm:text-sm"
+                className="glass-input w-full sm:w-52 rounded-xl pl-9 pr-3 py-2 text-xs sm:text-sm"
               />
             </div>
 
@@ -775,7 +1496,7 @@ export function PonView({
               className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 px-3.5 py-2 text-xs font-bold text-white whitespace-nowrap shrink-0"
             >
               <UserPlus className="h-3.5 w-3.5" />
-              Tag / Assign Customers
+              Tag / Assign
             </button>
           </div>
         </div>
@@ -799,7 +1520,12 @@ export function PonView({
                       <p className="font-extrabold text-sm text-slate-900 dark:text-white truncate">
                         {c.name}
                       </p>
-                      <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 truncate">
+                      {c.pppoeUsername && (
+                        <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 truncate mt-0.5">
+                          {c.pppoeUsername}
+                        </p>
+                      )}
+                      <p className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400 truncate">
                         ID: {c.custId} · {c.mobile} · {c.packageName}
                       </p>
                       <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5 truncate">
@@ -883,7 +1609,7 @@ export function PonView({
             <thead>
               <tr className="border-b border-slate-200/70 dark:border-slate-800 text-xs font-bold text-slate-500 dark:text-slate-400 bg-slate-900/[0.02] dark:bg-white/[0.02]">
                 <th className="py-3.5 px-3">Cust ID</th>
-                <th className="py-3.5 px-3">Customer Name</th>
+                <th className="py-3.5 px-3">Customer · PPPoE ID</th>
                 <th className="py-3.5 px-3">PON · Area · TJ</th>
                 <th className="py-3.5 px-3">Mobile & Package</th>
                 <th className="py-3.5 px-3 text-right">Net Bill</th>
@@ -917,8 +1643,13 @@ export function PonView({
                       <td className="py-3.5 px-3 font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
                         {c.custId}
                       </td>
-                      <td className="py-3.5 px-3 max-w-[230px]">
+                      <td className="py-3.5 px-3 max-w-[240px]">
                         <p className="font-bold text-slate-900 dark:text-white">{c.name}</p>
+                        {c.pppoeUsername && (
+                          <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-0.5 truncate">
+                            {c.pppoeUsername}
+                          </p>
+                        )}
                         <CustomerTelemetryInline
                           customer={c}
                           mikrotikSessions={mikrotikSessions}
@@ -1099,6 +1830,147 @@ export function PonView({
         </div>
       )}
 
+      {/* Create / Edit TJ Box inside PON Modal */}
+      {tjModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="tj-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4"
+          onClick={() => setTjModalOpen(false)}
+        >
+          <div
+            className="glass-panel w-full max-w-md rounded-2xl overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200/80 dark:border-slate-800">
+              <h2 id="tj-modal-title" className="text-base font-extrabold text-slate-900 dark:text-white">
+                {editingTj ? `Edit ${editingTj.name}` : 'Add TJ Box inside PON'}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setTjModalOpen(false)}
+                aria-label="Close TJ modal"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/60 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveTjBox} className="p-5 space-y-4">
+              <div>
+                <label
+                  htmlFor="tj-pon-select"
+                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Select PON (এই TJ কোন PON-এর ভেতর থাকবে)
+                </label>
+                <select
+                  id="tj-pon-select"
+                  value={tjPonId}
+                  onChange={(e) => setTjPonId(e.target.value)}
+                  required
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm"
+                >
+                  <option value="">-- Choose PON --</option>
+                  {pons.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="tj-name-input"
+                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  TJ Number / Box Name
+                </label>
+                <input
+                  id="tj-name-input"
+                  type="text"
+                  value={tjName}
+                  onChange={(e) => setTjName(e.target.value)}
+                  required
+                  placeholder="e.g. TJ-01 or 12"
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono-num"
+                />
+                {tjName.trim() && (
+                  <p className="text-[11px] font-semibold text-sky-700 dark:text-sky-400 mt-1 font-mono-num">
+                    Saved as: {formatTjLabel(tjName)}
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label
+                  htmlFor="tj-area-input"
+                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Area / Location Name (Optional)
+                </label>
+                <input
+                  id="tj-area-input"
+                  type="text"
+                  value={tjArea}
+                  onChange={(e) => setTjArea(e.target.value)}
+                  placeholder="e.g. Rupsha East, Bazar More"
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="tj-olt-power-input"
+                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Optical Power in this TJ (dBm · Optional)
+                </label>
+                <input
+                  id="tj-olt-power-input"
+                  type="number"
+                  step="0.01"
+                  min={-60}
+                  max={15}
+                  value={tjMeasuredPower}
+                  onChange={(e) => setTjMeasuredPower(e.target.value)}
+                  placeholder="e.g. -19.50 (auto-synced from OLT API)"
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono-num"
+                />
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  OLT থেকে Distance অটোমেটিক OLT API থেকে আসবে — শুধু PON, TJ ও Area সেভ করুন।
+                </p>
+              </div>
+
+              {tjError && (
+                <p role="alert" className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                  {tjError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setTjModalOpen(false)}
+                  className="rounded-xl border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm font-semibold text-slate-700 dark:text-slate-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={tjSaving}
+                  className="rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 px-5 py-2 text-sm font-bold text-white"
+                >
+                  {tjSaving ? 'Saving...' : editingTj ? 'Save TJ Box' : 'Add TJ Box'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Create / Edit Area Modal */}
       {areaModalOpen && (
         <div
@@ -1235,9 +2107,13 @@ export function PonView({
                     id="assign-pon-select"
                     value={assignPonId}
                     onChange={(e) => {
-                      setAssignPonId(e.target.value);
+                      const nextPon = e.target.value;
+                      setAssignPonId(nextPon);
                       setAssignAreaName('');
                       setAssignCustomAreaMode(false);
+                      setAssignTjNumber('');
+                      setAssignCustomTjMode(false);
+                      setAssignOltToTj('');
                     }}
                     className="glass-input w-full rounded-xl px-3 py-2 text-sm"
                   >
@@ -1307,17 +2183,63 @@ export function PonView({
                     htmlFor="assign-tj-input"
                     className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
                   >
-                    TJ Number / Box
+                    TJ Box (inside Selected PON)
                   </label>
-                  <input
-                    id="assign-tj-input"
-                    type="text"
-                    value={assignTjNumber}
-                    disabled={assignClearTj}
-                    onChange={(e) => setAssignTjNumber(e.target.value)}
-                    placeholder="e.g. TJ-12 or 12"
-                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num disabled:opacity-50"
-                  />
+                  {assignModalTjs.length > 0 && !assignCustomTjMode ? (
+                    <select
+                      id="assign-tj-input"
+                      value={assignTjNumber}
+                      disabled={assignClearTj}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val === '__custom__') {
+                          setAssignCustomTjMode(true);
+                          setAssignTjNumber('');
+                        } else {
+                          setAssignTjNumber(val);
+                          const chosen = assignModalTjs.find((t) => t.name === val);
+                          if (chosen) {
+                            if (chosen.area) setAssignAreaName(chosen.area);
+                            if (chosen.oltToTjMeters !== undefined) {
+                              setAssignOltToTj(String(chosen.oltToTjMeters));
+                            }
+                          }
+                        }
+                      }}
+                      className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num disabled:opacity-50"
+                    >
+                      <option value="">-- Select TJ in PON --</option>
+                      {assignModalTjs.map((t) => (
+                        <option key={t.id} value={t.name}>
+                          {t.name}
+                          {t.area ? ` · ${t.area}` : ''}
+                          {t.oltToTjMeters !== undefined ? ` (${t.oltToTjMeters} m)` : ''}
+                        </option>
+                      ))}
+                      <option value="__custom__">+ Type Custom TJ...</option>
+                    </select>
+                  ) : (
+                    <div className="flex gap-1.5">
+                      <input
+                        id="assign-tj-input"
+                        type="text"
+                        value={assignTjNumber}
+                        disabled={assignClearTj}
+                        onChange={(e) => setAssignTjNumber(e.target.value)}
+                        placeholder="e.g. TJ-12 or 12"
+                        className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num disabled:opacity-50"
+                      />
+                      {assignModalTjs.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setAssignCustomTjMode(false)}
+                          className="rounded-xl border border-slate-300 dark:border-slate-700 px-2.5 text-xs font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap"
+                        >
+                          List
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {assignTjNumber.trim() && !assignClearTj && (
                     <p className="text-[11px] font-semibold text-sky-700 dark:text-sky-400 mt-1 font-mono-num">
                       Tag: {formatTjLabel(assignTjNumber)}
@@ -1334,6 +2256,56 @@ export function PonView({
                       Clear existing TJ
                     </label>
                   )}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="assign-olttjdist-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    OLT → TJ (m)
+                  </label>
+                  <input
+                    id="assign-olttjdist-input"
+                    type="number"
+                    min={0}
+                    value={assignOltToTj}
+                    disabled={assignClearTj}
+                    onChange={(e) => setAssignOltToTj(e.target.value)}
+                    placeholder="e.g. 365"
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num disabled:opacity-50"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="assign-tjdist-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    TJ → User (m)
+                  </label>
+                  <input
+                    id="assign-tjdist-input"
+                    type="number"
+                    min={0}
+                    value={assignTjDistance}
+                    disabled={assignClearTj}
+                    onChange={(e) => setAssignTjDistance(e.target.value)}
+                    placeholder="e.g. 55"
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num disabled:opacity-50"
+                  />
+                  {!assignClearTj && assignOltToTj.trim() && (() => {
+                    const trunk = Number(assignOltToTj.trim());
+                    const drop = assignTjDistance.trim() ? Number(assignTjDistance.trim()) : 0;
+                    if (Number.isFinite(trunk) && Number.isFinite(drop) && trunk >= 0 && drop >= 0) {
+                      return (
+                        <p className="text-[11px] font-bold text-sky-700 dark:text-sky-300 mt-1 font-mono-num">
+                          From OLT: {Math.round(trunk + drop).toLocaleString('en-US')} m
+                        </p>
+                      );
+                    }
+                    return null;
+                  })()}
                 </div>
               </div>
 
@@ -1403,6 +2375,11 @@ export function PonView({
                                   #{c.custId}
                                 </span>
                               </p>
+                              {c.pppoeUsername && (
+                                <p className="font-mono-num text-[11px] font-bold text-emerald-700 dark:text-emerald-400 truncate">
+                                  {c.pppoeUsername}
+                                </p>
+                              )}
                               <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                                 {c.mobile} · {ponName || 'Unassigned'}
                                 {areaName ? ` · ${areaName}` : ''}

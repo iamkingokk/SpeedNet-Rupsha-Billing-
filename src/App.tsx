@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, setAuthToken, setOnUnauthorized } from './api/client';
 import { AppsScriptView } from './components/AppsScriptView';
 import { CustomersView } from './components/CustomersView';
@@ -12,7 +12,10 @@ import { InvoiceModal } from './components/InvoiceModal';
 import { LoginPage } from './components/LoginPage';
 import { MikrotikView } from './components/MikrotikView';
 import { MobileBottomNav } from './components/MobileBottomNav';
+import { NetworkDiagramView } from './components/NetworkDiagramView';
+import { NotificationCenter } from './components/NotificationCenter';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { OltDashboardView } from './components/OltDashboardView';
 import { OltView } from './components/OltView';
 import { PaidCustomersView } from './components/PaidCustomersView';
 import { PonView } from './components/PonView';
@@ -24,13 +27,22 @@ import type {
   ExpiryCategory,
   MikrotikSession,
   NavSection,
+  NetworkConnectionSummary,
   PaymentReceipt,
   PonArea,
   PonGroup,
+  PonTjBox,
   UploadPreviewRow,
   VsolOnuRecord,
 } from './types/portal';
 import { getDaysUntilExpiry, getLocalISODate } from './utils/billing';
+import {
+  DEFAULT_NETWORK_NOTIFICATION_PREFS,
+  detectNetworkTransitionEvents,
+  type NetworkNotificationEvent,
+  type NetworkNotificationPrefs,
+} from './utils/networkNotifications';
+import { playAlertChime, showOsNotification } from './utils/osNotifications';
 
 export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(() => {
@@ -51,8 +63,12 @@ export default function App() {
   const [employees, setEmployees] = useState<EmployeePublic[]>([]);
   const [pons, setPons] = useState<PonGroup[]>([]);
   const [areas, setAreas] = useState<PonArea[]>([]);
+  const [tjBoxes, setTjBoxes] = useState<PonTjBox[]>([]);
   const [mikrotikSessions, setMikrotikSessions] = useState<MikrotikSession[]>([]);
   const [oltOnus, setOltOnus] = useState<VsolOnuRecord[]>([]);
+  const [networkSummary, setNetworkSummary] = useState<NetworkConnectionSummary | undefined>(
+    undefined
+  );
   const [referenceDate, setReferenceDate] = useState<string>(getLocalISODate());
   const [refreshing, setRefreshing] = useState(false);
 
@@ -64,6 +80,148 @@ export default function App() {
   const [whatsAppPayload, setWhatsAppPayload] = useState<WhatsAppModalPayload | null>(null);
   const [activeInvoice, setActiveInvoice] = useState<PaymentReceipt | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  // Live Windows & Mobile OS Notification Preferences + Event History
+  const [notifPrefs, setNotifPrefs] = useState<NetworkNotificationPrefs>(() => {
+    try {
+      const raw = localStorage.getItem('speednet_network_notif_prefs');
+      if (raw) {
+        return { ...DEFAULT_NETWORK_NOTIFICATION_PREFS, ...JSON.parse(raw) };
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_NETWORK_NOTIFICATION_PREFS;
+  });
+  const [notifEvents, setNotifEvents] = useState<NetworkNotificationEvent[]>(() => {
+    try {
+      const raw = localStorage.getItem('speednet_network_notif_events');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed.slice(0, 60);
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+  const [unreadNotifIds, setUnreadNotifIds] = useState<string[]>([]);
+
+  const notifPrefsRef = useRef<NetworkNotificationPrefs>(notifPrefs);
+  notifPrefsRef.current = notifPrefs;
+
+  const prevTelemetryRef = useRef<{
+    initialized: boolean;
+    onus: VsolOnuRecord[];
+    sessions: MikrotikSession[];
+    seenEventIds: Set<string>;
+  }>({
+    initialized: false,
+    onus: [],
+    sessions: [],
+    seenEventIds: new Set(notifEvents.map((e) => e.id)),
+  });
+
+  const handleUpdateNotifPrefs = useCallback((next: NetworkNotificationPrefs) => {
+    setNotifPrefs(next);
+    try {
+      localStorage.setItem('speednet_network_notif_prefs', JSON.stringify(next));
+    } catch {
+      // ignore storage restrictions
+    }
+  }, []);
+
+  const persistNotifEvents = useCallback((list: NetworkNotificationEvent[]) => {
+    try {
+      localStorage.setItem('speednet_network_notif_events', JSON.stringify(list.slice(0, 60)));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const processNetworkTelemetryUpdate = useCallback(
+    (params: {
+      nextOnus: VsolOnuRecord[];
+      nextSessions: MikrotikSession[];
+      nextCustomers: Customer[];
+      serverEvents?: NetworkNotificationEvent[];
+    }) => {
+      const { nextOnus, nextSessions, nextCustomers, serverEvents = [] } = params;
+      const state = prevTelemetryRef.current;
+      const prefs = notifPrefsRef.current;
+
+      if (!state.initialized) {
+        state.initialized = true;
+        state.onus = nextOnus;
+        state.sessions = nextSessions;
+        for (const se of serverEvents) state.seenEventIds.add(se.id);
+        if (serverEvents.length > 0) {
+          setNotifEvents((prev) => {
+            const existing = new Set(prev.map((p) => p.id));
+            const merged = [...serverEvents.filter((s) => !existing.has(s.id)), ...prev].slice(
+              0,
+              60
+            );
+            persistNotifEvents(merged);
+            return merged;
+          });
+        }
+        return;
+      }
+
+      const localDetected = detectNetworkTransitionEvents({
+        prevOnus: state.onus,
+        nextOnus,
+        prevSessions: state.sessions,
+        nextSessions,
+        customers: nextCustomers,
+        prefs,
+      });
+
+      state.onus = nextOnus;
+      state.sessions = nextSessions;
+
+      const filteredServerEvents = serverEvents.filter((ev) => {
+        if (ev.type === 'connection_down' && !prefs.notifyConnectionDown) return false;
+        if (ev.type === 'connection_online' && !prefs.notifyConnectionOnline) return false;
+        if (ev.type === 'db_high' && !prefs.notifyHighDb) return false;
+        return true;
+      });
+
+      const combinedFresh: NetworkNotificationEvent[] = [];
+      for (const ev of [...localDetected, ...filteredServerEvents]) {
+        if (state.seenEventIds.has(ev.id)) continue;
+        state.seenEventIds.add(ev.id);
+        combinedFresh.push(ev);
+      }
+
+      if (combinedFresh.length === 0) return;
+
+      setNotifEvents((prev) => {
+        const nextList = [...combinedFresh, ...prev].slice(0, 60);
+        persistNotifEvents(nextList);
+        return nextList;
+      });
+      setUnreadNotifIds((prev) => [...combinedFresh.map((e) => e.id), ...prev].slice(0, 60));
+
+      if (prefs.enabled) {
+        // Dispatch native Windows & Mobile OS notifications (capped at 5 per tick to avoid flood)
+        const toDispatch = combinedFresh.slice(0, 5);
+        for (const ev of toDispatch) {
+          void showOsNotification(ev);
+        }
+        if (prefs.soundEnabled) {
+          const topSeverity = toDispatch.some((e) => e.severity === 'critical')
+            ? 'critical'
+            : toDispatch.some((e) => e.severity === 'warning')
+              ? 'warning'
+              : 'success';
+          playAlertChime(topSeverity);
+        }
+      }
+    },
+    [persistNotifEvents]
+  );
 
   // Sync Tailwind v4 .dark class on <html>
   useEffect(() => {
@@ -97,16 +255,24 @@ export default function App() {
         setEmployees(data.employees);
         setPons(data.pons || []);
         setAreas(data.areas || []);
+        setTjBoxes(data.tjBoxes || []);
         setMikrotikSessions(data.mikrotikSessions || []);
         setOltOnus(data.oltOnus || []);
+        setNetworkSummary(data.networkSummary);
         setReferenceDate(data.referenceDate || getLocalISODate());
+        processNetworkTelemetryUpdate({
+          nextOnus: data.oltOnus || [],
+          nextSessions: data.mikrotikSessions || [],
+          nextCustomers: data.customers,
+          serverEvents: data.networkEvents || [],
+        });
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to refresh portal data');
       } finally {
         setRefreshing(false);
       }
     },
-    [showToast]
+    [processNetworkTelemetryUpdate, showToast]
   );
 
   const selectSection = useCallback((sec: NavSection) => {
@@ -168,8 +334,10 @@ export default function App() {
       setEmployees([]);
       setPons([]);
       setAreas([]);
+      setTjBoxes([]);
       setMikrotikSessions([]);
       setOltOnus([]);
+      setNetworkSummary(undefined);
       void loadAuthStatus();
     });
     return () => setOnUnauthorized(null);
@@ -190,6 +358,7 @@ export default function App() {
     setAreas([]);
     setMikrotikSessions([]);
     setOltOnus([]);
+    setNetworkSummary(undefined);
     try {
       if (window.location.hash) {
         window.history.replaceState(null, '', window.location.pathname + window.location.search);
@@ -312,6 +481,7 @@ export default function App() {
       const res = await api.deletePon(id);
       setPons((prev) => prev.filter((p) => p.id !== id));
       setAreas(res.areas);
+      setTjBoxes(res.tjBoxes || []);
       setCustomers(res.customers);
       showToast('PON deleted.');
     },
@@ -349,16 +519,175 @@ export default function App() {
     [showToast]
   );
 
+  const handleCreateTjBox = useCallback(
+    async (payload: {
+      ponId: string;
+      name: string;
+      area?: string;
+      parentTjId?: string;
+      splitterRatio?: string;
+      oltToTjMeters?: number;
+      measuredPowerDbm?: number;
+    }) => {
+      const res = await api.createTjBox(payload);
+      setTjBoxes((prev) => [...prev, res.tjBox]);
+      showToast(`TJ "${res.tjBox.name}" added inside PON.`);
+    },
+    [showToast]
+  );
+
+  const handleUpdateTjBox = useCallback(
+    async (
+      id: string,
+      payload: {
+        ponId: string;
+        name: string;
+        area?: string;
+        parentTjId?: string | null;
+        splitterRatio?: string | null;
+        oltToTjMeters?: number | null;
+        measuredPowerDbm?: number | null;
+      }
+    ) => {
+      const res = await api.updateTjBox(id, payload);
+      setTjBoxes((prev) => prev.map((t) => (t.id === res.tjBox.id ? res.tjBox : t)));
+      if (res.customers) {
+        setCustomers(res.customers);
+      }
+      showToast(`TJ "${res.tjBox.name}" updated.`);
+    },
+    [showToast]
+  );
+
+  const handleDeleteTjBox = useCallback(
+    async (id: string) => {
+      const res = await api.deleteTjBox(id);
+      setTjBoxes((prev) =>
+        prev
+          .filter((t) => t.id !== id)
+          .map((t) => (t.parentTjId === id ? { ...t, parentTjId: undefined } : t))
+      );
+      setCustomers(res.customers);
+      showToast('TJ Box removed.');
+    },
+    [showToast]
+  );
+
   const handleAssignCustomersToPon = useCallback(
     async (payload: {
       customerIds: string[];
       ponId: string;
       area?: string;
       tjNumber?: string;
+      oltToTjMeters?: number;
+      tjDistanceMeters?: number;
     }) => {
       const res = await api.assignCustomersToPon(payload);
       setCustomers(res.customers);
       showToast(`Updated PON/Area/TJ tag for ${res.updatedCount} customer(s).`);
+    },
+    [showToast]
+  );
+
+  // Auto-fetch live status periodically when MikroTik/OLT API is connected or Live Notifications are ON
+  useEffect(() => {
+    if (!employee) return;
+    const hasPullApi =
+      (networkSummary?.mikrotikConfigured && networkSummary.mikrotikMode === 'rest') ||
+      (networkSummary?.oltConfigured && networkSummary.oltMode === 'api');
+    const shouldPoll =
+      Boolean(notifPrefs.enabled) ||
+      Boolean(networkSummary?.mikrotikConfigured) ||
+      Boolean(networkSummary?.oltConfigured) ||
+      activeSection === 'oltDashboard' ||
+      activeSection === 'networkDiagram';
+    if (!shouldPoll) return;
+
+    const intervalMs = notifPrefs.enabled ? 20_000 : 30_000;
+    const timer = window.setInterval(async () => {
+      try {
+        const data = await api.getPortalData(Boolean(hasPullApi));
+        setCustomers(data.customers);
+        setMikrotikSessions(data.mikrotikSessions || []);
+        setOltOnus(data.oltOnus || []);
+        setNetworkSummary(data.networkSummary);
+        processNetworkTelemetryUpdate({
+          nextOnus: data.oltOnus || [],
+          nextSessions: data.mikrotikSessions || [],
+          nextCustomers: data.customers,
+          serverEvents: data.networkEvents || [],
+        });
+      } catch {
+        // Silent background refresh
+      }
+    }, intervalMs);
+
+    return () => window.clearInterval(timer);
+  }, [
+    activeSection,
+    employee,
+    networkSummary?.mikrotikConfigured,
+    networkSummary?.mikrotikMode,
+    networkSummary?.oltConfigured,
+    networkSummary?.oltMode,
+    notifPrefs.enabled,
+    processNetworkTelemetryUpdate,
+  ]);
+
+  const handleSyncNetworkDashboard = useCallback(async () => {
+    try {
+      const res = await api.syncNetworkDashboardNow();
+      setCustomers(res.customers);
+      setMikrotikSessions(res.mikrotikSessions);
+      setOltOnus(res.oltOnus);
+      setNetworkSummary(res.networkSummary);
+      processNetworkTelemetryUpdate({
+        nextOnus: res.oltOnus,
+        nextSessions: res.mikrotikSessions,
+        nextCustomers: res.customers,
+        serverEvents: res.networkEvents || [],
+      });
+      showToast(res.message);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to sync network status.');
+    }
+  }, [processNetworkTelemetryUpdate, showToast]);
+
+  const handleLoadNetworkDemo = useCallback(async () => {
+    try {
+      const res = await api.loadNetworkDemoPreview();
+      setMikrotikSessions(res.mikrotikSessions);
+      setOltOnus(res.oltOnus);
+      setNetworkSummary(res.networkSummary);
+      showToast(res.message);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to load sample preview.');
+    }
+  }, [showToast]);
+
+  const handleUpdateOnuLocation = useCallback(
+    async (
+      onuId: string,
+      payload: {
+        customerId?: string;
+        ponId?: string;
+        ponPort?: string;
+        area?: string;
+        tjNumber?: string;
+        oltToTjMeters?: number | null;
+        tjDistanceMeters?: number | null;
+        distanceMeters?: number | null;
+      }
+    ) => {
+      try {
+        const res = await api.updateOltOnuLocation(onuId, payload);
+        setOltOnus(res.oltOnus);
+        setCustomers(res.customers);
+        showToast(res.message);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to update ONU fiber path.');
+        throw err;
+      }
     },
     [showToast]
   );
@@ -407,6 +736,35 @@ export default function App() {
           employee={employee}
           darkMode={darkMode}
           refreshing={refreshing}
+          notificationSlot={
+            <NotificationCenter
+              prefs={notifPrefs}
+              onUpdatePrefs={handleUpdateNotifPrefs}
+              events={notifEvents}
+              unreadCount={unreadNotifIds.length}
+              onMarkAllRead={() => setUnreadNotifIds([])}
+              onClearEvents={() => {
+                setNotifEvents([]);
+                setUnreadNotifIds([]);
+                persistNotifEvents([]);
+              }}
+              onAddLocalEvent={(ev) => {
+                prevTelemetryRef.current.seenEventIds.add(ev.id);
+                setNotifEvents((prev) => {
+                  const next = [ev, ...prev].slice(0, 60);
+                  persistNotifEvents(next);
+                  return next;
+                });
+              }}
+              oltOnus={oltOnus}
+              customers={customers}
+              onOpenOltDashboard={
+                employee.permissions.oltDashboard
+                  ? () => selectSection('oltDashboard')
+                  : undefined
+              }
+            />
+          }
           onToggleTheme={() => setDarkMode((d) => !d)}
           onRefresh={() => void loadPortalData(true)}
           onLogout={() => void handleLogout()}
@@ -433,6 +791,7 @@ export default function App() {
                   areas={areas}
                   mikrotikSessions={mikrotikSessions}
                   oltOnus={oltOnus}
+                  networkSummary={networkSummary}
                   referenceDate={referenceDate}
                   onOpenWhatsApp={setWhatsAppPayload}
                   onNavigateDueBucket={(bucket) => {
@@ -441,6 +800,11 @@ export default function App() {
                       setActiveSection('dueAlert');
                     }
                   }}
+                  onOpenOltDashboard={
+                    employee.permissions.oltDashboard
+                      ? () => selectSection('oltDashboard')
+                      : undefined
+                  }
                 />
               )}
 
@@ -450,6 +814,7 @@ export default function App() {
                   customers={customers}
                   pons={pons}
                   areas={areas}
+                  tjBoxes={tjBoxes}
                   referenceDate={referenceDate}
                   initialBucket={dueBucketFilter}
                   onOpenWhatsApp={setWhatsAppPayload}
@@ -467,6 +832,7 @@ export default function App() {
                   receipts={receipts}
                   pons={pons}
                   areas={areas}
+                  tjBoxes={tjBoxes}
                   referenceDate={referenceDate}
                   onRefresh={() => void loadPortalData(true)}
                   onOpenInvoice={setActiveInvoice}
@@ -479,6 +845,7 @@ export default function App() {
                   customers={customers}
                   pons={pons}
                   areas={areas}
+                  tjBoxes={tjBoxes}
                   mikrotikSessions={mikrotikSessions}
                   oltOnus={oltOnus}
                   referenceDate={referenceDate}
@@ -493,6 +860,7 @@ export default function App() {
                 <PonView
                   pons={pons}
                   areas={areas}
+                  tjBoxes={tjBoxes}
                   customers={customers}
                   mikrotikSessions={mikrotikSessions}
                   oltOnus={oltOnus}
@@ -504,21 +872,102 @@ export default function App() {
                   onCreateArea={handleCreateArea}
                   onUpdateArea={handleUpdateArea}
                   onDeleteArea={handleDeleteArea}
+                  onCreateTjBox={handleCreateTjBox}
+                  onUpdateTjBox={handleUpdateTjBox}
+                  onDeleteTjBox={handleDeleteTjBox}
+                  onOpenDiagram={
+                    employee.permissions.networkDiagram
+                      ? () => selectSection('networkDiagram')
+                      : undefined
+                  }
                   onAssignCustomers={handleAssignCustomersToPon}
+                  onOpenWhatsApp={setWhatsAppPayload}
+                />
+              )}
+
+              {activeSection === 'oltDashboard' && (
+                <OltDashboardView
+                  customers={customers}
+                  pons={pons}
+                  areas={areas}
+                  tjBoxes={tjBoxes}
+                  mikrotikSessions={mikrotikSessions}
+                  oltOnus={oltOnus}
+                  networkSummary={networkSummary}
+                  referenceDate={referenceDate}
+                  onSyncNow={handleSyncNetworkDashboard}
+                  onLoadDemoPreview={handleLoadNetworkDemo}
+                  onUpdateOnuLocation={handleUpdateOnuLocation}
+                  onOpenMikrotikApi={
+                    employee.permissions.mikrotik
+                      ? () => selectSection('mikrotik')
+                      : undefined
+                  }
+                  onOpenOltApi={
+                    employee.permissions.olt ? () => selectSection('olt') : undefined
+                  }
+                  onOpenDiagram={
+                    employee.permissions.networkDiagram
+                      ? () => selectSection('networkDiagram')
+                      : undefined
+                  }
+                  onOpenWhatsApp={setWhatsAppPayload}
+                />
+              )}
+
+              {activeSection === 'networkDiagram' && (
+                <NetworkDiagramView
+                  customers={customers}
+                  pons={pons}
+                  areas={areas}
+                  tjBoxes={tjBoxes}
+                  mikrotikSessions={mikrotikSessions}
+                  oltOnus={oltOnus}
+                  networkSummary={networkSummary}
+                  referenceDate={referenceDate}
+                  onSyncNow={handleSyncNetworkDashboard}
+                  onCreatePon={employee.permissions.pon ? handleCreatePon : undefined}
+                  onCreateTjBox={employee.permissions.pon ? handleCreateTjBox : undefined}
+                  onUpdateTjBox={employee.permissions.pon ? handleUpdateTjBox : undefined}
+                  onDeleteTjBox={employee.permissions.pon ? handleDeleteTjBox : undefined}
+                  onAssignCustomers={
+                    employee.permissions.pon ? handleAssignCustomersToPon : undefined
+                  }
+                  onUpdateOnuLocation={handleUpdateOnuLocation}
+                  onOpenOltDashboard={
+                    employee.permissions.oltDashboard
+                      ? () => selectSection('oltDashboard')
+                      : undefined
+                  }
+                  onOpenPonView={
+                    employee.permissions.pon ? () => selectSection('pon') : undefined
+                  }
                   onOpenWhatsApp={setWhatsAppPayload}
                 />
               )}
 
               {activeSection === 'mikrotik' && (
                 <MikrotikView
-                  customers={customers}
-                  referenceDate={referenceDate}
                   onSessionsChange={setMikrotikSessions}
+                  onNetworkUpdated={() => void loadPortalData(false)}
+                  onOpenOltDashboard={
+                    employee.permissions.oltDashboard
+                      ? () => selectSection('oltDashboard')
+                      : undefined
+                  }
                 />
               )}
 
               {activeSection === 'olt' && (
-                <OltView customers={customers} onOnusChange={setOltOnus} />
+                <OltView
+                  onOnusChange={setOltOnus}
+                  onNetworkUpdated={() => void loadPortalData(false)}
+                  onOpenOltDashboard={
+                    employee.permissions.oltDashboard
+                      ? () => selectSection('oltDashboard')
+                      : undefined
+                  }
+                />
               )}
 
               {activeSection === 'dataUpload' && (

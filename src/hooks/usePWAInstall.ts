@@ -32,7 +32,13 @@ export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState<boolean>(detectStandalone);
   const [isIOS] = useState<boolean>(detectIOS);
-  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [bannerDismissed, setBannerDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('speednet_pwa_banner_dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
 
   useEffect(() => {
     const mediaQuery = window.matchMedia('(display-mode: standalone)');
@@ -77,7 +83,14 @@ export function usePWAInstall() {
     isInstalled,
     isIOS,
     showFloatingBanner: Boolean(deferredPrompt) && !isInstalled && !bannerDismissed,
-    dismissFloatingBanner: () => setBannerDismissed(true),
+    dismissFloatingBanner: () => {
+      setBannerDismissed(true);
+      try {
+        localStorage.setItem('speednet_pwa_banner_dismissed', '1');
+      } catch {
+        // ignore storage restrictions
+      }
+    },
     promptInstall,
   };
 }

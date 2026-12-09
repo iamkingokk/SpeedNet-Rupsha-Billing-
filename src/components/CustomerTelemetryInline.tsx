@@ -20,12 +20,10 @@ export function CustomerTelemetryInline({
   mikrotikSessions,
   oltOnus,
 }: CustomerTelemetryInlineProps) {
-  if (mikrotikSessions.length === 0 && oltOnus.length === 0) {
-    return null;
-  }
-
   const tel = getCustomerNetworkTelemetry(customer, mikrotikSessions, oltOnus);
-  if (!tel.hasMikrotikMatch && !tel.hasOltMatch) {
+  const hasDistanceData =
+    tel.totalOltDistanceMeters !== null || tel.tjDistanceMeters !== null;
+  if (!tel.hasMikrotikMatch && !tel.hasOltMatch && !hasDistanceData) {
     return null;
   }
 
@@ -67,11 +65,35 @@ export function CustomerTelemetryInline({
           </span>
         </>
       )}
-      {tel.hasOltMatch && tel.distanceMeters !== null && (
+      {tel.totalOltDistanceMeters !== null && (
         <>
-          {' · '}
-          <span className="font-mono-num font-semibold text-sky-700 dark:text-sky-300">
-            {formatDistanceMeters(tel.distanceMeters)}
+          {tel.online !== null || tel.onuRxDbm !== null || tel.oltRxDbm !== null ? ' · ' : ''}
+          <span
+            title={`OLT থেকে এই ইউজার ${formatDistanceMeters(tel.totalOltDistanceMeters)} দূরে`}
+            className="font-mono-num font-bold text-sky-700 dark:text-sky-300"
+          >
+            {formatDistanceMeters(tel.totalOltDistanceMeters)} from OLT
+          </span>
+        </>
+      )}
+      {(tel.tjNumber || tel.oltToTjMeters !== null || tel.tjDistanceMeters !== null) && (
+        <>
+          {tel.totalOltDistanceMeters !== null ||
+          tel.online !== null ||
+          tel.onuRxDbm !== null ||
+          tel.oltRxDbm !== null
+            ? ' · '
+            : ''}
+          <span className="font-mono-num font-semibold text-indigo-700 dark:text-indigo-300">
+            {[
+              tel.tjNumber || 'TJ',
+              tel.oltToTjMeters !== null ? `OLT→TJ ${formatDistanceMeters(tel.oltToTjMeters)}` : null,
+              tel.tjDistanceMeters !== null
+                ? `+${formatDistanceMeters(tel.tjDistanceMeters)}`
+                : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
           </span>
         </>
       )}

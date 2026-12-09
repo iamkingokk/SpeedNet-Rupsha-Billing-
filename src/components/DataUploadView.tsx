@@ -42,6 +42,15 @@ export function DataUploadView({
   const [dragActive, setDragActive] = useState(false);
   const [fileName, setFileName] = useState<string | null>(null);
   const [parsed, setParsed] = useState<ParsedSpreadsheetResult | null>(null);
+  const [autoSaveOnUpload, setAutoSaveOnUpload] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('speednet_upload_autosave');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [alreadyAutoSaved, setAlreadyAutoSaved] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncResult, setSyncResult] = useState<{
     added: number;
@@ -51,6 +60,15 @@ export function DataUploadView({
     paymentsDetected: number;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  function toggleAutoSave(checked: boolean) {
+    setAutoSaveOnUpload(checked);
+    try {
+      localStorage.setItem('speednet_upload_autosave', checked ? 'true' : 'false');
+    } catch {
+      // ignore storage errors
+    }
+  }
 
   function handlePreviewPaymentDateChange(rowNumber: number, newDate: string) {
     setParsed((prev) => {
@@ -72,6 +90,7 @@ export function DataUploadView({
   async function processFile(file: File) {
     setError(null);
     setSyncResult(null);
+    setAlreadyAutoSaved(false);
     const ext = file.name.toLowerCase();
     if (!ext.endsWith('.csv') && !ext.endsWith('.xlsx') && !ext.endsWith('.xls')) {
       setError('Unsupported format. Please upload a .CSV, .XLSX, or .XLS file.');
@@ -85,8 +104,44 @@ export function DataUploadView({
       if (result.error) {
         setParsed(null);
         setError(result.error);
-      } else {
-        setParsed(result);
+        return;
+      }
+
+      setParsed(result);
+
+      if (autoSaveOnUpload) {
+        const rowsToSync = result.rows.filter((r) => r.action === 'new' || r.action === 'update');
+        const localUnchanged = result.rows.filter((r) => r.action === 'unchanged').length;
+        const localInvalid = result.rows.filter((r) => r.action === 'invalid').length;
+
+        if (rowsToSync.length === 0) {
+          setSyncResult({
+            added: 0,
+            updated: 0,
+            unchanged: localUnchanged,
+            skipped: localInvalid,
+            paymentsDetected: 0,
+          });
+          setAlreadyAutoSaved(true);
+          return;
+        }
+
+        setSyncing(true);
+        try {
+          const summary = await onSyncRows(rowsToSync);
+          setSyncResult({
+            added: summary.added,
+            updated: summary.updated,
+            unchanged: localUnchanged + (summary.unchanged || 0),
+            skipped: localInvalid + summary.skipped,
+            paymentsDetected: summary.paymentsDetected ?? 0,
+          });
+          setAlreadyAutoSaved(true);
+        } catch (syncErr) {
+          setError(syncErr instanceof Error ? syncErr.message : 'Auto-save failed. You can click Confirm & Sync manually.');
+        } finally {
+          setSyncing(false);
+        }
       }
     } catch {
       setParsed(null);
@@ -206,27 +261,42 @@ export function DataUploadView({
             </h2>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-1 max-w-4xl leading-relaxed">
               <span className="sm:hidden">
-                MikroTik / Radius CSV বা Excel আপলোড করুন। শুধু নতুন গ্রাহক ও পরিবর্তিত তথ্য সিঙ্ক হবে।
+                CSV/Excel আপলোড করলে Username অটোমেটিক PPPoE ID হিসেবে সেভ থাকবে এবং শুধু বিল/মেয়াদ আপডেট হবে।
               </span>
               <span className="hidden sm:inline">
-                MikroTik / Radius সফটওয়্যার থেকে এক্সপোর্ট করা CSV বা Excel আপলোড করুন। রো ১ (Row 1) ফাঁকা থাকে এবং রো ২ (Row 2) থেকে হেডার শুরু হয়। যেসব কাস্টমার আগে থেকেই আছে (Duplicate) এবং কোনো তথ্য পরিবর্তন হয়নি, সেগুলো নতুন করে আপলোড বা পরিবর্তন হবে না — কেবল নতুন গ্রাহক যোগ হবে এবং ব্যালেন্স, স্ট্যাটাস, প্যাকেজ, নেট বিল বা মেয়াদ বদলালে শুধুমাত্র সেই পরিবর্তিত তথ্যগুলোই আপডেট হবে।
+                MikroTik / Radius সফটওয়্যার থেকে এক্সপোর্ট করা CSV বা Excel আপলোড করুন (রো ২ থেকে হেডার)। ফাইলের{' '}
+                <strong className="text-slate-800 dark:text-slate-200">Username</strong> কলামটি অটোমেটিক গ্রাহকের{' '}
+                <strong className="text-emerald-700 dark:text-emerald-300">PPPoE ID</strong> হিসেবে সেভ হবে। সিস্টেমে থাকা সব ডাটা (PON, Area, TJ, ONU MAC, পেমেন্ট হিস্ট্রি) অটো-সেভ থাকবে — শুধু নতুন গ্রাহক যোগ হবে এবং বিল, ব্যালেন্স, স্ট্যাটাস বা মেয়াদ বদলালে সেই পরিবর্তনগুলোই আপডেট হবে।
               </span>
             </p>
           </div>
         </div>
 
         {/* Required fields info strip */}
-        <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mb-4 sm:mb-5">
-          <span className="hidden sm:inline">Tracked Fields: </span>
-          <span className="font-semibold text-slate-700 dark:text-slate-200">Cust ID</span> ·{' '}
-          <span className="font-semibold text-slate-700 dark:text-slate-200">Name</span> ·{' '}
-          <span className="font-semibold text-slate-700 dark:text-slate-200">Mobile</span> ·{' '}
-          <span className="font-semibold text-slate-700 dark:text-slate-200">Package</span> ·{' '}
-          <span className="font-semibold text-slate-700 dark:text-slate-200">Net Bill</span> ·{' '}
-          <span className="font-semibold text-slate-700 dark:text-slate-200">Balance</span> ·{' '}
-          <span className="font-semibold text-slate-700 dark:text-slate-200">Status</span> ·{' '}
-          <span className="font-semibold text-slate-700 dark:text-slate-200">Exp Date</span>
-        </p>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4 sm:mb-5">
+          <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400">
+            <span className="hidden sm:inline">Tracked Fields: </span>
+            <span className="font-semibold text-slate-700 dark:text-slate-200">Cust ID</span> ·{' '}
+            <span className="font-semibold text-emerald-700 dark:text-emerald-300">Username (PPPoE ID)</span> ·{' '}
+            <span className="font-semibold text-slate-700 dark:text-slate-200">Name</span> ·{' '}
+            <span className="font-semibold text-slate-700 dark:text-slate-200">Mobile</span> ·{' '}
+            <span className="font-semibold text-slate-700 dark:text-slate-200">Package</span> ·{' '}
+            <span className="font-semibold text-slate-700 dark:text-slate-200">Net Bill</span> ·{' '}
+            <span className="font-semibold text-slate-700 dark:text-slate-200">Balance</span> ·{' '}
+            <span className="font-semibold text-slate-700 dark:text-slate-200">Status</span> ·{' '}
+            <span className="font-semibold text-slate-700 dark:text-slate-200">Exp Date</span>
+          </p>
+
+          <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-700 dark:text-slate-200 shrink-0">
+            <input
+              type="checkbox"
+              checked={autoSaveOnUpload}
+              onChange={(e) => toggleAutoSave(e.target.checked)}
+              className="h-4 w-4 rounded accent-emerald-600"
+            />
+            Auto-save on file upload
+          </label>
+        </div>
 
         {/* Dropzone */}
         <div
@@ -363,25 +433,28 @@ export function DataUploadView({
                 onClick={() => {
                   setParsed(null);
                   setFileName(null);
+                  setAlreadyAutoSaved(false);
                 }}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 px-3.5 py-2 text-xs font-bold text-slate-700 dark:text-slate-200"
               >
                 <X className="h-3.5 w-3.5" />
-                Cancel
+                {alreadyAutoSaved ? 'Close Summary' : 'Cancel'}
               </button>
-              <button
-                type="button"
-                disabled={syncing || actionableCount === 0}
-                onClick={handleConfirmSync}
-                className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 px-4 py-2 text-xs sm:text-sm font-bold text-white shadow-sm"
-              >
-                <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
-                {syncing
-                  ? 'Syncing...'
-                  : actionableCount === 0
-                    ? 'Nothing to Update (All Duplicates Unchanged)'
-                    : `Confirm & Sync (${counts.newCount} New, ${counts.updateCount} Updates)`}
-              </button>
+              {!alreadyAutoSaved && (
+                <button
+                  type="button"
+                  disabled={syncing || actionableCount === 0}
+                  onClick={handleConfirmSync}
+                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 px-4 py-2 text-xs sm:text-sm font-bold text-white shadow-sm"
+                >
+                  <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
+                  {syncing
+                    ? 'Syncing...'
+                    : actionableCount === 0
+                      ? 'Nothing to Update (All Duplicates Unchanged)'
+                      : `Confirm & Sync (${counts.newCount} New, ${counts.updateCount} Updates)`}
+                </button>
+              )}
             </div>
           </div>
 
@@ -398,6 +471,7 @@ export function DataUploadView({
                   <th className="py-3 px-4">Row</th>
                   <th className="py-3 px-4">Action</th>
                   <th className="py-3 px-4">Cust ID</th>
+                  <th className="py-3 px-4">PPPoE ID</th>
                   <th className="py-3 px-4">Name</th>
                   <th className="py-3 px-4">Mobile</th>
                   <th className="py-3 px-4">Status</th>
@@ -441,6 +515,9 @@ export function DataUploadView({
                     </td>
                     <td className="py-2.5 px-4 font-mono-num font-bold text-slate-900 dark:text-white">
                       {r.custId || '—'}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono-num font-semibold text-emerald-700 dark:text-emerald-400">
+                      {r.pppoeUsername || '—'}
                     </td>
                     <td className="py-2.5 px-4 font-semibold text-slate-800 dark:text-slate-200">
                       {r.name || '—'}

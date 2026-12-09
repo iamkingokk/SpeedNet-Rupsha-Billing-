@@ -39,23 +39,27 @@ import {
   verifySessionToken,
 } from './session.js';
 import {
+  buildSanitizedPortableDatabase,
   fetchDatabaseFromSheets,
   getConfiguredAppsScriptUrl,
   hasAppsScriptSecretConfigured,
   isSheetsDatabaseConfigured,
-  normalizeDatabaseDates,
   pushDatabaseToSheets,
   readAppsScriptTemplate,
+  sanitizeAndNormalizeDatabase,
   validateAppsScriptUrl,
 } from './sheetsStorage.js';
 import {
   buildDemoMikrotikSessions,
   buildDemoVsolOnus,
   buildMikrotikPublicSnapshot,
+  buildNetworkConnectionSummary,
   buildVsolOltPublicSnapshot,
   generateIngestToken,
+  mergeIncomingVsolOnus,
   pullMikrotikRestSessions,
   pullVsolOltOnus,
+  syncCustomerStatusesFromMikrotik,
   validateExternalHardwareUrl,
   verifyConstantTimeSecret,
 } from './networkApi.js';
@@ -68,6 +72,7 @@ import type {
   PaymentReceipt,
   PonArea,
   PonGroup,
+  PonTjBox,
   SectionPermissions,
 } from '../src/types/portal';
 import {
@@ -84,7 +89,11 @@ import {
   parseMikrotikSessionsPayload,
   parseVsolOltOnuPayload,
 } from '../src/utils/network.js';
-import { createDefaultPonGroups } from '../src/utils/pon.js';
+import {
+  detectNetworkTransitionEvents,
+  type NetworkNotificationEvent,
+} from '../src/utils/networkNotifications.js';
+import { createDefaultPonGroups, formatTjLabel } from '../src/utils/pon.js';
 import { inferPaymentDateFromUpload, mergeUploadedCustomers } from '../src/utils/uploadMerge.js';
 
 export const IS_SERVERLESS = Boolean(
@@ -95,11 +104,17 @@ const DATA_DIR = IS_SERVERLESS
   ? path.resolve(os.tmpdir(), 'speednet-rupsha-data')
   : path.resolve(process.cwd(), 'data');
 const DB_FILE = path.resolve(DATA_DIR, 'speednet-db.json');
+const DB_BACKUP_FILE = path.resolve(DATA_DIR, 'speednet-db.backup.json');
 
 // Confinement check
-if (!DB_FILE.startsWith(DATA_DIR + path.sep)) {
+if (!DB_FILE.startsWith(DATA_DIR + path.sep) || !DB_BACKUP_FILE.startsWith(DATA_DIR + path.sep)) {
   throw new Error('Database path escaped data directory');
 }
+
+let lastLocalSavedAt: string | null = null;
+let lastLocalWriteError: string | null = null;
+let lastIntegrityRepairs: string[] = [];
+let recoveredFromBackupOnBoot = false;
 
 function normalizeMobile(mobile: string): string {
   return normalizeBdMobile(mobile);
@@ -167,6 +182,7 @@ function createInitialDatabase(): PortalDatabase {
     employees: [adminEmployee],
     pons: createDefaultPonGroups(),
     areas: [],
+    tjBoxes: [],
   };
 }
 
@@ -178,6 +194,10 @@ function syncEnvAdminOverrides(database: PortalDatabase): boolean {
   }
   if (!Array.isArray(database.areas)) {
     database.areas = [];
+    changed = true;
+  }
+  if (!Array.isArray(database.tjBoxes)) {
+    database.tjBoxes = [];
     changed = true;
   }
   for (const emp of database.employees) {
@@ -216,6 +236,28 @@ function syncEnvAdminOverrides(database: PortalDatabase): boolean {
       };
       changed = true;
     }
+    if (typeof emp.permissions?.oltDashboard !== 'boolean') {
+      emp.permissions = {
+        ...emp.permissions,
+        oltDashboard:
+          emp.role === 'Admin' ||
+          emp.role === 'Support' ||
+          Boolean(emp.permissions?.olt) ||
+          Boolean(emp.permissions?.mikrotik),
+      };
+      changed = true;
+    }
+    if (typeof emp.permissions?.networkDiagram !== 'boolean') {
+      emp.permissions = {
+        ...emp.permissions,
+        networkDiagram:
+          emp.role === 'Admin' ||
+          emp.role === 'Support' ||
+          Boolean(emp.permissions?.oltDashboard) ||
+          Boolean(emp.permissions?.pon),
+      };
+      changed = true;
+    }
   }
   const envMobileRaw = (process.env.ADMIN_MOBILE || '').trim();
   const envPinRaw = normalizePin(process.env.ADMIN_PIN || '');
@@ -231,6 +273,14 @@ function syncEnvAdminOverrides(database: PortalDatabase): boolean {
     }
     if (!admin.permissions.pon) {
       admin.permissions.pon = true;
+      changed = true;
+    }
+    if (!admin.permissions.oltDashboard) {
+      admin.permissions.oltDashboard = true;
+      changed = true;
+    }
+    if (!admin.permissions.networkDiagram) {
+      admin.permissions.networkDiagram = true;
       changed = true;
     }
     if (!admin.permissions.mikrotik) {
@@ -267,19 +317,72 @@ function saveDatabase(database: PortalDatabase): void {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
+    const serialized = JSON.stringify(database, null, 2);
+
+    // Keep rolling backup of the previous known-good database file before atomic swap
+    if (fs.existsSync(DB_FILE)) {
+      try {
+        const stat = fs.statSync(DB_FILE);
+        if (stat.size > 20) {
+          fs.copyFileSync(DB_FILE, DB_BACKUP_FILE);
+        }
+      } catch {
+        // Best-effort rolling backup
+      }
+    }
+
     const tmpFile = path.resolve(
       DATA_DIR,
-      `speednet-db.${process.pid}.${Date.now()}.tmp`
+      `speednet-db.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 6)}.tmp`
     );
-    fs.writeFileSync(tmpFile, JSON.stringify(database, null, 2), 'utf-8');
-    fs.renameSync(tmpFile, DB_FILE);
+    fs.writeFileSync(tmpFile, serialized, 'utf-8');
+    try {
+      fs.renameSync(tmpFile, DB_FILE);
+    } catch (renameErr) {
+      // On Windows, AV/indexers can transiently lock DB_FILE with EPERM/EBUSY during rename
+      const code = (renameErr as NodeJS.ErrnoException)?.code;
+      if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+        fs.copyFileSync(tmpFile, DB_FILE);
+        try {
+          fs.unlinkSync(tmpFile);
+        } catch {
+          // ignore temp cleanup failure
+        }
+      } else {
+        try {
+          if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+        } catch {
+          // ignore
+        }
+        throw renameErr;
+      }
+    }
+    lastLocalSavedAt = new Date().toISOString();
+    lastLocalWriteError = null;
   } catch (err) {
     // On serverless read-only environments, local disk cache is best-effort only;
     // Google Sheets is the primary persistent store.
-    console.warn(
-      '[Local Cache] Write skipped:',
-      err instanceof Error ? err.message : String(err)
-    );
+    lastLocalWriteError = err instanceof Error ? err.message : String(err);
+    console.warn('[Local Cache] Write skipped:', lastLocalWriteError);
+  }
+}
+
+function tryReadDatabaseFile(filePath: string): {
+  raw: string;
+  database: PortalDatabase;
+  repairs: string[];
+} | null {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    const parsedRaw = JSON.parse(raw) as PortalDatabase;
+    if (!parsedRaw || !Array.isArray(parsedRaw.customers) || !Array.isArray(parsedRaw.employees)) {
+      return null;
+    }
+    const { database, report } = sanitizeAndNormalizeDatabase(parsedRaw);
+    return { raw, database, repairs: report.repairs };
+  } catch {
+    return null;
   }
 }
 
@@ -288,21 +391,50 @@ function loadDatabase(): PortalDatabase {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-    if (!fs.existsSync(DB_FILE)) {
+    if (!fs.existsSync(DB_FILE) && !fs.existsSync(DB_BACKUP_FILE)) {
       const initial = createInitialDatabase();
       saveDatabase(initial);
       return initial;
     }
-    const raw = fs.readFileSync(DB_FILE, 'utf-8');
-    const parsed = normalizeDatabaseDates(JSON.parse(raw) as PortalDatabase);
-    if (!parsed || !Array.isArray(parsed.customers) || !Array.isArray(parsed.employees)) {
+
+    let loaded = tryReadDatabaseFile(DB_FILE);
+    let recovered = false;
+    if (!loaded) {
+      loaded = tryReadDatabaseFile(DB_BACKUP_FILE);
+      if (loaded) {
+        recovered = true;
+        recoveredFromBackupOnBoot = true;
+        console.warn('[Local DB] Primary speednet-db.json was unreadable; recovered cleanly from speednet-db.backup.json.');
+      }
+    }
+    if (!loaded) {
       const initial = createInitialDatabase();
       saveDatabase(initial);
       return initial;
     }
+
+    const { raw, database: parsed, repairs } = loaded;
+    lastIntegrityRepairs = repairs;
     const hadNonIsoDate = raw.includes('GMT+');
-    if (syncEnvAdminOverrides(parsed) || hadNonIsoDate) {
+    const hasLegacyDemoOnus =
+      Boolean(parsed.oltConfig?.isDemoPreview) &&
+      Array.isArray(parsed.oltOnus) &&
+      parsed.oltOnus.length > 0 &&
+      parsed.oltOnus.every(
+        (o) =>
+          o.id.startsWith('onu-demo-') &&
+          o.tjNumber === undefined &&
+          o.oltToTjMeters === undefined &&
+          o.tjDistanceMeters === undefined
+      );
+    if (hasLegacyDemoOnus) {
+      parsed.oltOnus = buildDemoVsolOnus(parsed.customers);
+    }
+    const envChanged = syncEnvAdminOverrides(parsed);
+    if (envChanged || hadNonIsoDate || hasLegacyDemoOnus || recovered || repairs.length > 0) {
       saveDatabase(parsed);
+    } else if (fs.existsSync(DB_FILE)) {
+      lastLocalSavedAt = fs.statSync(DB_FILE).mtime.toISOString();
     }
     return parsed;
   } catch {
@@ -396,7 +528,11 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
     const hasConfiguredEmployee = remote.employees.some(
       (e) => e.active && Boolean(String(e.pinHash || '').trim())
     );
-    db = {
+    const mergedRemoteOnus =
+      Array.isArray(remote.oltOnus) && remote.oltOnus.length > 0
+        ? remote.oltOnus
+        : db.oltOnus || [];
+    const mergedDb: PortalDatabase = {
       adminClaimed: Boolean(remote.adminClaimed) || hasConfiguredEmployee,
       appsScriptUrl: db.appsScriptUrl,
       discordWebhook: db.discordWebhook,
@@ -404,13 +540,17 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
       mikrotikConfig: db.mikrotikConfig,
       oltConfig: db.oltConfig,
       mikrotikSessions: db.mikrotikSessions || [],
-      oltOnus: db.oltOnus || [],
+      oltOnus: mergedRemoteOnus,
       customers: remote.customers,
       receipts: Array.isArray(remote.receipts) ? remote.receipts : [],
       employees: remote.employees,
       pons: Array.isArray(remote.pons) ? remote.pons : db.pons || createDefaultPonGroups(),
       areas: Array.isArray(remote.areas) ? remote.areas : db.areas || [],
+      tjBoxes: Array.isArray(remote.tjBoxes) ? remote.tjBoxes : db.tjBoxes || [],
     };
+    const { database: cleanMerged, report } = sanitizeAndNormalizeDatabase(mergedDb);
+    db = cleanMerged;
+    lastIntegrityRepairs = report.repairs;
     syncEnvAdminOverrides(db);
     saveDatabase(db);
     return true;
@@ -603,6 +743,8 @@ function sanitizePermissions(input: unknown): SectionPermissions {
     paidCustomers: Boolean(obj.paidCustomers),
     customers: Boolean(obj.customers),
     pon: Boolean(obj.pon),
+    oltDashboard: Boolean(obj.oltDashboard),
+    networkDiagram: Boolean(obj.networkDiagram),
     mikrotik: Boolean(obj.mikrotik),
     olt: Boolean(obj.olt),
     dataUpload: Boolean(obj.dataUpload),
@@ -616,6 +758,145 @@ const VALID_METHODS: PaymentMethod[] = ['Online', 'Cash', 'bKash', 'Nagad', 'Ban
 const VALID_ROLES: EmployeeRole[] = ['Admin', 'Accounts', 'Collector', 'Support', 'Custom'];
 
 let discordScheduleInFlight = false;
+let networkSyncInFlight = false;
+let lastScheduledNetworkSyncAt = 0;
+let recentNetworkEvents: NetworkNotificationEvent[] = [];
+
+function recordServerNetworkTransitions(params: {
+  prevOnus?: typeof db.oltOnus;
+  nextOnus?: typeof db.oltOnus;
+  prevSessions?: typeof db.mikrotikSessions;
+  nextSessions?: typeof db.mikrotikSessions;
+}): void {
+  const detected = detectNetworkTransitionEvents({
+    prevOnus: params.prevOnus || [],
+    nextOnus: params.nextOnus || [],
+    prevSessions: params.prevSessions || [],
+    nextSessions: params.nextSessions || [],
+    customers: db.customers,
+    prefs: {
+      enabled: true,
+      notifyConnectionDown: true,
+      notifyConnectionOnline: true,
+      notifyHighDb: true,
+      includeWeakDb: true,
+      highLossThresholdDbm: -28,
+      soundEnabled: true,
+    },
+  });
+  if (detected.length === 0) return;
+  const existingIds = new Set(recentNetworkEvents.map((e) => e.id));
+  const fresh = detected.filter((e) => !existingIds.has(e.id));
+  if (fresh.length === 0) return;
+  recentNetworkEvents = [...fresh, ...recentNetworkEvents].slice(0, 100);
+}
+
+export async function runScheduledNetworkSync(force = false): Promise<{
+  mikrotikSynced: boolean;
+  oltSynced: boolean;
+  errors: string[];
+}> {
+  if (networkSyncInFlight) {
+    return { mikrotikSynced: false, oltSynced: false, errors: [] };
+  }
+  if (!force && Date.now() - lastScheduledNetworkSyncAt < 25_000) {
+    return { mikrotikSynced: false, oltSynced: false, errors: [] };
+  }
+
+  const mkCfg = db.mikrotikConfig;
+  const mkApiUrl = (mkCfg?.apiUrl || process.env.MIKROTIK_API_URL || '').trim();
+  const mkMode = mkCfg?.mode || 'rest';
+  const mkEnabled = Boolean(mkApiUrl && mkMode === 'rest' && (mkCfg?.autoSyncEnabled !== false));
+
+  const oltCfg = db.oltConfig;
+  const oltApiUrl = (oltCfg?.apiUrl || process.env.VSOL_OLT_API_URL || '').trim();
+  const oltMode = oltCfg?.mode || 'api';
+  const oltEnabled = Boolean(oltApiUrl && oltMode === 'api' && (oltCfg?.autoSyncEnabled !== false));
+
+  if (!mkEnabled && !oltEnabled) {
+    return { mikrotikSynced: false, oltSynced: false, errors: [] };
+  }
+
+  networkSyncInFlight = true;
+  lastScheduledNetworkSyncAt = Date.now();
+  let mikrotikSynced = false;
+  let oltSynced = false;
+  let customersChanged = false;
+  const errors: string[] = [];
+
+  try {
+    const today = getLocalISODate();
+    if (mkEnabled) {
+      const mkUsername = (mkCfg?.username || process.env.MIKROTIK_USERNAME || '').trim();
+      const mkPassword = mkCfg?.password || process.env.MIKROTIK_PASSWORD || '';
+      const mkRes = await pullMikrotikRestSessions({
+        apiUrl: mkApiUrl,
+        username: mkUsername,
+        password: mkPassword,
+      });
+      if (mkRes.ok) {
+        const prevSessions = db.mikrotikSessions || [];
+        db.mikrotikSessions = mkRes.sessions;
+        recordServerNetworkTransitions({ prevSessions, nextSessions: mkRes.sessions });
+        if (db.mikrotikConfig) {
+          db.mikrotikConfig.lastSyncAt = new Date().toISOString();
+          db.mikrotikConfig.lastError = undefined;
+          db.mikrotikConfig.isDemoPreview = false;
+        }
+        if (syncCustomerStatusesFromMikrotik(db.customers, mkRes.sessions, today)) {
+          customersChanged = true;
+        }
+        mikrotikSynced = true;
+      } else {
+        errors.push(mkRes.error);
+        if (db.mikrotikConfig) {
+          db.mikrotikConfig.lastError = mkRes.error;
+        }
+      }
+    }
+
+    if (oltEnabled) {
+      const oltPath = oltCfg?.opticalEndpointPath || '/api/olt/onus';
+      const oltUsername = (oltCfg?.username || process.env.VSOL_OLT_USERNAME || '').trim();
+      const oltPassword = oltCfg?.password || process.env.VSOL_OLT_PASSWORD || '';
+      const oltRes = await pullVsolOltOnus({
+        apiUrl: oltApiUrl,
+        opticalEndpointPath: oltPath,
+        username: oltUsername,
+        password: oltPassword,
+      });
+      if (oltRes.ok) {
+        const prevOnus = db.oltOnus || [];
+        const mergedOnus = mergeIncomingVsolOnus(prevOnus, oltRes.onus);
+        db.oltOnus = mergedOnus;
+        recordServerNetworkTransitions({ prevOnus, nextOnus: mergedOnus });
+        if (db.oltConfig) {
+          db.oltConfig.lastSyncAt = new Date().toISOString();
+          db.oltConfig.lastError = undefined;
+          db.oltConfig.isDemoPreview = false;
+        }
+        oltSynced = true;
+      } else {
+        errors.push(oltRes.error);
+        if (db.oltConfig) {
+          db.oltConfig.lastError = oltRes.error;
+        }
+      }
+    }
+
+    if (customersChanged) {
+      await persistDatabase(db);
+    } else if (mikrotikSynced || oltSynced || errors.length > 0) {
+      saveDatabase(db);
+    }
+  } catch (err) {
+    errors.push(err instanceof Error ? err.message : 'Network auto-sync failed.');
+  } finally {
+    networkSyncInFlight = false;
+  }
+
+  return { mikrotikSynced, oltSynced, errors };
+}
 
 export async function runScheduledDiscordCheck(): Promise<void> {
   if (discordScheduleInFlight) return;
@@ -1007,6 +1288,9 @@ export function createApiApp(): express.Express {
         pushIfEmpty: false,
       });
     }
+    if (req.query.refresh === '1') {
+      await runScheduledNetworkSync(true);
+    }
     const emp = req.employee!;
     const canSeeCustomers =
       emp.permissions.dashboard ||
@@ -1015,17 +1299,21 @@ export function createApiApp(): express.Express {
       emp.permissions.paidCustomers ||
       emp.permissions.customers ||
       emp.permissions.pon ||
+      emp.permissions.oltDashboard ||
+      emp.permissions.networkDiagram ||
       emp.permissions.mikrotik ||
       emp.permissions.olt ||
       emp.permissions.dataUpload ||
       emp.permissions.discord;
     const canSeeReceipts =
       emp.permissions.dashboard || emp.permissions.accounts || emp.permissions.paidCustomers;
-    const canSeePon = canSeeCustomers || emp.permissions.pon;
+    const canSeePon = canSeeCustomers || emp.permissions.pon || emp.permissions.networkDiagram;
     const canSeeTelemetry =
       emp.permissions.dashboard ||
       emp.permissions.customers ||
       emp.permissions.pon ||
+      emp.permissions.oltDashboard ||
+      emp.permissions.networkDiagram ||
       emp.permissions.mikrotik ||
       emp.permissions.olt;
 
@@ -1037,8 +1325,13 @@ export function createApiApp(): express.Express {
         : [toPublicEmployee(emp)],
       pons: canSeePon ? db.pons || [] : [],
       areas: canSeePon ? db.areas || [] : [],
+      tjBoxes: canSeePon ? db.tjBoxes || [] : [],
       mikrotikSessions: canSeeTelemetry ? db.mikrotikSessions || [] : [],
       oltOnus: canSeeTelemetry ? db.oltOnus || [] : [],
+      networkEvents: canSeeTelemetry ? recentNetworkEvents.slice(0, 50) : [],
+      networkSummary: canSeeTelemetry
+        ? buildNetworkConnectionSummary(db.mikrotikConfig, db.oltConfig)
+        : undefined,
       referenceDate: getLocalISODate(),
     });
   });
@@ -1076,8 +1369,90 @@ export function createApiApp(): express.Express {
         customers: db.customers.length,
         receipts: db.receipts.length,
         employees: db.employees.length,
+        pons: (db.pons || []).length,
+        areas: (db.areas || []).length,
+        tjBoxes: (db.tjBoxes || []).length,
+        oltOnus: (db.oltOnus || []).length,
+      },
+      lastSheetsReadError,
+      lastSheetsWriteError,
+    });
+  });
+
+  // Live Database Health, Integrity Check & Local Backup Export
+  app.get('/api/database/status', requireAuth, requirePermission('appsScript'), (_req, res) => {
+    const { report } = sanitizeAndNormalizeDatabase(db);
+    const dbExists = fs.existsSync(DB_FILE);
+    const backupExists = fs.existsSync(DB_BACKUP_FILE);
+    const dbSizeBytes = dbExists ? fs.statSync(DB_FILE).size : 0;
+    const backupSizeBytes = backupExists ? fs.statSync(DB_BACKUP_FILE).size : 0;
+    const resolvedSheets = getConfiguredAppsScriptUrl(db.appsScriptUrl);
+    const sheetsSource = db.appsScriptUrl
+      ? 'portal'
+      : validateAppsScriptUrl(process.env.GOOGLE_APPS_SCRIPT_URL || '')
+        ? 'env'
+        : 'none';
+
+    res.json({
+      ok: true,
+      schemaVersion: '2.0',
+      storageMode: IS_SERVERLESS ? 'serverless_sheets' : 'local_json_plus_sheets',
+      localFile: {
+        exists: dbExists,
+        sizeBytes: dbSizeBytes,
+        backupExists,
+        backupSizeBytes,
+        lastSavedAt: lastLocalSavedAt,
+        lastWriteError: lastLocalWriteError,
+        recoveredFromBackupOnBoot,
+      },
+      sheets: {
+        configured: Boolean(resolvedSheets),
+        source: sheetsSource,
+        hasSecret: hasAppsScriptSecretConfigured(),
+        lastHydratedAt: lastHydratedAt > 0 ? new Date(lastHydratedAt).toISOString() : null,
+        lastReadError: lastSheetsReadError,
+        lastWriteError: lastSheetsWriteError,
+      },
+      integrity: {
+        healthy: report.healthy && !lastLocalWriteError,
+        pendingRepairs: report.repairs,
+        bootRepairs: lastIntegrityRepairs,
+      },
+      counts: {
+        customers: db.customers.length,
+        receipts: db.receipts.length,
+        employees: db.employees.length,
+        pons: (db.pons || []).length,
+        areas: (db.areas || []).length,
+        tjBoxes: (db.tjBoxes || []).length,
+        oltOnus: (db.oltOnus || []).length,
+        mikrotikSessions: (db.mikrotikSessions || []).length,
       },
     });
+  });
+
+  app.get('/api/database/backup', requireAuth, requirePermission('appsScript'), (_req, res) => {
+    const safeSnapshot = buildSanitizedPortableDatabase(db);
+    const exportedAt = new Date().toISOString();
+    const dateStamp = getLocalISODate();
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="speednet-rupsha-db-backup-${dateStamp}.json"`
+    );
+    res.send(
+      JSON.stringify(
+        {
+          app: 'SpeedNet Rupsha Billing Portal',
+          schemaVersion: '2.0',
+          exportedAt,
+          database: safeSnapshot,
+        },
+        null,
+        2
+      )
+    );
   });
 
   // Save & connect Google Apps Script Web App URL directly from the Apps Script page
@@ -1153,15 +1528,33 @@ export function createApiApp(): express.Express {
           return;
         }
 
-        // Hydrate live customers, receipts & employees from existing Google Sheet immediately
+        // Hydrate live customers, receipts, employees, PONs, Areas, TJ Splitters & ONUs from existing Google Sheet
         if (probe.database && Array.isArray(probe.database.customers)) {
-          db.customers = probe.database.customers;
-          db.receipts = Array.isArray(probe.database.receipts) ? probe.database.receipts : [];
-          if (Array.isArray(probe.database.employees) && probe.database.employees.length > 0) {
-            db.employees = probe.database.employees;
-            db.adminClaimed = Boolean(probe.database.adminClaimed);
-            syncEnvAdminOverrides(db);
-          }
+          const remote = probe.database;
+          const nextDb: PortalDatabase = {
+            ...db,
+            customers: remote.customers,
+            receipts: Array.isArray(remote.receipts) ? remote.receipts : [],
+            employees:
+              Array.isArray(remote.employees) && remote.employees.length > 0
+                ? remote.employees
+                : db.employees,
+            adminClaimed:
+              Array.isArray(remote.employees) && remote.employees.length > 0
+                ? Boolean(remote.adminClaimed)
+                : db.adminClaimed,
+            pons: Array.isArray(remote.pons) ? remote.pons : db.pons || createDefaultPonGroups(),
+            areas: Array.isArray(remote.areas) ? remote.areas : db.areas || [],
+            tjBoxes: Array.isArray(remote.tjBoxes) ? remote.tjBoxes : db.tjBoxes || [],
+            oltOnus:
+              Array.isArray(remote.oltOnus) && remote.oltOnus.length > 0
+                ? remote.oltOnus
+                : db.oltOnus || [],
+          };
+          const { database: cleanDb, report } = sanitizeAndNormalizeDatabase(nextDb);
+          db = cleanDb;
+          lastIntegrityRepairs = report.repairs;
+          syncEnvAdminOverrides(db);
           hasHydratedFromSheets = true;
           lastHydratedAt = Date.now();
           saveDatabase(db);
@@ -1764,6 +2157,20 @@ export function createApiApp(): express.Express {
         rawPonId && (db.pons || []).some((p) => p.id === rawPonId) ? rawPonId : undefined;
       const area = String(req.body?.area ?? '').trim().slice(0, 80);
       const tjNumber = String(req.body?.tjNumber ?? '').trim().slice(0, 40);
+      const rawOltToTj = req.body?.oltToTjMeters;
+      const parsedOltToTj =
+        rawOltToTj !== undefined && rawOltToTj !== null && rawOltToTj !== ''
+          ? Number(rawOltToTj)
+          : Number.NaN;
+      const oltToTjMeters =
+        Number.isFinite(parsedOltToTj) && parsedOltToTj >= 0 ? Math.round(parsedOltToTj) : undefined;
+      const rawTjDist = req.body?.tjDistanceMeters;
+      const parsedTjDist =
+        rawTjDist !== undefined && rawTjDist !== null && rawTjDist !== ''
+          ? Number(rawTjDist)
+          : Number.NaN;
+      const tjDistanceMeters =
+        Number.isFinite(parsedTjDist) && parsedTjDist >= 0 ? Math.round(parsedTjDist) : undefined;
       const pppoeUsername = String(req.body?.pppoeUsername ?? '').trim().slice(0, 80);
       const rawOnuMac = String(req.body?.onuMac ?? '').trim().slice(0, 40);
       const onuMac = rawOnuMac ? normalizeMacAddress(rawOnuMac) : '';
@@ -1800,6 +2207,8 @@ export function createApiApp(): express.Express {
         ...(validPonId ? { ponId: validPonId } : {}),
         area,
         ...(tjNumber ? { tjNumber } : {}),
+        ...(oltToTjMeters !== undefined ? { oltToTjMeters } : {}),
+        ...(tjDistanceMeters !== undefined ? { tjDistanceMeters } : {}),
         ...(pppoeUsername ? { pppoeUsername } : {}),
         ...(onuMac ? { onuMac } : {}),
         ...(lastPaymentDate ? { lastPaymentDate } : {}),
@@ -1830,7 +2239,8 @@ export function createApiApp(): express.Express {
       const packageName = String(req.body?.packageName ?? target.packageName).trim().slice(0, 60);
       const netBill = Math.max(0, Math.round(Number(req.body?.netBill ?? target.netBill)));
       const balance = Math.round(Number(req.body?.balance ?? target.balance));
-      const expDate = String(req.body?.expDate ?? target.expDate).trim();
+      const rawExpDate = String(req.body?.expDate ?? target.expDate).trim();
+      const expDate = parseFlexibleDate(rawExpDate) || rawExpDate;
       const hasPonField = req.body?.ponId !== undefined;
       const rawPonId = hasPonField ? String(req.body.ponId ?? '').trim().slice(0, 60) : target.ponId || '';
       const validPonId =
@@ -1838,6 +2248,26 @@ export function createApiApp(): express.Express {
       const area = String(req.body?.area ?? target.area ?? '').trim().slice(0, 80);
       const hasTjField = req.body?.tjNumber !== undefined;
       const tjNumber = hasTjField ? String(req.body.tjNumber ?? '').trim().slice(0, 40) : target.tjNumber || '';
+      const hasOltToTjField = req.body?.oltToTjMeters !== undefined;
+      const parsedOltToTj =
+        hasOltToTjField && req.body.oltToTjMeters !== null && req.body.oltToTjMeters !== ''
+          ? Number(req.body.oltToTjMeters)
+          : Number.NaN;
+      const oltToTjMeters = hasOltToTjField
+        ? Number.isFinite(parsedOltToTj) && parsedOltToTj >= 0
+          ? Math.round(parsedOltToTj)
+          : undefined
+        : target.oltToTjMeters;
+      const hasTjDistField = req.body?.tjDistanceMeters !== undefined;
+      const parsedTjDist =
+        hasTjDistField && req.body.tjDistanceMeters !== null && req.body.tjDistanceMeters !== ''
+          ? Number(req.body.tjDistanceMeters)
+          : Number.NaN;
+      const tjDistanceMeters = hasTjDistField
+        ? Number.isFinite(parsedTjDist) && parsedTjDist >= 0
+          ? Math.round(parsedTjDist)
+          : undefined
+        : target.tjDistanceMeters;
       const hasPppoeField = req.body?.pppoeUsername !== undefined;
       const pppoeUsername = hasPppoeField
         ? String(req.body.pppoeUsername ?? '').trim().slice(0, 80)
@@ -1884,6 +2314,16 @@ export function createApiApp(): express.Express {
         target.tjNumber = tjNumber;
       } else if (hasTjField) {
         delete target.tjNumber;
+      }
+      if (oltToTjMeters !== undefined) {
+        target.oltToTjMeters = oltToTjMeters;
+      } else if (hasOltToTjField) {
+        delete target.oltToTjMeters;
+      }
+      if (tjDistanceMeters !== undefined) {
+        target.tjDistanceMeters = tjDistanceMeters;
+      } else if (hasTjDistField) {
+        delete target.tjDistanceMeters;
       }
       if (pppoeUsername) {
         target.pppoeUsername = pppoeUsername;
@@ -2027,15 +2467,21 @@ export function createApiApp(): express.Express {
       const removedPon = pons[idx];
       pons.splice(idx, 1);
 
-      // Remove areas under this PON and clear ponId on customers assigned to it
+      // Remove areas & TJs under this PON and clear ponId on customers assigned to it
       db.areas = (db.areas || []).filter((a) => a.ponId !== removedPon.id);
+      db.tjBoxes = (db.tjBoxes || []).filter((t) => t.ponId !== removedPon.id);
       for (const c of db.customers) {
         if (c.ponId === removedPon.id) {
           delete c.ponId;
         }
       }
       await persistDatabase(db);
-      res.json({ ok: true, areas: db.areas, customers: db.customers });
+      res.json({
+        ok: true,
+        areas: db.areas,
+        tjBoxes: db.tjBoxes,
+        customers: db.customers,
+      });
     }
   );
 
@@ -2158,6 +2604,236 @@ export function createApiApp(): express.Express {
     }
   );
 
+  // TJ Boxes nested inside PONs
+  app.post(
+    '/api/tjs',
+    requireAuth,
+    requirePermission('pon'),
+    async (req: AuthedRequest, res) => {
+      const ponId = String(req.body?.ponId ?? '').trim();
+      const rawName = String(req.body?.name ?? '').trim().slice(0, 40);
+      const formattedName = formatTjLabel(rawName);
+      const area = String(req.body?.area ?? '').trim().slice(0, 80);
+      const rawParentTjId = String(req.body?.parentTjId ?? '').trim();
+      const splitterRatio = String(req.body?.splitterRatio ?? '').trim().slice(0, 16);
+      const rawOltDist = req.body?.oltToTjMeters;
+      const parsedOltDist =
+        rawOltDist !== undefined && rawOltDist !== null && rawOltDist !== ''
+          ? Number(rawOltDist)
+          : Number.NaN;
+      const oltToTjMeters =
+        Number.isFinite(parsedOltDist) && parsedOltDist >= 0 ? Math.round(parsedOltDist) : undefined;
+      const rawMeasPower = req.body?.measuredPowerDbm;
+      const parsedMeasPower =
+        rawMeasPower !== undefined && rawMeasPower !== null && rawMeasPower !== ''
+          ? Number(rawMeasPower)
+          : Number.NaN;
+      const measuredPowerDbm =
+        Number.isFinite(parsedMeasPower) && parsedMeasPower >= -60 && parsedMeasPower <= 15
+          ? Number(parsedMeasPower.toFixed(2))
+          : undefined;
+
+      if (!ponId || !(db.pons || []).some((p) => p.id === ponId)) {
+        res.status(400).json({ error: 'Please select a valid PON first.' });
+        return;
+      }
+      if (!formattedName) {
+        res.status(400).json({ error: 'TJ Box name/number is required (e.g. TJ-01).' });
+        return;
+      }
+      const tjBoxes = db.tjBoxes || (db.tjBoxes = []);
+      if (
+        tjBoxes.some(
+          (t) => t.ponId === ponId && t.name.trim().toLowerCase() === formattedName.toLowerCase()
+        )
+      ) {
+        res.status(409).json({ error: `${formattedName} already exists inside this PON.` });
+        return;
+      }
+      const validParentTj = rawParentTjId
+        ? tjBoxes.find((t) => t.id === rawParentTjId && t.ponId === ponId)
+        : undefined;
+      if (rawParentTjId && !validParentTj) {
+        res.status(400).json({ error: 'Selected parent TJ/Splitter must belong to the same PON.' });
+        return;
+      }
+
+      const tjBox: PonTjBox = {
+        id: `tj-${crypto.randomUUID().slice(0, 8)}`,
+        ponId,
+        name: formattedName,
+        ...(area ? { area } : {}),
+        ...(validParentTj ? { parentTjId: validParentTj.id } : {}),
+        ...(splitterRatio ? { splitterRatio } : {}),
+        ...(oltToTjMeters !== undefined ? { oltToTjMeters } : {}),
+        ...(measuredPowerDbm !== undefined ? { measuredPowerDbm } : {}),
+        createdAt: new Date().toISOString(),
+      };
+      tjBoxes.push(tjBox);
+      await persistDatabase(db);
+      res.status(201).json({ tjBox });
+    }
+  );
+
+  app.put(
+    '/api/tjs/:id',
+    requireAuth,
+    requirePermission('pon'),
+    async (req: AuthedRequest, res) => {
+      const tjBoxes = db.tjBoxes || (db.tjBoxes = []);
+      const target = tjBoxes.find((t) => t.id === req.params.id);
+      if (!target) {
+        res.status(404).json({ error: 'TJ Box not found.' });
+        return;
+      }
+
+      const ponId = String(req.body?.ponId ?? target.ponId).trim();
+      const rawName = String(req.body?.name ?? target.name).trim().slice(0, 40);
+      const formattedName = formatTjLabel(rawName);
+      const area =
+        req.body?.area !== undefined
+          ? String(req.body.area ?? '').trim().slice(0, 80)
+          : target.area || '';
+      const hasParentTjId = req.body?.parentTjId !== undefined;
+      const requestedParentTjId = hasParentTjId
+        ? String(req.body.parentTjId ?? '').trim()
+        : target.parentTjId || '';
+      const hasSplitterRatio = req.body?.splitterRatio !== undefined;
+      const splitterRatio = hasSplitterRatio
+        ? String(req.body.splitterRatio ?? '').trim().slice(0, 16)
+        : target.splitterRatio || '';
+      const hasOltDist = req.body?.oltToTjMeters !== undefined;
+      const parsedOltDist =
+        hasOltDist && req.body.oltToTjMeters !== null && req.body.oltToTjMeters !== ''
+          ? Number(req.body.oltToTjMeters)
+          : Number.NaN;
+      const oltToTjMeters = hasOltDist
+        ? Number.isFinite(parsedOltDist) && parsedOltDist >= 0
+          ? Math.round(parsedOltDist)
+          : undefined
+        : target.oltToTjMeters;
+      const hasMeasPower = req.body?.measuredPowerDbm !== undefined;
+      const parsedMeasPower =
+        hasMeasPower && req.body.measuredPowerDbm !== null && req.body.measuredPowerDbm !== ''
+          ? Number(req.body.measuredPowerDbm)
+          : Number.NaN;
+      const measuredPowerDbm = hasMeasPower
+        ? Number.isFinite(parsedMeasPower) && parsedMeasPower >= -60 && parsedMeasPower <= 15
+          ? Number(parsedMeasPower.toFixed(2))
+          : undefined
+        : target.measuredPowerDbm;
+
+      if (!ponId || !(db.pons || []).some((p) => p.id === ponId)) {
+        res.status(400).json({ error: 'Please select a valid PON.' });
+        return;
+      }
+      if (!formattedName) {
+        res.status(400).json({ error: 'TJ Box name cannot be empty.' });
+        return;
+      }
+      if (
+        tjBoxes.some(
+          (t) =>
+            t.id !== target.id &&
+            t.ponId === ponId &&
+            t.name.trim().toLowerCase() === formattedName.toLowerCase()
+        )
+      ) {
+        res.status(409).json({ error: `${formattedName} already exists inside this PON.` });
+        return;
+      }
+      if (requestedParentTjId) {
+        if (requestedParentTjId === target.id) {
+          res.status(400).json({ error: 'A TJ/Splitter cannot be its own parent.' });
+          return;
+        }
+        const parentTj = tjBoxes.find(
+          (t) => t.id === requestedParentTjId && t.ponId === ponId
+        );
+        if (!parentTj) {
+          res.status(400).json({ error: 'Parent TJ/Splitter must exist in the same PON.' });
+          return;
+        }
+        // Prevent cycles up the parentTjId chain
+        const seenAncestors = new Set<string>([target.id]);
+        let cursor: PonTjBox | undefined = parentTj;
+        while (cursor) {
+          if (seenAncestors.has(cursor.id)) {
+            res.status(400).json({ error: 'Circular parent TJ/Splitter reference is not allowed.' });
+            return;
+          }
+          seenAncestors.add(cursor.id);
+          cursor = cursor.parentTjId ? tjBoxes.find((t) => t.id === cursor?.parentTjId) : undefined;
+        }
+      }
+
+      const oldPonId = target.ponId;
+      const oldTjLower = target.name.trim().toLowerCase();
+      target.ponId = ponId;
+      target.name = formattedName;
+      if (area) target.area = area;
+      else delete target.area;
+      if (requestedParentTjId) target.parentTjId = requestedParentTjId;
+      else delete target.parentTjId;
+      if (splitterRatio) target.splitterRatio = splitterRatio;
+      else delete target.splitterRatio;
+      if (oltToTjMeters !== undefined) target.oltToTjMeters = oltToTjMeters;
+      else delete target.oltToTjMeters;
+      if (measuredPowerDbm !== undefined) target.measuredPowerDbm = measuredPowerDbm;
+      else delete target.measuredPowerDbm;
+
+      // Sync linked customers who belonged to old (ponId, tjNumber)
+      let customersUpdated = false;
+      for (const c of db.customers) {
+        const custTj = formatTjLabel(c.tjNumber)?.toLowerCase() || '';
+        if (custTj === oldTjLower && (!c.ponId || c.ponId === oldPonId)) {
+          c.ponId = ponId;
+          c.tjNumber = formattedName;
+          if (area) c.area = area;
+          if (oltToTjMeters !== undefined) c.oltToTjMeters = oltToTjMeters;
+          else if (hasOltDist) delete c.oltToTjMeters;
+          customersUpdated = true;
+        }
+      }
+
+      await persistDatabase(db);
+      res.json({ tjBox: target, ...(customersUpdated ? { customers: db.customers } : {}) });
+    }
+  );
+
+  app.delete(
+    '/api/tjs/:id',
+    requireAuth,
+    requirePermission('pon'),
+    async (req: AuthedRequest, res) => {
+      const tjBoxes = db.tjBoxes || (db.tjBoxes = []);
+      const idx = tjBoxes.findIndex((t) => t.id === req.params.id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'TJ Box not found.' });
+        return;
+      }
+      const removed = tjBoxes[idx];
+      tjBoxes.splice(idx, 1);
+      for (const child of tjBoxes) {
+        if (child.parentTjId === removed.id) {
+          if (removed.parentTjId) child.parentTjId = removed.parentTjId;
+          else delete child.parentTjId;
+        }
+      }
+
+      const removedLower = removed.name.trim().toLowerCase();
+      for (const c of db.customers) {
+        const custTj = formatTjLabel(c.tjNumber)?.toLowerCase() || '';
+        if (c.ponId === removed.ponId && custTj === removedLower) {
+          delete c.tjNumber;
+        }
+      }
+
+      await persistDatabase(db);
+      res.json({ ok: true, customers: db.customers });
+    }
+  );
+
   app.post(
     '/api/pon/assign-customers',
     requireAuth,
@@ -2171,6 +2847,24 @@ export function createApiApp(): express.Express {
       const areaName = hasArea ? String(req.body.area ?? '').trim().slice(0, 80) : undefined;
       const hasTj = req.body?.tjNumber !== undefined;
       const tjNumber = hasTj ? String(req.body.tjNumber ?? '').trim().slice(0, 40) : undefined;
+      const hasOltToTj = req.body?.oltToTjMeters !== undefined;
+      const parsedOltToTj =
+        hasOltToTj && req.body.oltToTjMeters !== null && req.body.oltToTjMeters !== ''
+          ? Number(req.body.oltToTjMeters)
+          : Number.NaN;
+      const oltToTjMeters =
+        hasOltToTj && Number.isFinite(parsedOltToTj) && parsedOltToTj >= 0
+          ? Math.round(parsedOltToTj)
+          : undefined;
+      const hasTjDist = req.body?.tjDistanceMeters !== undefined;
+      const parsedTjDist =
+        hasTjDist && req.body.tjDistanceMeters !== null && req.body.tjDistanceMeters !== ''
+          ? Number(req.body.tjDistanceMeters)
+          : Number.NaN;
+      const tjDistanceMeters =
+        hasTjDist && Number.isFinite(parsedTjDist) && parsedTjDist >= 0
+          ? Math.round(parsedTjDist)
+          : undefined;
 
       if (customerIds.length === 0) {
         res.status(400).json({ error: 'Please select at least one customer to assign.' });
@@ -2200,6 +2894,20 @@ export function createApiApp(): express.Express {
             c.tjNumber = tjNumber;
           } else {
             delete c.tjNumber;
+          }
+        }
+        if (hasOltToTj) {
+          if (oltToTjMeters !== undefined) {
+            c.oltToTjMeters = oltToTjMeters;
+          } else {
+            delete c.oltToTjMeters;
+          }
+        }
+        if (hasTjDist) {
+          if (tjDistanceMeters !== undefined) {
+            c.tjDistanceMeters = tjDistanceMeters;
+          } else {
+            delete c.tjDistanceMeters;
           }
         }
         c.updatedAt = nowIso;
@@ -2586,13 +3294,24 @@ export function createApiApp(): express.Express {
       return;
     }
 
+    const prevSessions = db.mikrotikSessions || [];
     db.mikrotikSessions = result.sessions;
+    recordServerNetworkTransitions({ prevSessions, nextSessions: result.sessions });
     if (db.mikrotikConfig) {
       db.mikrotikConfig.lastSyncAt = nowIso;
       db.mikrotikConfig.lastError = undefined;
       db.mikrotikConfig.isDemoPreview = false;
     }
-    saveDatabase(db);
+    const custUpdated = syncCustomerStatusesFromMikrotik(
+      db.customers,
+      result.sessions,
+      getLocalISODate()
+    );
+    if (custUpdated) {
+      await persistDatabase(db);
+    } else {
+      saveDatabase(db);
+    }
 
     res.json({
       ok: true,
@@ -2609,7 +3328,9 @@ export function createApiApp(): express.Express {
     (_req, res) => {
       const sessions = buildDemoMikrotikSessions(db.customers);
       const nowIso = new Date().toISOString();
+      const prevSessions = db.mikrotikSessions || [];
       db.mikrotikSessions = sessions;
+      recordServerNetworkTransitions({ prevSessions, nextSessions: sessions });
       db.mikrotikConfig = {
         apiUrl: db.mikrotikConfig?.apiUrl || '',
         username: db.mikrotikConfig?.username || 'api-read',
@@ -2680,7 +3401,9 @@ export function createApiApp(): express.Express {
       const sessions = parseMikrotikSessionsPayload(rawPayload);
       const nowIso = new Date().toISOString();
 
+      const prevSessions = db.mikrotikSessions || [];
       db.mikrotikSessions = sessions;
+      recordServerNetworkTransitions({ prevSessions, nextSessions: sessions });
       db.mikrotikConfig = {
         apiUrl: db.mikrotikConfig?.apiUrl || '',
         username: db.mikrotikConfig?.username || '',
@@ -2693,7 +3416,16 @@ export function createApiApp(): express.Express {
         lastError: undefined,
         isDemoPreview: false,
       };
-      saveDatabase(db);
+      const custUpdated = syncCustomerStatusesFromMikrotik(
+        db.customers,
+        sessions,
+        getLocalISODate()
+      );
+      if (custUpdated) {
+        await persistDatabase(db);
+      } else {
+        saveDatabase(db);
+      }
 
       res.json({
         ok: true,
@@ -2830,13 +3562,16 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    db.oltOnus = result.onus;
+    const prevOnus = db.oltOnus || [];
+    const mergedOnus = mergeIncomingVsolOnus(prevOnus, result.onus);
+    db.oltOnus = mergedOnus;
+    recordServerNetworkTransitions({ prevOnus, nextOnus: mergedOnus });
     if (db.oltConfig) {
       db.oltConfig.lastSyncAt = nowIso;
       db.oltConfig.lastError = undefined;
       db.oltConfig.isDemoPreview = false;
     }
-    saveDatabase(db);
+    await persistDatabase(db);
 
     res.json({
       ok: true,
@@ -2915,7 +3650,10 @@ export function createApiApp(): express.Express {
       const onus = parseVsolOltOnuPayload(rawPayload);
       const nowIso = new Date().toISOString();
 
-      db.oltOnus = onus;
+      const prevOnus = db.oltOnus || [];
+      const mergedOnus = mergeIncomingVsolOnus(prevOnus, onus);
+      db.oltOnus = mergedOnus;
+      recordServerNetworkTransitions({ prevOnus, nextOnus: mergedOnus });
       db.oltConfig = {
         apiUrl: db.oltConfig?.apiUrl || '',
         oltModel: db.oltConfig?.oltModel || 'VSOL EPON V1600D',
@@ -2940,6 +3678,227 @@ export function createApiApp(): express.Express {
     } catch (err) {
       next(err);
     }
+  });
+
+  // Unified Network / OLT Dashboard Sync & Demo endpoints
+  app.post('/api/network/sync-now', requireAuth, async (req: AuthedRequest, res) => {
+    const emp = req.employee!;
+    if (
+      !emp.permissions.oltDashboard &&
+      !emp.permissions.networkDiagram &&
+      !emp.permissions.olt &&
+      !emp.permissions.mikrotik
+    ) {
+      res.status(403).json({ error: 'Permission denied for network dashboard sync.' });
+      return;
+    }
+
+    const syncRes = await runScheduledNetworkSync(true);
+    res.json({
+      ok: syncRes.errors.length === 0,
+      mikrotikSynced: syncRes.mikrotikSynced,
+      oltSynced: syncRes.oltSynced,
+      errors: syncRes.errors,
+      message:
+        syncRes.mikrotikSynced || syncRes.oltSynced
+          ? 'MikroTik ও OLT লাইভ স্ট্যাটাস সফলভাবে সিঙ্ক হয়েছে।'
+          : syncRes.errors.length > 0
+            ? syncRes.errors.join(' | ')
+            : 'কোনো REST/HTTP API URL সেট করা নেই (Push মোড অথবা API Setup পেজ ব্যবহার করুন)।',
+      customers: db.customers,
+      mikrotikSessions: db.mikrotikSessions || [],
+      oltOnus: db.oltOnus || [],
+      networkEvents: recentNetworkEvents.slice(0, 50),
+      networkSummary: buildNetworkConnectionSummary(db.mikrotikConfig, db.oltConfig),
+    });
+  });
+
+  app.post('/api/network/demo-preview', requireAuth, (req: AuthedRequest, res) => {
+    const emp = req.employee!;
+    if (!emp.permissions.oltDashboard && !emp.permissions.olt && !emp.permissions.mikrotik) {
+      res.status(403).json({ error: 'Permission denied for network preview.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const sessions = buildDemoMikrotikSessions(db.customers);
+    const onus = buildDemoVsolOnus(db.customers);
+
+    db.mikrotikSessions = sessions;
+    db.mikrotikConfig = {
+      apiUrl: db.mikrotikConfig?.apiUrl || '',
+      username: db.mikrotikConfig?.username || 'api-read',
+      password: db.mikrotikConfig?.password || '',
+      routerName: db.mikrotikConfig?.routerName || 'SpeedNet Core MikroTik',
+      mode: db.mikrotikConfig?.mode || 'rest',
+      autoSyncEnabled: db.mikrotikConfig?.autoSyncEnabled ?? true,
+      ingestSecret:
+        db.mikrotikConfig?.ingestSecret ||
+        process.env.MIKROTIK_INGEST_SECRET ||
+        generateIngestToken('mk'),
+      lastSyncAt: nowIso,
+      lastError: undefined,
+      isDemoPreview: true,
+    };
+
+    db.oltOnus = onus;
+    db.oltConfig = {
+      apiUrl: db.oltConfig?.apiUrl || '',
+      oltModel: db.oltConfig?.oltModel || 'VSOL EPON V1600D',
+      username: db.oltConfig?.username || 'admin',
+      password: db.oltConfig?.password || '',
+      opticalEndpointPath: db.oltConfig?.opticalEndpointPath || '/api/olt/onus',
+      mode: db.oltConfig?.mode || 'api',
+      autoSyncEnabled: db.oltConfig?.autoSyncEnabled ?? true,
+      ingestSecret:
+        db.oltConfig?.ingestSecret ||
+        process.env.VSOL_OLT_INGEST_SECRET ||
+        generateIngestToken('olt'),
+      lastSyncAt: nowIso,
+      lastError: undefined,
+      isDemoPreview: true,
+    };
+
+    saveDatabase(db);
+    res.json({
+      ok: true,
+      message: `${onus.length}টি ONU ও ${sessions.length}টি PPPoE সেশনের স্যাম্পল প্রিভিউ লোড হয়েছে।`,
+      mikrotikSessions: db.mikrotikSessions,
+      oltOnus: db.oltOnus,
+      networkSummary: buildNetworkConnectionSummary(db.mikrotikConfig, db.oltConfig),
+    });
+  });
+
+  // Update PON / Area / TJ Box / Distance directly from OLT Dashboard Pop-up Modal
+  app.put('/api/olt/onus/:id/location', requireAuth, async (req: AuthedRequest, res) => {
+    const emp = req.employee!;
+    if (
+      !emp.permissions.oltDashboard &&
+      !emp.permissions.networkDiagram &&
+      !emp.permissions.olt &&
+      !emp.permissions.pon &&
+      !emp.permissions.customers
+    ) {
+      res.status(403).json({ error: 'Permission denied to update ONU PON/TJ location.' });
+      return;
+    }
+
+    const onu = (db.oltOnus || []).find((o) => o.id === req.params.id);
+    if (!onu) {
+      res.status(404).json({ error: 'ONU record not found.' });
+      return;
+    }
+
+    const ponId = String(req.body?.ponId ?? '').trim().slice(0, 60);
+    if (ponId && !(db.pons || []).some((p) => p.id === ponId)) {
+      res.status(400).json({ error: 'Selected PON group not found.' });
+      return;
+    }
+
+    const area =
+      req.body?.area !== undefined ? String(req.body.area ?? '').trim().slice(0, 80) : undefined;
+    const tjNumber =
+      req.body?.tjNumber !== undefined
+        ? String(req.body.tjNumber ?? '').trim().slice(0, 40)
+        : undefined;
+    const rawOltToTj = req.body?.oltToTjMeters;
+    const parsedOltToTj =
+      rawOltToTj !== undefined && rawOltToTj !== null && rawOltToTj !== ''
+        ? Number(rawOltToTj)
+        : Number.NaN;
+    const oltToTjMeters =
+      rawOltToTj !== undefined
+        ? Number.isFinite(parsedOltToTj) && parsedOltToTj >= 0
+          ? Math.round(parsedOltToTj)
+          : null
+        : undefined;
+    const rawTjDist = req.body?.tjDistanceMeters;
+    const parsedTjDist =
+      rawTjDist !== undefined && rawTjDist !== null && rawTjDist !== ''
+        ? Number(rawTjDist)
+        : Number.NaN;
+    const tjDistanceMeters =
+      rawTjDist !== undefined
+        ? Number.isFinite(parsedTjDist) && parsedTjDist >= 0
+          ? Math.round(parsedTjDist)
+          : null
+        : undefined;
+
+    const rawOltDist = req.body?.distanceMeters;
+    const parsedOltDist =
+      rawOltDist !== undefined && rawOltDist !== null && rawOltDist !== ''
+        ? Number(rawOltDist)
+        : Number.NaN;
+    const distanceMeters =
+      rawOltDist !== undefined
+        ? Number.isFinite(parsedOltDist) && parsedOltDist >= 0
+          ? Math.round(parsedOltDist)
+          : null
+        : undefined;
+
+    const ponPort =
+      req.body?.ponPort !== undefined
+        ? String(req.body.ponPort ?? '').trim().slice(0, 40)
+        : undefined;
+
+    if (ponPort) onu.ponPort = ponPort;
+    if (tjNumber !== undefined) {
+      if (tjNumber) onu.tjNumber = tjNumber;
+      else delete onu.tjNumber;
+    }
+    if (oltToTjMeters !== undefined) {
+      onu.oltToTjMeters = oltToTjMeters;
+    }
+    if (tjDistanceMeters !== undefined) {
+      onu.tjDistanceMeters = tjDistanceMeters;
+    }
+    if (distanceMeters !== undefined) {
+      onu.distanceMeters = distanceMeters;
+    } else if (oltToTjMeters !== undefined && oltToTjMeters !== null && tjDistanceMeters !== undefined && tjDistanceMeters !== null) {
+      onu.distanceMeters = oltToTjMeters + tjDistanceMeters;
+    }
+
+    const matchedCustId = String(req.body?.customerId ?? '').trim();
+    const targetCustomer = matchedCustId
+      ? db.customers.find((c) => c.id === matchedCustId)
+      : db.customers.find(
+          (c) =>
+            (onu.custId && c.custId.toLowerCase() === onu.custId.toLowerCase()) ||
+            (onu.pppoeUsername &&
+              c.pppoeUsername?.toLowerCase() === onu.pppoeUsername.toLowerCase()) ||
+            (c.onuMac &&
+              normalizeMacAddress(c.onuMac) === normalizeMacAddress(onu.macOrSn))
+        );
+
+    const nowIso = new Date().toISOString();
+    if (targetCustomer) {
+      if (req.body?.ponId !== undefined) {
+        if (ponId) targetCustomer.ponId = ponId;
+        else delete targetCustomer.ponId;
+      }
+      if (area !== undefined) targetCustomer.area = area;
+      if (tjNumber !== undefined) {
+        if (tjNumber) targetCustomer.tjNumber = tjNumber;
+        else delete targetCustomer.tjNumber;
+      }
+      if (oltToTjMeters !== undefined) {
+        if (oltToTjMeters !== null) targetCustomer.oltToTjMeters = oltToTjMeters;
+        else delete targetCustomer.oltToTjMeters;
+      }
+      if (tjDistanceMeters !== undefined) {
+        if (tjDistanceMeters !== null) targetCustomer.tjDistanceMeters = tjDistanceMeters;
+        else delete targetCustomer.tjDistanceMeters;
+      }
+      targetCustomer.updatedAt = nowIso;
+    }
+
+    await persistDatabase(db);
+    res.json({
+      ok: true,
+      message: 'PON, TJ Box ও দূরত্বের তথ্য সেভ হয়েছে।',
+      oltOnus: db.oltOnus || [],
+      customers: db.customers,
+    });
   });
 
   // Express JSON error fallback so serverless routes never return opaque blank 500 HTML

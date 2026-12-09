@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildSanitizedPortableDatabase,
+  readAppsScriptTemplate,
+  sanitizeAndNormalizeDatabase,
   validateAppsScriptRedirectUrl,
   validateAppsScriptUrl,
 } from './sheetsStorage';
+import type { PortalDatabase } from './seedData';
 
 test('validateAppsScriptUrl accepts valid Google Apps Script Web App /exec URLs only', () => {
   const valid = validateAppsScriptUrl(
@@ -53,4 +57,125 @@ test('validateAppsScriptRedirectUrl allows script.googleusercontent.com and bloc
     validateAppsScriptRedirectUrl('https://169.254.169.254/latest/meta-data', base),
     null
   );
+});
+
+test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dates & preserves valid records', () => {
+  const dirtyDb: PortalDatabase = {
+    adminClaimed: true,
+    appsScriptUrl: 'https://script.google.com/macros/s/secret-url/exec',
+    pons: [
+      { id: 'pon-1', name: 'PON-1', createdAt: '2026-12-01T00:00:00Z' },
+    ],
+    areas: [
+      { id: 'area-1', ponId: 'pon-1', name: 'Rupsha East', createdAt: '2026-12-01T00:00:00Z' },
+      { id: 'area-orphan', ponId: 'pon-missing', name: 'Ghost Area', createdAt: '2026-12-01T00:00:00Z' },
+    ],
+    tjBoxes: [
+      {
+        id: 'tj-1',
+        ponId: 'pon-1',
+        name: '1',
+        area: 'Rupsha East',
+        parentTjId: 'tj-2', // cycle with tj-2!
+        splitterRatio: '1:4',
+        oltToTjMeters: 365.4,
+        measuredPowerDbm: -18.256,
+        createdAt: '2026-12-01T00:00:00Z',
+      },
+      {
+        id: 'tj-2',
+        ponId: 'pon-1',
+        name: 'tj 2',
+        parentTjId: 'tj-1',
+        splitterRatio: '1:8',
+        createdAt: '2026-12-01T00:00:00Z',
+      },
+    ],
+    customers: [
+      {
+        id: 'cust-1',
+        custId: '15011',
+        name: 'Jakir',
+        mobile: '01711000011',
+        packageName: '30M',
+        netBill: 600,
+        balance: 0,
+        expDate: '20-12-2026',
+        status: 'Active',
+        ponId: 'pon-missing',
+        tjNumber: '1',
+        oltToTjMeters: 365,
+        tjDistanceMeters: 55,
+        onuMac: 'e0-67-b3-11-22-33',
+        updatedAt: '2026-12-01T00:00:00Z',
+      },
+    ],
+    receipts: [],
+    employees: [],
+    oltOnus: [
+      {
+        id: 'onu-1',
+        ponPort: 'EPON0/1',
+        onuId: '1',
+        macOrSn: 'e0:67:b3:11:22:33',
+        status: 'Online',
+        onuRxDbm: -19.5,
+        oltRxDbm: -21.2,
+        distanceMeters: 420.2,
+        tjNumber: '1',
+      },
+    ],
+  };
+
+  const { database: clean, report } = sanitizeAndNormalizeDatabase(dirtyDb);
+  assert.equal(report.healthy, false);
+  assert.equal(clean.areas?.length, 1);
+  assert.equal(clean.tjBoxes?.[0].name, 'TJ-1');
+  assert.equal(clean.tjBoxes?.[0].oltToTjMeters, 365);
+  assert.equal(clean.tjBoxes?.[0].measuredPowerDbm, -18.26);
+  // Cycle must be broken
+  assert.equal(clean.tjBoxes?.[0].parentTjId, undefined);
+  // Customer normalized
+  assert.equal(clean.customers[0].expDate, '2026-12-20');
+  assert.equal(clean.customers[0].ponId, undefined);
+  assert.equal(clean.customers[0].tjNumber, 'TJ-1');
+  assert.equal(clean.customers[0].onuMac, 'E0:67:B3:11:22:33');
+  // ONU normalized
+  assert.equal(clean.oltOnus?.[0].tjNumber, 'TJ-1');
+  assert.equal(clean.oltOnus?.[0].distanceMeters, 420);
+
+  // Portable backup strips secret configs while keeping all 8 datasets
+  const portable = buildSanitizedPortableDatabase(dirtyDb);
+  assert.equal(portable.appsScriptUrl, undefined);
+  assert.equal(portable.mikrotikConfig, undefined);
+  assert.equal(portable.oltConfig, undefined);
+  assert.equal(portable.tjBoxes?.length, 2);
+  assert.equal(portable.oltOnus?.length, 1);
+});
+
+test('google-apps-script/Code.gs v2.0 template includes all 8 structured database tabs and new columns', () => {
+  const code = readAppsScriptTemplate();
+  assert.ok(code.includes("var SCHEMA_VERSION = '2.0';"));
+  for (const sheet of [
+    'Customers',
+    'Payments_Invoices',
+    'Employees',
+    'PON_Groups',
+    'PON_Areas',
+    'TJ_Splitters',
+    'OLT_ONUs',
+    'Portal_Meta',
+  ]) {
+    assert.ok(code.includes(`'${sheet}'`), `Code.gs missing sheet tab ${sheet}`);
+  }
+  for (const col of [
+    'OLT To TJ (m)',
+    'TJ Distance (m)',
+    'Last Logout',
+    'Parent TJ ID',
+    'Splitter Ratio',
+    'Measured Power (dBm)',
+  ]) {
+    assert.ok(code.includes(col), `Code.gs missing column ${col}`);
+  }
 });

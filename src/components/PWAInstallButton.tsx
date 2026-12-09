@@ -1,5 +1,6 @@
 import { Download, MonitorDown, Share, Smartphone, X } from 'lucide-react';
 import { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
 interface PWAInstallButtonProps {
@@ -56,65 +57,70 @@ export function PWAInstallButton({ variant = 'header' }: PWAInstallButtonProps) 
         </span>
       </button>
 
-      {showFloatingBanner && (
-        <div
-          role="region"
-          aria-label="App install shortcut prompt"
-          className="fixed bottom-24 lg:bottom-5 right-4 z-40 max-w-xs glass-panel rounded-2xl p-3.5 shadow-2xl border border-emerald-500/35 flex items-start gap-3 no-print"
-        >
-          <img
-            src="/icon.svg"
-            alt="SpeedNet Rupsha WiFi icon"
-            className="h-10 w-10 rounded-xl shrink-0 shadow-sm"
-          />
-          <div className="min-w-0 flex-1">
-            <p className="text-xs font-extrabold text-slate-900 dark:text-white leading-tight">
-              Install SpeedNet App
-            </p>
-            <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 leading-snug">
-              ব্রাউজার থেকে সরাসরি হোম স্ক্রিন বা ডেস্কটপ শর্টকাট তৈরি করুন।
-            </p>
-            <div className="mt-2.5 flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void handleInstallClick()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 px-3 py-1.5 text-[11px] font-bold text-white shadow-sm hover:from-emerald-700 hover:to-teal-700"
-              >
-                <Download className="h-3 w-3" />
-                Install Now
-              </button>
-              <button
-                type="button"
-                onClick={dismissFloatingBanner}
-                className="rounded-lg px-2 py-1.5 text-[11px] font-semibold text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200"
-              >
-                Later
-              </button>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={dismissFloatingBanner}
-            aria-label="Close install prompt"
-            className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-0.5"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
-
-      {showGuideModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4 no-print"
-          onClick={() => setShowGuideModal(false)}
-        >
+      {showFloatingBanner &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="pwa-install-guide-title"
-            className="glass-panel w-full max-w-md rounded-3xl p-6 shadow-2xl border border-white/60 dark:border-slate-700/70"
-            onClick={(e) => e.stopPropagation()}
+            role="region"
+            aria-label="App install shortcut prompt"
+            className="fixed bottom-24 lg:bottom-5 right-4 z-[90] max-w-xs rounded-2xl bg-white dark:bg-slate-900 p-3.5 shadow-2xl border border-emerald-500/35 flex items-start gap-3 no-print"
           >
+            <img
+              src="/icon.svg"
+              alt="SpeedNet Rupsha WiFi icon"
+              className="h-10 w-10 rounded-xl shrink-0 shadow-sm"
+            />
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-extrabold text-slate-900 dark:text-white leading-tight">
+                Install SpeedNet App
+              </p>
+              <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 leading-snug">
+                ব্রাউজার থেকে সরাসরি হোম স্ক্রিন বা ডেস্কটপ শর্টকাট তৈরি করুন।
+              </p>
+              <div className="mt-2.5 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleInstallClick()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 px-3 py-1.5 text-[11px] font-bold text-white shadow-sm hover:from-emerald-700 hover:to-teal-700"
+                >
+                  <Download className="h-3 w-3" />
+                  Install Now
+                </button>
+                <button
+                  type="button"
+                  onClick={dismissFloatingBanner}
+                  className="rounded-lg px-2 py-1.5 text-[11px] font-semibold text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200"
+                >
+                  Later
+                </button>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={dismissFloatingBanner}
+              aria-label="Close install prompt"
+              className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-0.5"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>,
+          document.body
+        )}
+
+      {showGuideModal &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4 no-print"
+            onClick={() => setShowGuideModal(false)}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="pwa-install-guide-title"
+              className="w-full max-w-md rounded-3xl bg-white dark:bg-slate-900 p-6 shadow-2xl border border-slate-200 dark:border-slate-700"
+              onClick={(e) => e.stopPropagation()}
+            >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3">
                 <img
@@ -197,8 +203,9 @@ export function PWAInstallButton({ variant = 'header' }: PWAInstallButtonProps) 
               বুঝেছি
             </button>
           </div>
-        </div>
-      )}
+        </div>,
+          document.body
+        )}
     </>
   );
 }

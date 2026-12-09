@@ -20,7 +20,9 @@ const EXISTING: Customer[] = [
     balance: -525,
     expDate: '2026-11-28',
     status: 'Active',
+    pppoeUsername: 'jakir_15011',
     area: 'Rupsha East',
+    lastLogout: '2026-11-28 08:15',
     lastPaymentDate: '2026-10-28',
     lastInvoiceNo: 'INV-2026-0001',
     updatedAt: '2026-11-25T00:00:00Z',
@@ -82,7 +84,7 @@ test('parseSpreadsheetMatrix detects status-only and balance-only changes on dup
     [...TEMPLATE_29_COLUMNS],
     // Exact duplicate with slightly differently formatted mobile -> unchanged (skip)
     [
-      '1', '15011', 'jakir', 'Jakir Munsi', '50 Mbps', '-525', '2026-11-28', '', '+8801711-223344',
+      '1', '15011', 'jakir_15011', 'Jakir Munsi', '50 Mbps', '-525', '2026-11-28', '2026-11-28 08:15', '+8801711-223344',
       '', 'Active', '', '', '', 'Rupsha East', '', '', '', '525', '', '', '', '', '', '', '', '', '', '',
     ],
   ];
@@ -96,7 +98,7 @@ test('parseSpreadsheetMatrix detects status-only and balance-only changes on dup
     new Array(TEMPLATE_29_COLUMNS.length).fill(''),
     [...TEMPLATE_29_COLUMNS],
     [
-      '1', '15011', 'jakir', 'Jakir Munsi', '50 Mbps', '-525', '2026-11-28', '', '01711223344',
+      '1', '15011', 'jakir_15011', 'Jakir Munsi', '50 Mbps', '-525', '2026-11-28', '2026-11-28 08:15', '01711223344',
       '', 'Disabled', '', '', '', 'Rupsha East', '', '', '', '525', '', '', '', '', '', '', '', '', '', '',
     ],
   ];
@@ -250,4 +252,67 @@ test('Due-to-Paid CSV upload infers 27 Nov payment date when uploaded on 30 Nov 
   assert.equal(parsedExplicit.rows[0].paymentDetected, true);
   assert.equal(parsedExplicit.rows[0].lastPaymentDate, '2026-11-27');
   assert.ok(parsedExplicit.rows[0].changes?.includes('পেমেন্ট করেছে ৩ দিন আগে'));
+});
+
+test('Username maps to PPPoE ID and bill-only re-upload preserves existing system fields', () => {
+  const savedSystemCustomer: Customer[] = [
+    {
+      id: 'c-sys-1',
+      custId: '15088',
+      name: 'Rony Mia',
+      mobile: '01711889900',
+      packageName: '50 Mbps',
+      netBill: 525,
+      balance: -525,
+      expDate: '2026-12-05',
+      status: 'Active',
+      ponId: 'pon-2',
+      area: 'Custom PON Area',
+      tjNumber: 'TJ-09',
+      pppoeUsername: 'rony_pppoe',
+      onuMac: 'AA:BB:CC:DD:EE:FF',
+      lastInvoiceNo: 'INV-2026-0099',
+      newConnectionUntil: '2026-12-30',
+      updatedAt: '2026-12-01T00:00:00Z',
+    },
+  ];
+
+  // Upload sheet matched strictly by Username (PPPoE ID) with updated bill/balance & different CSV area
+  const billUpdateMatrix: unknown[][] = [
+    ['Username', 'Net Bill', 'Balance', 'Exp Date', 'Area'],
+    ['rony_pppoe', '600', '0', '2027-01-05', 'Generic Radius Area'],
+  ];
+
+  const parsed = parseSpreadsheetMatrix(billUpdateMatrix, savedSystemCustomer, '2026-12-09');
+  assert.equal(parsed.error, undefined);
+  assert.equal(parsed.rows.length, 1);
+  assert.equal(parsed.rows[0].action, 'update');
+  assert.equal(parsed.rows[0].custId, '15088');
+  assert.equal(parsed.rows[0].pppoeUsername, 'rony_pppoe');
+  assert.equal(parsed.rows[0].name, 'Rony Mia');
+  assert.equal(parsed.rows[0].netBill, 600);
+  assert.equal(parsed.rows[0].balance, 0);
+  assert.equal(parsed.rows[0].area, 'Custom PON Area');
+
+  const mergedCopy: Customer[] = [{ ...savedSystemCustomer[0] }];
+  const mergeRes = mergeUploadedCustomers(mergedCopy, parsed.rows, {
+    today: '2026-12-09',
+    nowIso: '2026-12-09T12:00:00Z',
+    createId: () => 'cust-unused',
+  });
+  assert.equal(mergeRes.updated, 1);
+  assert.equal(mergedCopy[0].ponId, 'pon-2');
+  assert.equal(mergedCopy[0].area, 'Custom PON Area');
+  assert.equal(mergedCopy[0].tjNumber, 'TJ-09');
+  assert.equal(mergedCopy[0].onuMac, 'AA:BB:CC:DD:EE:FF');
+  assert.equal(mergedCopy[0].lastInvoiceNo, 'INV-2026-0099');
+  assert.equal(mergedCopy[0].netBill, 600);
+  assert.equal(mergedCopy[0].balance, 0);
+
+  // New upload with Username in 29-col format sets pppoeUsername on brand-new customer
+  const csv = generateSample29ColumnCSV();
+  const buf = new TextEncoder().encode(csv).buffer;
+  const newParsed = parseUploadedFileBuffer(buf, [], '2026-11-28');
+  assert.equal(newParsed.rows[0].pppoeUsername, 'jakir_15011');
+  assert.equal(newParsed.rows[0].lastLogout, '2026-11-28 08:15');
 });

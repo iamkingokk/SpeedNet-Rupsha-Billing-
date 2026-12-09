@@ -1,4 +1,5 @@
 import { LogOut, Menu, Moon, RefreshCw, Sun, Wifi } from 'lucide-react';
+import type { ReactNode } from 'react';
 import type { EmployeePublic, NavSection } from '../types/portal';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -7,6 +8,7 @@ interface HeaderBarProps {
   employee: EmployeePublic;
   darkMode: boolean;
   refreshing: boolean;
+  notificationSlot?: ReactNode;
   onToggleTheme: () => void;
   onRefresh: () => void;
   onLogout: () => void;
@@ -20,8 +22,18 @@ const SECTION_META: Record<NavSection, { title: string; mobileTitle?: string; su
   paidCustomers: { title: 'Paid Customers', subtitle: 'পেইড গ্রাহক ও ইনভয়েস' },
   customers: { title: 'Customers', subtitle: 'সকল ইন্টারনেট গ্রাহক' },
   pon: { title: 'PON & Area', mobileTitle: 'PON', subtitle: 'পন ও এরিয়া গ্রুপ ব্যবস্থাপনা' },
-  mikrotik: { title: 'MikroTik API', mobileTitle: 'MikroTik', subtitle: 'লাইভ PPPoE অনলাইন ও সেশন মনিটর' },
-  olt: { title: 'VSOL OLT API', mobileTitle: 'VSOL OLT', subtitle: 'ONU dBm · লেজার পাওয়ার · দূরত্ব (মিটার)' },
+  oltDashboard: {
+    title: 'OLT Dashboard',
+    mobileTitle: 'OLT Monitor',
+    subtitle: 'ONU লেজার · PON · সিগন্যাল dBm · আপটাইম · আপলোড/ডাউনলোড',
+  },
+  networkDiagram: {
+    title: 'Network Diagram',
+    mobileTitle: 'Diagram',
+    subtitle: 'FTTX ফাইবার টপোলজি · OLT → PON → TJ/Splitter → ONU',
+  },
+  mikrotik: { title: 'MikroTik API', mobileTitle: 'MikroTik API', subtitle: 'রাউটার API কানেকশন সেটআপ' },
+  olt: { title: 'VSOL OLT API', mobileTitle: 'OLT API', subtitle: 'ওএলটি API কানেকশন সেটআপ' },
   dataUpload: { title: 'Data Upload', subtitle: '২৯ কলাম এক্সেল ও সিএসভি' },
   appsScript: { title: 'Apps Script', subtitle: 'গুগল শিট ডাটাবেজ API' },
   discord: { title: 'Discord Webhook', mobileTitle: 'Discord', subtitle: 'অটো রিমাইন্ডার ও ওয়েবহুক' },
@@ -33,6 +45,7 @@ export function HeaderBar({
   employee,
   darkMode,
   refreshing,
+  notificationSlot,
   onToggleTheme,
   onRefresh,
   onLogout,
@@ -76,6 +89,7 @@ export function HeaderBar({
       </div>
 
       <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        {notificationSlot}
         <PWAInstallButton variant="header" />
 
         <button

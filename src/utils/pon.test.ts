@@ -1,15 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  collectUniqueAreaOptions,
+  collectUniqueTjOptions,
   createDefaultPonGroups,
   filterCustomersByPonAndArea,
   formatCustomerLocationTag,
   formatTjLabel,
   getAreasForPon,
+  getTjsForPon,
   resolveCustomerPonId,
   summarizePonGroups,
+  summarizePonTjs,
 } from './pon';
-import type { Customer, PonArea } from '../types/portal';
+import type { Customer, PonArea, PonTjBox } from '../types/portal';
 
 const REF_DATE = '2026-12-08';
 
@@ -185,5 +189,99 @@ test('filterCustomersByPonAndArea filters by PON, Area, Unassigned, and TJ/PON s
   assert.deepEqual(
     tjNumFiltered.map((c) => c.custId),
     ['15012']
+  );
+});
+
+test('getTjsForPon, summarizePonTjs, and filterCustomersByPonAndArea organize TJs inside each PON', () => {
+  const pons = createDefaultPonGroups();
+  const tjBoxes: PonTjBox[] = [
+    {
+      id: 'tj-1',
+      ponId: 'pon-1',
+      name: 'TJ-01',
+      area: 'Rupsha Bazar',
+      oltToTjMeters: 365,
+      createdAt: '2026-12-08T00:00:00Z',
+    },
+    {
+      id: 'tj-2',
+      ponId: 'pon-2',
+      name: 'TJ-08',
+      area: 'Naihati',
+      oltToTjMeters: 790,
+      createdAt: '2026-12-08T00:00:00Z',
+    },
+  ];
+
+  assert.equal(getTjsForPon(tjBoxes, 'pon-1').length, 1);
+  assert.equal(getTjsForPon(tjBoxes, 'pon-1')[0].name, 'TJ-01');
+
+  // Empty PON-3 TJs vs PON-1 TJs + customer-derived TJ-12 inside PON-1
+  const summary = summarizePonTjs({
+    pons,
+    areas: AREAS,
+    tjBoxes,
+    customers: CUSTOMERS,
+    referenceDate: REF_DATE,
+    ponId: 'pon-1',
+  });
+  assert.equal(summary.length, 2); // TJ-01 (saved) and TJ-12 (derived from CUSTOMERS[0])
+  assert.equal(summary[0].name, 'TJ-01');
+  assert.equal(summary[0].oltToTjMeters, 365);
+  assert.equal(summary[1].name, 'TJ-12');
+  assert.equal(summary[1].customerCount, 1);
+
+  const byTjOnly = filterCustomersByPonAndArea({
+    customers: CUSTOMERS,
+    pons,
+    areas: AREAS,
+    tjBoxes,
+    selectedPonId: 'pon-2',
+    selectedAreaName: 'all',
+    selectedTjLabel: 'TJ-08',
+  });
+  assert.deepEqual(
+    byTjOnly.map((c) => c.custId),
+    ['15012']
+  );
+
+  const areaOptionsAll = collectUniqueAreaOptions({
+    areas: AREAS,
+    tjBoxes,
+    customers: CUSTOMERS,
+    pons,
+    ponId: 'all',
+  });
+  assert.deepEqual(areaOptionsAll, ['Naihati', 'Rupsha Bazar', 'Rupsha East']);
+
+  const areaOptionsPon1 = collectUniqueAreaOptions({
+    areas: AREAS,
+    tjBoxes,
+    customers: CUSTOMERS,
+    pons,
+    ponId: 'pon-1',
+  });
+  assert.deepEqual(areaOptionsPon1, ['Rupsha Bazar', 'Rupsha East']);
+
+  const tjOptionsPon2 = collectUniqueTjOptions({
+    tjBoxes,
+    customers: CUSTOMERS,
+    areas: AREAS,
+    pons,
+    ponId: 'pon-2',
+  });
+  assert.deepEqual(tjOptionsPon2, ['TJ-08']);
+
+  const noAreaOnly = filterCustomersByPonAndArea({
+    customers: CUSTOMERS,
+    pons,
+    areas: AREAS,
+    tjBoxes,
+    selectedPonId: 'all',
+    selectedAreaName: '__none__',
+  });
+  assert.deepEqual(
+    noAreaOnly.map((c) => c.custId),
+    ['15013']
   );
 });

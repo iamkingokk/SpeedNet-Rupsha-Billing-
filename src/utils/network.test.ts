@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { Customer } from '../types/portal';
 import {
+  buildOltDashboardSummary,
   classifyOpticalSignal,
   formatDbm,
   formatDistanceMeters,
@@ -9,6 +10,7 @@ import {
   normalizeMacAddress,
   parseMikrotikSessionsPayload,
   parseVsolOltOnuPayload,
+  resolveFiberDistanceBreakdown,
 } from './network';
 
 const sampleCustomer: Customer = {
@@ -121,4 +123,198 @@ test('getCustomerNetworkTelemetry links MikroTik session and VSOL OLT ONU to cus
   assert.equal(telemetry.signalHealth.level, 'good');
   assert.equal(telemetry.hasMikrotikMatch, true);
   assert.equal(telemetry.hasOltMatch, true);
+});
+
+test('buildOltDashboardSummary computes totals, PON breakdown, alerts, dBm buckets, and ONU ledger', () => {
+  const customers: Customer[] = [
+    sampleCustomer,
+    {
+      id: 'cust-2',
+      custId: '15012',
+      name: 'Expired User',
+      mobile: '01811000012',
+      packageName: '30 Mbps',
+      netBill: 400,
+      balance: -400,
+      expDate: '2026-12-01',
+      status: 'Active',
+      pppoeUsername: 'exp_15012',
+      onuMac: 'B4:A5:AC:44:55:66',
+      tjNumber: 'TJ-04',
+      tjDistanceMeters: 85,
+      lastLogout: '2026-12-08 22:10',
+      updatedAt: '2026-12-08T00:00:00Z',
+    },
+  ];
+
+  const sessions = parseMikrotikSessionsPayload([
+    {
+      name: 'jakir_15011',
+      address: '10.10.20.15',
+      uptime: '3d 12h 15m',
+      'caller-id': 'E0:67:B3:11:22:33',
+      uploadBytes: 2048000,
+      downloadBytes: 9048000,
+      online: true,
+    },
+    {
+      name: 'exp_15012',
+      disabled: 'true',
+      profile: 'expired',
+      online: false,
+      lastLog: '2026-12-08 22:10',
+    },
+  ]);
+
+  const onus = parseVsolOltOnuPayload([
+    {
+      ponPort: 'EPON0/1',
+      onuId: '1',
+      macOrSn: 'E0:67:B3:11:22:33',
+      status: 'Online',
+      onuRxDbm: -19.5,
+      oltRxDbm: -21.2,
+      distanceMeters: 420,
+      tjNumber: 'TJ-01',
+      tjDistanceMeters: 60,
+      powerStatus: 'Power On',
+      lastLog: 'Online since 3d ago',
+    },
+    {
+      ponPort: 'EPON0/1',
+      onuId: '2',
+      macOrSn: 'AA:AA:AA:AA:AA:02',
+      status: 'Online',
+      onuRxDbm: -26.4,
+      oltRxDbm: -28.0,
+      distanceMeters: 1100,
+      uptime: '12h 05m',
+      uploadBytes: 1024000,
+      downloadBytes: 4096000,
+    },
+    {
+      ponPort: 'EPON0/2',
+      onuId: '1',
+      macOrSn: 'B4:A5:AC:44:55:66',
+      status: 'LOS',
+      onuRxDbm: -32.1,
+      oltRxDbm: null,
+      distanceMeters: 850,
+    },
+  ]);
+
+  const summary = buildOltDashboardSummary({
+    onus,
+    mikrotikSessions: sessions,
+    customers,
+    referenceDate: '2026-12-09',
+  });
+
+  assert.equal(summary.totals.totalOnus, 3);
+  assert.equal(summary.totals.onlineOnus, 2);
+  assert.equal(summary.totals.offlineOrLosTotal, 1);
+  assert.equal(summary.totals.losOnus, 1);
+  assert.equal(summary.totals.goodDbmCount, 1);
+  assert.equal(summary.totals.weakDbmCount, 1);
+  assert.equal(summary.totals.criticalDbmCount, 1);
+  assert.equal(summary.totals.activeAlerts, 2); // Weak ONU + LOS/Expired ONU
+  assert.equal(summary.totals.activeUserCount, 1);
+  assert.equal(summary.totals.expiredUserCount, 1);
+  assert.equal(summary.ponBreakdown.length, 2);
+  assert.equal(summary.ponBreakdown[0].ponPort, 'EPON0/1');
+  assert.equal(summary.ponBreakdown[0].total, 2);
+  assert.equal(summary.ponBreakdown[0].online, 2);
+  assert.equal(summary.ponBreakdown[0].minDistanceMeters, 420);
+  assert.equal(summary.ponBreakdown[0].maxDistanceMeters, 1100);
+  assert.equal(summary.ponBreakdown[0].avgDistanceMeters, 760);
+  assert.deepEqual(summary.ponBreakdown[0].tjBoxes, ['TJ-01']);
+  assert.equal(summary.ponBreakdown[1].ponPort, 'EPON0/2');
+  assert.equal(summary.ponBreakdown[1].online, 0);
+  assert.equal(summary.ponBreakdown[1].losCount, 1);
+
+  assert.equal(summary.tjBreakdown.length, 2);
+  assert.equal(summary.tjBreakdown[0].tjLabel, 'TJ-01');
+  assert.equal(summary.tjBreakdown[0].avgOltDistanceMeters, 420);
+  assert.equal(summary.tjBreakdown[0].avgTjDistanceMeters, 60);
+  assert.equal(summary.tjBreakdown[1].tjLabel, 'TJ-04');
+  assert.equal(summary.tjBreakdown[1].avgOltDistanceMeters, 850);
+  assert.equal(summary.tjBreakdown[1].avgTjDistanceMeters, 85);
+
+  assert.equal(summary.ledgerRows[0].pppoeUsername, 'jakir_15011');
+  assert.equal(summary.ledgerRows[0].userAccountStatus, 'Active');
+  assert.equal(summary.ledgerRows[0].uploadBytes, 2048000);
+  assert.equal(summary.ledgerRows[0].downloadBytes, 9048000);
+  assert.equal(summary.ledgerRows[0].uptime, '3d 12h 15m');
+  assert.equal(summary.ledgerRows[0].tjLabel, 'TJ-01');
+  assert.equal(summary.ledgerRows[0].tjDistanceMeters, 60);
+  assert.equal(summary.ledgerRows[2].userAccountStatus, 'Expired');
+  assert.equal(summary.ledgerRows[2].tjLabel, 'TJ-04');
+  assert.equal(summary.ledgerRows[2].tjDistanceMeters, 85);
+  assert.equal(summary.ledgerRows[2].lastLog, '2026-12-08 22:10');
+});
+
+test('resolveFiberDistanceBreakdown and buildOltDashboardSummary compute total OLT-to-User distance across PON and TJ', () => {
+  const fromOlt = resolveFiberDistanceBreakdown({
+    oltOpticalMeters: 420,
+    tjToUserMeters: 55,
+  });
+  assert.equal(fromOlt.totalOltToUserMeters, 420);
+  assert.equal(fromOlt.oltToTjMeters, 365);
+  assert.equal(fromOlt.source, 'olt');
+
+  const fromManual = resolveFiberDistanceBreakdown({
+    oltOpticalMeters: null,
+    oltToTjMeters: 365,
+    tjToUserMeters: 55,
+  });
+  assert.equal(fromManual.totalOltToUserMeters, 420);
+  assert.equal(fromManual.source, 'calculated');
+
+  const onus = parseVsolOltOnuPayload([
+    {
+      id: 'onu-salam',
+      ponPort: 'EPON0/2',
+      onuId: '1',
+      macOrSn: '4C:5E:0C:77:88:99',
+      status: 'Online',
+      onuRxDbm: -20.5,
+      oltRxDbm: -22.0,
+      distanceMeters: 890,
+      tjNumber: 'TJ-03',
+      tjDistanceMeters: 95,
+    },
+    {
+      id: 'onu-rahim',
+      ponPort: 'EPON0/2',
+      onuId: '2',
+      macOrSn: 'A4:2B:B0:22:33:44',
+      status: 'Online',
+      onuRxDbm: -23.5,
+      oltRxDbm: -25.0,
+      distanceMeters: null,
+      tjNumber: 'TJ-03',
+      tjDistanceMeters: 70,
+    },
+  ]);
+
+  const summary = buildOltDashboardSummary({
+    onus,
+    mikrotikSessions: [],
+    customers: [],
+    referenceDate: '2026-12-09',
+  });
+
+  assert.equal(summary.ledgerRows[0].oltToTjMeters, 795);
+  assert.equal(summary.ledgerRows[0].totalOltToUserMeters, 890);
+  // Second user on same EPON0/2 + TJ-03 inherits 795m OLT->TJ and totals 795 + 70 = 865m
+  assert.equal(summary.ledgerRows[1].oltToTjMeters, 795);
+  assert.equal(summary.ledgerRows[1].totalOltToUserMeters, 865);
+  assert.equal(summary.tjBreakdown[0].oltToTjMeters, 795);
+  assert.equal(summary.tjBreakdown[0].minOltDistanceMeters, 865);
+  assert.equal(summary.tjBreakdown[0].maxOltDistanceMeters, 890);
+  assert.equal(summary.tjBreakdown[0].bestOnuRxDbm, -20.5);
+  assert.equal(summary.tjBreakdown[0].worstOnuRxDbm, -23.5);
+  assert.equal(summary.tjBreakdown[0].avgOnuRxDbm, -22);
+  assert.equal(summary.tjBreakdown[0].avgOltRxDbm, -23.5);
+  assert.equal(summary.tjBreakdown[0].signalHealth.level, 'good');
 });

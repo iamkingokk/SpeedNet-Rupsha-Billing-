@@ -6,6 +6,7 @@ import {
   normalizeBdMobile as normalizeMobile,
   parseFlexibleDate,
 } from './billing.js';
+import { normalizeMacAddress } from './network.js';
 import {
   inferPaymentDateFromUpload,
   mergeUploadedCustomers,
@@ -61,6 +62,17 @@ function normalizeHeader(value: unknown): string {
 
 const HEADER_ALIASES: Record<string, string[]> = {
   custId: ['custid', 'customerid', 'id', 'internetid', 'userid'],
+  pppoeUsername: [
+    'username',
+    'pppoe',
+    'pppoeid',
+    'pppoeusername',
+    'pppoeuser',
+    'mikrotikuser',
+    'mikrotikusername',
+    'login',
+    'user',
+  ],
   name: ['name', 'customername', 'fullname', 'clientname'],
   mobile: ['mobile', 'phone', 'mobileno', 'phonenumber', 'contact'],
   packageName: ['package', 'packagename', 'plan', 'speed'],
@@ -70,6 +82,8 @@ const HEADER_ALIASES: Record<string, string[]> = {
   status: ['status', 'state'],
   area: ['area', 'zone', 'location'],
   tjNumber: ['tj', 'tjno', 'tjnumber', 'tjbox', 'tjboxno', 'tjtag'],
+  onuMac: ['onumac', 'mac', 'macaddress', 'onusn', 'callerid'],
+  lastLogout: ['lastlogout', 'lastlog', 'lastseen', 'lastoffline', 'lastdisconnect'],
   paymentDate: [
     'paymentdate',
     'paiddate',
@@ -105,6 +119,7 @@ function scoreHeaderRow(row: unknown[]): number {
   const map = findHeaderColumnIndexes(row);
   let score = 0;
   if ('custId' in map) score += 3;
+  if ('pppoeUsername' in map) score += 2;
   if ('name' in map) score += 3;
   if ('mobile' in map) score += 2;
   if ('packageName' in map) score += 2;
@@ -182,19 +197,25 @@ export function parseSpreadsheetMatrix(
     .map((h) => String(h ?? '').trim())
     .filter(Boolean);
 
-  if (!('custId' in colMap) || !('name' in colMap)) {
+  if (!('custId' in colMap) && !('pppoeUsername' in colMap)) {
     return {
       headerRowIndex: headerIdx + 1,
       totalDataRows: 0,
       rows: [],
       detectedColumns,
-      error: 'Missing mandatory "Cust ID" or "Name" column in header row.',
+      error: 'Missing mandatory "Cust ID" or "Username" (PPPoE ID) column in header row.',
     };
   }
 
   const existingById = new Map<string, Customer>();
+  const existingByPppoe = new Map<string, Customer>();
   for (const c of existingCustomers) {
-    existingById.set(c.custId.trim().toLowerCase(), c);
+    if (c.custId.trim()) {
+      existingById.set(c.custId.trim().toLowerCase(), c);
+    }
+    if (c.pppoeUsername && c.pppoeUsername.trim()) {
+      existingByPppoe.set(c.pppoeUsername.trim().toLowerCase(), c);
+    }
   }
 
   const seenInFile = new Map<string, number>();
@@ -207,10 +228,21 @@ export function parseSpreadsheetMatrix(
     }
 
     const rowNumber = i + 1; // 1-based Excel row number
-    const custId = String(rawRow[colMap.custId] ?? '').trim();
-    const name = String(rawRow[colMap.name] ?? '').trim();
+    const rawCustId = 'custId' in colMap ? String(rawRow[colMap.custId] ?? '').trim() : '';
+    const rawPppoeUsername =
+      'pppoeUsername' in colMap
+        ? String(rawRow[colMap.pppoeUsername] ?? '').trim().slice(0, 80)
+        : '';
+    const existing =
+      (rawCustId ? existingById.get(rawCustId.toLowerCase()) : undefined) ||
+      (rawPppoeUsername ? existingByPppoe.get(rawPppoeUsername.toLowerCase()) : undefined) ||
+      (rawPppoeUsername ? existingById.get(rawPppoeUsername.toLowerCase()) : undefined);
+
+    const custId = rawCustId || existing?.custId || rawPppoeUsername;
     const key = custId.toLowerCase();
-    const existing = custId ? existingById.get(key) : undefined;
+    const rawName = 'name' in colMap ? String(rawRow[colMap.name] ?? '').trim() : '';
+    const name = rawName || existing?.name || '';
+    const pppoeUsername = rawPppoeUsername || existing?.pppoeUsername || undefined;
 
     const rawMobile = 'mobile' in colMap ? String(rawRow[colMap.mobile] ?? '').trim() : '';
     const mobile = rawMobile ? normalizeMobile(rawMobile) : '';
@@ -239,10 +271,19 @@ export function parseSpreadsheetMatrix(
     const expDate = parsedExp || existing?.expDate || referenceDate;
 
     const rawArea = 'area' in colMap ? String(rawRow[colMap.area] ?? '').trim() : '';
-    const area = rawArea || existing?.area || '';
+    const area =
+      existing?.ponId && existing?.area
+        ? existing.area
+        : rawArea || existing?.area || '';
     const rawTjNumber =
       'tjNumber' in colMap ? String(rawRow[colMap.tjNumber] ?? '').trim().slice(0, 40) : '';
     const tjNumber = rawTjNumber || existing?.tjNumber || '';
+    const rawOnuMac =
+      'onuMac' in colMap ? String(rawRow[colMap.onuMac] ?? '').trim().slice(0, 40) : '';
+    const onuMac = rawOnuMac ? normalizeMacAddress(rawOnuMac) : existing?.onuMac || '';
+    const rawLastLogout =
+      'lastLogout' in colMap ? String(rawRow[colMap.lastLogout] ?? '').trim().slice(0, 60) : '';
+    const lastLogout = rawLastLogout || existing?.lastLogout || '';
 
     const rawStatus = 'status' in colMap ? rawRow[colMap.status] : '';
     const status = normalizeStatus(rawStatus, expDate, referenceDate, existing?.status);
@@ -263,9 +304,12 @@ export function parseSpreadsheetMatrix(
         expDate,
         status,
         area,
+        ...(pppoeUsername ? { pppoeUsername } : {}),
         ...(tjNumber ? { tjNumber } : {}),
+        ...(onuMac ? { onuMac } : {}),
+        ...(lastLogout ? { lastLogout } : {}),
         action: 'invalid',
-        error: !custId ? 'Missing Cust ID' : 'Missing Customer Name',
+        error: !custId ? 'Missing Cust ID / Username' : 'Missing Customer Name',
       });
       continue;
     }
@@ -282,9 +326,12 @@ export function parseSpreadsheetMatrix(
         balance >= 0 && expDate > existing.expDate && status !== 'Disabled';
       paymentDetected = wasDueNowPaid || expExtendedWhilePaid;
 
-      if (existing.name !== name) changes.push(`Name: ${existing.name} → ${name}`);
+      if (rawName && existing.name !== name) changes.push(`Name: ${existing.name} → ${name}`);
       if (mobile && existingMobile !== mobile) {
         changes.push(`Mobile: ${existing.mobile || '—'} → ${mobile}`);
+      }
+      if (rawPppoeUsername && (existing.pppoeUsername || '') !== rawPppoeUsername) {
+        changes.push(`PPPoE ID: ${existing.pppoeUsername || '—'} → ${rawPppoeUsername}`);
       }
       if (rawPackage && existing.packageName !== rawPackage) {
         changes.push(`Package: ${existing.packageName} → ${rawPackage}`);
@@ -301,11 +348,17 @@ export function parseSpreadsheetMatrix(
       if (existing.status !== status) {
         changes.push(`Status: ${existing.status} → ${status}`);
       }
-      if (rawArea && (existing.area || '') !== rawArea) {
+      if (rawArea && (!existing.ponId || !existing.area) && (existing.area || '') !== rawArea) {
         changes.push(`Area: ${existing.area || '—'} → ${rawArea}`);
       }
       if (rawTjNumber && (existing.tjNumber || '') !== rawTjNumber) {
         changes.push(`TJ: ${existing.tjNumber || '—'} → ${rawTjNumber}`);
+      }
+      if (rawOnuMac && onuMac && (existing.onuMac || '') !== onuMac) {
+        changes.push(`ONU MAC: ${existing.onuMac || '—'} → ${onuMac}`);
+      }
+      if (rawLastLogout && (existing.lastLogout || '') !== rawLastLogout) {
+        changes.push(`Last Log: ${rawLastLogout}`);
       }
 
       if (paymentDetected) {
@@ -341,7 +394,10 @@ export function parseSpreadsheetMatrix(
       expDate,
       status,
       area,
+      ...(pppoeUsername ? { pppoeUsername } : {}),
       ...(tjNumber ? { tjNumber } : {}),
+      ...(onuMac ? { onuMac } : {}),
+      ...(lastLogout ? { lastLogout } : {}),
       lastPaymentDate,
       paymentDetected,
       action,

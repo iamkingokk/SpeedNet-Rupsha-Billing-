@@ -14,6 +14,7 @@ import type {
   MikrotikSession,
   PonArea,
   PonGroup,
+  PonTjBox,
   VsolOnuRecord,
 } from '../types/portal';
 import {
@@ -25,7 +26,6 @@ import {
   getCustomerDueAmount,
   getCustomerPaymentAgoLabel,
   getDaysUntilExpiry,
-  getEffectiveCustomerStatus,
   getNewConnectionRemainingDays,
   getPaymentAgoLabel,
   isCustomerPaid,
@@ -35,7 +35,16 @@ import {
   sortCustomersByExpiryAsc,
   toBengaliDigits,
 } from '../utils/billing';
-import { formatTjLabel, getAreasForPon, getCustomerLocationTagParts, resolveCustomerPonId } from '../utils/pon';
+import { getCustomerLiveAccountStatus } from '../utils/network';
+import {
+  collectUniqueAreaOptions,
+  collectUniqueTjOptions,
+  formatTjLabel,
+  getAreasForPon,
+  getCustomerLocationTagParts,
+  getTjsForPon,
+  resolveCustomerPonId,
+} from '../utils/pon';
 import { CustomerTelemetryInline } from './CustomerTelemetryInline';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
@@ -43,6 +52,7 @@ interface CustomersViewProps {
   customers: Customer[];
   pons?: PonGroup[];
   areas?: PonArea[];
+  tjBoxes?: PonTjBox[];
   mikrotikSessions?: MikrotikSession[];
   oltOnus?: VsolOnuRecord[];
   referenceDate: string;
@@ -58,6 +68,8 @@ interface CustomersViewProps {
     ponId?: string;
     area?: string;
     tjNumber?: string;
+    oltToTjMeters?: number;
+    tjDistanceMeters?: number;
     pppoeUsername?: string;
     onuMac?: string;
     lastPaymentDate?: string;
@@ -77,6 +89,8 @@ interface CustomersViewProps {
       ponId?: string;
       area?: string;
       tjNumber?: string;
+      oltToTjMeters?: number;
+      tjDistanceMeters?: number;
       pppoeUsername?: string;
       onuMac?: string;
       lastPaymentDate?: string;
@@ -93,6 +107,7 @@ export function CustomersView({
   customers,
   pons = [],
   areas = [],
+  tjBoxes = [],
   mikrotikSessions = [],
   oltOnus = [],
   referenceDate,
@@ -104,6 +119,8 @@ export function CustomersView({
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [ponFilter, setPonFilter] = useState<string>('all');
+  const [areaFilter, setAreaFilter] = useState<string>('all');
+  const [tjFilter, setTjFilter] = useState<string>('all');
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Customer | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -120,9 +137,12 @@ export function CustomersView({
   const [ponId, setPonId] = useState('');
   const [area, setArea] = useState('');
   const [tjNumber, setTjNumber] = useState('');
+  const [oltToTjMeters, setOltToTjMeters] = useState('');
+  const [tjDistanceMeters, setTjDistanceMeters] = useState('');
   const [pppoeUsername, setPppoeUsername] = useState('');
   const [onuMac, setOnuMac] = useState('');
   const [customAreaMode, setCustomAreaMode] = useState(false);
+  const [customTjMode, setCustomTjMode] = useState(false);
   const [lastPaymentDate, setLastPaymentDate] = useState('');
   const [isNewConnection, setIsNewConnection] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -133,6 +153,21 @@ export function CustomersView({
     [areas, ponId]
   );
 
+  const modalPonTjs = useMemo(
+    () => (ponId ? getTjsForPon(tjBoxes, ponId) : []),
+    [tjBoxes, ponId]
+  );
+
+  const areaOptions = useMemo(
+    () => collectUniqueAreaOptions({ areas, tjBoxes, customers, pons, ponId: ponFilter }),
+    [areas, customers, ponFilter, pons, tjBoxes]
+  );
+
+  const tjOptions = useMemo(
+    () => collectUniqueTjOptions({ tjBoxes, customers, areas, pons, ponId: ponFilter }),
+    [areas, customers, ponFilter, pons, tjBoxes]
+  );
+
   const newConnectionCount = useMemo(
     () => customers.filter((c) => isNewConnectionCustomer(c, referenceDate)).length,
     [customers, referenceDate]
@@ -141,7 +176,7 @@ export function CustomersView({
   const filteredCustomers = useMemo(() => {
     const q = search.trim().toLowerCase();
     const matched = customers.filter((c) => {
-      const effective = getEffectiveCustomerStatus(c, referenceDate);
+      const effective = getCustomerLiveAccountStatus(c, mikrotikSessions, referenceDate);
       if (statusFilter === 'Due' && getCustomerDueAmount(c) <= 0) return false;
       if (statusFilter === 'New Connection' && !isNewConnectionCustomer(c, referenceDate)) {
         return false;
@@ -155,10 +190,26 @@ export function CustomersView({
         return false;
       }
       if (ponFilter !== 'all') {
-        const resolvedPon = resolveCustomerPonId(c, pons, areas);
+        const resolvedPon = resolveCustomerPonId(c, pons, areas, tjBoxes);
         if (ponFilter === 'unassigned') {
           if (resolvedPon !== null) return false;
         } else if (resolvedPon !== ponFilter) {
+          return false;
+        }
+      }
+      if (areaFilter !== 'all') {
+        const custAreaNorm = String(c.area || '').trim().toLowerCase();
+        if (areaFilter === '__none__') {
+          if (custAreaNorm) return false;
+        } else if (custAreaNorm !== areaFilter.trim().toLowerCase()) {
+          return false;
+        }
+      }
+      if (tjFilter !== 'all') {
+        const custTjNorm = (formatTjLabel(c.tjNumber) || '').toLowerCase();
+        if (tjFilter === '__none__') {
+          if (custTjNorm) return false;
+        } else if (custTjNorm !== tjFilter.trim().toLowerCase()) {
           return false;
         }
       }
@@ -166,6 +217,8 @@ export function CustomersView({
       const { ponName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
       return (
         c.custId.toLowerCase().includes(q) ||
+        (c.pppoeUsername || '').toLowerCase().includes(q) ||
+        (c.onuMac || '').toLowerCase().includes(q) ||
         c.name.toLowerCase().includes(q) ||
         c.mobile.toLowerCase().includes(q) ||
         c.packageName.toLowerCase().includes(q) ||
@@ -176,7 +229,19 @@ export function CustomersView({
       );
     });
     return sortCustomersByExpiryAsc(matched);
-  }, [areas, customers, ponFilter, pons, referenceDate, search, statusFilter]);
+  }, [
+    areaFilter,
+    areas,
+    customers,
+    mikrotikSessions,
+    ponFilter,
+    pons,
+    referenceDate,
+    search,
+    statusFilter,
+    tjBoxes,
+    tjFilter,
+  ]);
 
   function openAddModal() {
     setEditing(null);
@@ -191,9 +256,12 @@ export function CustomersView({
     setPonId('');
     setArea('');
     setTjNumber('');
+    setOltToTjMeters('');
+    setTjDistanceMeters('');
     setPppoeUsername('');
     setOnuMac('');
     setCustomAreaMode(false);
+    setCustomTjMode(false);
     setLastPaymentDate('');
     setIsNewConnection(true);
     setFormError(null);
@@ -201,12 +269,17 @@ export function CustomersView({
   }
 
   function openEditModal(c: Customer) {
-    const resolvedPon = resolveCustomerPonId(c, pons, areas) || '';
+    const resolvedPon = resolveCustomerPonId(c, pons, areas, tjBoxes) || '';
     const ponAreas = resolvedPon ? getAreasForPon(areas, resolvedPon) : [];
+    const ponTjs = resolvedPon ? getTjsForPon(tjBoxes, resolvedPon) : [];
     const curArea = c.area || '';
+    const curTj = formatTjLabel(c.tjNumber) || c.tjNumber || '';
     const matchesDefinedArea =
       !curArea ||
       ponAreas.some((a) => a.name.trim().toLowerCase() === curArea.trim().toLowerCase());
+    const matchesDefinedTj =
+      !curTj ||
+      ponTjs.some((t) => t.name.trim().toLowerCase() === curTj.trim().toLowerCase());
 
     setEditing(c);
     setCustId(c.custId);
@@ -219,10 +292,19 @@ export function CustomersView({
     setStatus(c.status);
     setPonId(resolvedPon);
     setArea(curArea);
-    setTjNumber(c.tjNumber || '');
+    setTjNumber(curTj);
+    setOltToTjMeters(
+      c.oltToTjMeters !== undefined && c.oltToTjMeters !== null ? String(c.oltToTjMeters) : ''
+    );
+    setTjDistanceMeters(
+      c.tjDistanceMeters !== undefined && c.tjDistanceMeters !== null
+        ? String(c.tjDistanceMeters)
+        : ''
+    );
     setPppoeUsername(c.pppoeUsername || '');
     setOnuMac(c.onuMac || '');
     setCustomAreaMode(Boolean(curArea) && !matchesDefinedArea);
+    setCustomTjMode(Boolean(curTj) && ponTjs.length > 0 && !matchesDefinedTj);
     setLastPaymentDate(c.lastPaymentDate || '');
     setIsNewConnection(isNewConnectionCustomer(c, referenceDate));
     setFormError(null);
@@ -246,6 +328,8 @@ export function CustomersView({
         ponId: ponId.trim(),
         area: area.trim(),
         tjNumber: tjNumber.trim(),
+        ...(oltToTjMeters.trim() ? { oltToTjMeters: Number(oltToTjMeters) } : {}),
+        ...(tjDistanceMeters.trim() ? { tjDistanceMeters: Number(tjDistanceMeters) } : {}),
         pppoeUsername: pppoeUsername.trim(),
         onuMac: onuMac.trim(),
         ...(lastPaymentDate.trim() ? { lastPaymentDate: lastPaymentDate.trim() } : {}),
@@ -291,20 +375,54 @@ export function CustomersView({
             />
           </div>
 
-          {pons.length > 0 && (
+          <select
+            aria-label="Filter by PON group"
+            value={ponFilter}
+            onChange={(e) => {
+              setPonFilter(e.target.value);
+              setAreaFilter('all');
+              setTjFilter('all');
+            }}
+            className="glass-input rounded-xl px-3 py-2.5 text-xs font-bold text-slate-800 dark:text-slate-200 shrink-0"
+          >
+            <option value="all">All PONs ({pons.length})</option>
+            {pons.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+            <option value="unassigned">Unassigned PON</option>
+          </select>
+
+          <select
+            aria-label="Filter by Area"
+            value={areaFilter}
+            onChange={(e) => setAreaFilter(e.target.value)}
+            className="glass-input rounded-xl px-3 py-2.5 text-xs font-bold text-slate-800 dark:text-slate-200 shrink-0"
+          >
+            <option value="all">All Areas ({areaOptions.length})</option>
+            {areaOptions.map((ar) => (
+              <option key={ar} value={ar}>
+                {ar}
+              </option>
+            ))}
+            <option value="__none__">No Area Tagged</option>
+          </select>
+
+          {tjOptions.length > 0 && (
             <select
-              aria-label="Filter by PON group"
-              value={ponFilter}
-              onChange={(e) => setPonFilter(e.target.value)}
+              aria-label="Filter by TJ"
+              value={tjFilter}
+              onChange={(e) => setTjFilter(e.target.value)}
               className="glass-input rounded-xl px-3 py-2.5 text-xs font-bold text-slate-800 dark:text-slate-200 shrink-0"
             >
-              <option value="all">All PONs</option>
-              {pons.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
+              <option value="all">All TJs ({tjOptions.length})</option>
+              {tjOptions.map((tj) => (
+                <option key={tj} value={tj}>
+                  {tj}
                 </option>
               ))}
-              <option value="unassigned">Unassigned PON</option>
+              <option value="__none__">No TJ Tagged</option>
             </select>
           )}
 
@@ -353,7 +471,7 @@ export function CustomersView({
             </p>
           ) : (
             filteredCustomers.map((c) => {
-              const effective = getEffectiveCustomerStatus(c, referenceDate);
+              const effective = getCustomerLiveAccountStatus(c, mikrotikSessions, referenceDate);
               const isExpired = effective === 'Expired';
               const isExpiringSoon = effective === 'Expiring Soon';
               const paid = isCustomerPaid(c, referenceDate);
@@ -377,7 +495,12 @@ export function CustomersView({
                           </span>
                         )}
                       </div>
-                      <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 truncate">
+                      {c.pppoeUsername && (
+                        <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 truncate mt-0.5">
+                          {c.pppoeUsername}
+                        </p>
+                      )}
+                      <p className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400 truncate">
                         ID: {c.custId} · {c.mobile} · {c.packageName}
                       </p>
                       {(ponName || areaName || tjLabel) && (
@@ -487,7 +610,7 @@ export function CustomersView({
             <thead>
               <tr className="border-b border-slate-200/70 dark:border-slate-800 text-xs font-bold text-slate-500 dark:text-slate-400 bg-slate-900/[0.02] dark:bg-white/[0.02]">
                 <th className="py-3.5 px-3">Cust ID</th>
-                <th className="py-3.5 px-3">Customer Name</th>
+                <th className="py-3.5 px-3">Customer · PPPoE ID</th>
                 <th className="py-3.5 px-3">Mobile</th>
                 <th className="py-3.5 px-3">Package</th>
                 <th className="py-3.5 px-3 text-right">Net Bill</th>
@@ -506,7 +629,7 @@ export function CustomersView({
                 </tr>
               ) : (
                 filteredCustomers.map((c) => {
-                  const effective = getEffectiveCustomerStatus(c, referenceDate);
+                  const effective = getCustomerLiveAccountStatus(c, mikrotikSessions, referenceDate);
                   const isExpired = effective === 'Expired';
                   const isExpiringSoon = effective === 'Expiring Soon';
                   const paid = isCustomerPaid(c, referenceDate);
@@ -520,7 +643,7 @@ export function CustomersView({
                       key={c.id}
                       className="hover:bg-slate-900/[0.02] dark:hover:bg-white/[0.02]"
                     >
-                      <td className="py-3.5 px-3 font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                      <td className="py-3.5 px-3 font-mono-num text-xs font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap">
                         {c.custId}
                       </td>
                       <td className="py-3.5 px-3 max-w-[260px]">
@@ -535,6 +658,11 @@ export function CustomersView({
                             </span>
                           )}
                         </div>
+                        {c.pppoeUsername && (
+                          <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-0.5 truncate">
+                            {c.pppoeUsername}
+                          </p>
+                        )}
                         {(ponName || areaName || tjLabel) && (
                           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                             {ponName && (
@@ -852,6 +980,7 @@ export function CustomersView({
                         const nextPon = e.target.value;
                         setPonId(nextPon);
                         setCustomAreaMode(false);
+                        setCustomTjMode(false);
                         if (nextPon) {
                           const nextAreas = getAreasForPon(areas, nextPon);
                           if (
@@ -861,6 +990,14 @@ export function CustomersView({
                             )
                           ) {
                             setArea('');
+                          }
+                          const nextTjs = getTjsForPon(tjBoxes, nextPon);
+                          const normTj = (formatTjLabel(tjNumber) || tjNumber).trim().toLowerCase();
+                          if (
+                            normTj &&
+                            !nextTjs.some((t) => t.name.trim().toLowerCase() === normTj)
+                          ) {
+                            setTjNumber('');
                           }
                         }
                       }}
@@ -933,21 +1070,118 @@ export function CustomersView({
                     htmlFor="cust-tj-input"
                     className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
                   >
-                    TJ Number / Box (Optional)
+                    TJ Box (inside PON · Optional)
                   </label>
-                  <input
-                    id="cust-tj-input"
-                    type="text"
-                    value={tjNumber}
-                    onChange={(e) => setTjNumber(e.target.value)}
-                    placeholder="e.g. TJ-12 or 12"
-                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
-                  />
+                  {modalPonTjs.length > 0 && !customTjMode ? (
+                    <select
+                      id="cust-tj-input"
+                      value={tjNumber}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val === '__custom__') {
+                          setCustomTjMode(true);
+                          setTjNumber('');
+                        } else {
+                          setTjNumber(val);
+                          const chosen = modalPonTjs.find((t) => t.name === val);
+                          if (chosen) {
+                            if (chosen.area) setArea(chosen.area);
+                            if (chosen.oltToTjMeters !== undefined) {
+                              setOltToTjMeters(String(chosen.oltToTjMeters));
+                            }
+                          }
+                        }
+                      }}
+                      className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                    >
+                      <option value="">-- Select TJ in PON --</option>
+                      {modalPonTjs.map((t) => (
+                        <option key={t.id} value={t.name}>
+                          {t.name}
+                          {t.area ? ` · ${t.area}` : ''}
+                          {t.oltToTjMeters !== undefined ? ` (${t.oltToTjMeters} m)` : ''}
+                        </option>
+                      ))}
+                      <option value="__custom__">+ Type Custom TJ...</option>
+                    </select>
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        id="cust-tj-input"
+                        type="text"
+                        value={tjNumber}
+                        onChange={(e) => setTjNumber(e.target.value)}
+                        placeholder="e.g. TJ-12 or 12"
+                        className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                      />
+                      {modalPonTjs.length > 0 && customTjMode && (
+                        <button
+                          type="button"
+                          onClick={() => setCustomTjMode(false)}
+                          className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap"
+                        >
+                          List
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {tjNumber.trim() && (
                     <p className="text-[11px] font-semibold text-sky-700 dark:text-sky-400 mt-1 font-mono-num">
                       Tag: {formatTjLabel(tjNumber)}
                     </p>
                   )}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="cust-olttjdist-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    OLT → TJ Distance (m · Optional)
+                  </label>
+                  <input
+                    id="cust-olttjdist-input"
+                    type="number"
+                    min={0}
+                    value={oltToTjMeters}
+                    onChange={(e) => setOltToTjMeters(e.target.value)}
+                    placeholder="e.g. 365"
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="cust-tjdist-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    TJ → User Drop (m · Optional)
+                  </label>
+                  <input
+                    id="cust-tjdist-input"
+                    type="number"
+                    min={0}
+                    value={tjDistanceMeters}
+                    onChange={(e) => setTjDistanceMeters(e.target.value)}
+                    placeholder="e.g. 55"
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                  />
+                  {(oltToTjMeters.trim() || tjDistanceMeters.trim()) && (() => {
+                    const trunk = oltToTjMeters.trim() ? Number(oltToTjMeters.trim()) : 0;
+                    const drop = tjDistanceMeters.trim() ? Number(tjDistanceMeters.trim()) : 0;
+                    if (
+                      Number.isFinite(trunk) &&
+                      Number.isFinite(drop) &&
+                      trunk > 0
+                    ) {
+                      return (
+                        <p className="text-[11px] font-bold text-sky-700 dark:text-sky-300 mt-1 font-mono-num">
+                          Total from OLT to User: {Math.round(trunk + drop).toLocaleString('en-US')} m
+                        </p>
+                      );
+                    }
+                    return null;
+                  })()}
                 </div>
 
                 <div>
@@ -986,7 +1220,7 @@ export function CustomersView({
                     type="text"
                     value={pppoeUsername}
                     onChange={(e) => setPppoeUsername(e.target.value)}
-                    placeholder="Defaults to Cust ID if blank"
+                    placeholder="e.g. bakkar15000@sp"
                     className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
                   />
                 </div>

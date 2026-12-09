@@ -7,6 +7,7 @@ import {
   createApiApp,
   hydrateFromSheets,
   runScheduledDiscordCheck,
+  runScheduledNetworkSync,
 } from './server/app.js';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -86,9 +87,11 @@ export class ErrorOverlay extends HTMLElement {}
     void hydrateFromSheets(true).catch((err) => {
       console.warn('[Startup Sheets Warmup]', err instanceof Error ? err.message : String(err));
     });
-    // Run initial Discord check shortly after boot, then check every 60 seconds
+    // Run initial Discord & network auto-sync checks shortly after boot, then check periodically
     setTimeout(() => void runScheduledDiscordCheck(), 4000);
     setInterval(() => void runScheduledDiscordCheck(), 60_000);
+    setTimeout(() => void runScheduledNetworkSync(true), 5000);
+    setInterval(() => void runScheduledNetworkSync(), 45_000);
   });
 }
 

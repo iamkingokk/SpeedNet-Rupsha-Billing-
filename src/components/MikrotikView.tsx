@@ -1,16 +1,14 @@
 import {
-  Activity,
+  ArrowRight,
   Check,
   Copy,
   Database,
   Eye,
   EyeOff,
-  FlaskConical,
   KeyRound,
   RefreshCw,
   Router,
   Save,
-  Search,
   Terminal,
   Trash2,
   Unlink,
@@ -18,29 +16,18 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
-import type {
-  Customer,
-  MikrotikSession,
-  MikrotikStatusSnapshot,
-} from '../types/portal';
-import { formatTaka, getCustomerDueAmount, getEffectiveCustomerStatus } from '../utils/billing';
-import {
-  findMatchingCustomerForSession,
-  formatBytesCompact,
-} from '../utils/network';
+import type { MikrotikSession, MikrotikStatusSnapshot } from '../types/portal';
 
 interface MikrotikViewProps {
-  customers: Customer[];
-  referenceDate: string;
   onSessionsChange?: (sessions: MikrotikSession[]) => void;
+  onNetworkUpdated?: () => void;
+  onOpenOltDashboard?: () => void;
 }
 
-type SessionFilter = 'all' | 'online' | 'offline' | 'matched' | 'unmatched';
-
 export function MikrotikView({
-  customers,
-  referenceDate,
   onSessionsChange,
+  onNetworkUpdated,
+  onOpenOltDashboard,
 }: MikrotikViewProps) {
   const [loading, setLoading] = useState(true);
   const [snapshot, setSnapshot] = useState<MikrotikStatusSnapshot | null>(null);
@@ -52,12 +39,11 @@ export function MikrotikView({
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [autoSyncEnabled, setAutoSyncEnabled] = useState(false);
+  const [autoSyncEnabled, setAutoSyncEnabled] = useState(true);
 
   // Action states
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  const [loadingSample, setLoadingSample] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
   const [rotatingSecret, setRotatingSecret] = useState(false);
@@ -74,10 +60,6 @@ export function MikrotikView({
     null
   );
 
-  // Filters
-  const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<SessionFilter>('all');
-
   function applySnapshot(next: MikrotikStatusSnapshot, syncForm = false) {
     setSnapshot(next);
     onSessionsChange?.(next.sessions || []);
@@ -86,7 +68,7 @@ export function MikrotikView({
       setMode(next.mode || 'rest');
       setApiUrl(next.apiUrl || '');
       setUsername(next.username || '');
-      setAutoSyncEnabled(Boolean(next.autoSyncEnabled));
+      setAutoSyncEnabled(next.configured ? Boolean(next.autoSyncEnabled) : true);
       setPassword('');
     }
   }
@@ -103,7 +85,7 @@ export function MikrotikView({
         if (!active) return;
         setFeedback({
           type: 'error',
-          text: err instanceof Error ? err.message : 'Unable to load MikroTik status.',
+          text: err instanceof Error ? err.message : 'Unable to load MikroTik API settings.',
         });
       } finally {
         if (active) setLoading(false);
@@ -115,56 +97,6 @@ export function MikrotikView({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  const sessions = snapshot?.sessions || [];
-
-  const enrichedSessions = useMemo(() => {
-    return sessions.map((session) => {
-      const matchedCustomer = findMatchingCustomerForSession(session, customers);
-      return {
-        session,
-        matchedCustomer,
-      };
-    });
-  }, [customers, sessions]);
-
-  const metrics = useMemo(() => {
-    let onlineCount = 0;
-    let offlineCount = 0;
-    let matchedCount = 0;
-
-    for (const item of enrichedSessions) {
-      if (item.session.online) onlineCount += 1;
-      else offlineCount += 1;
-      if (item.matchedCustomer) matchedCount += 1;
-    }
-
-    return {
-      total: enrichedSessions.length,
-      onlineCount,
-      offlineCount,
-      matchedCount,
-    };
-  }, [enrichedSessions]);
-
-  const filteredSessions = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return enrichedSessions.filter(({ session, matchedCustomer }) => {
-      if (filter === 'online' && !session.online) return false;
-      if (filter === 'offline' && session.online) return false;
-      if (filter === 'matched' && !matchedCustomer) return false;
-      if (filter === 'unmatched' && matchedCustomer) return false;
-      if (!q) return true;
-      return (
-        session.username.toLowerCase().includes(q) ||
-        (session.ipAddress || '').toLowerCase().includes(q) ||
-        (session.callerId || '').toLowerCase().includes(q) ||
-        (matchedCustomer?.custId || '').toLowerCase().includes(q) ||
-        (matchedCustomer?.name || '').toLowerCase().includes(q) ||
-        (matchedCustomer?.mobile || '').toLowerCase().includes(q)
-      );
-    });
-  }, [enrichedSessions, filter, search]);
 
   const fullIngestUrl = useMemo(() => {
     const path = snapshot?.ingestEndpoint || '/api/mikrotik/ingest';
@@ -216,6 +148,7 @@ export function MikrotikView({
         autoSyncEnabled,
       });
       applySnapshot(res.snapshot, true);
+      onNetworkUpdated?.();
       setFeedback({ type: 'success', text: res.message });
     } catch (err) {
       setFeedback({
@@ -233,6 +166,7 @@ export function MikrotikView({
     try {
       const res = await api.syncMikrotikNow();
       applySnapshot(res.snapshot, false);
+      onNetworkUpdated?.();
       setFeedback({ type: 'success', text: res.message });
     } catch (err) {
       setFeedback({
@@ -244,30 +178,14 @@ export function MikrotikView({
     }
   }
 
-  async function handleLoadSamplePreview() {
-    setFeedback(null);
-    setLoadingSample(true);
-    try {
-      const res = await api.loadMikrotikDemoPreview();
-      applySnapshot(res.snapshot, false);
-      setFeedback({ type: 'success', text: res.message });
-    } catch (err) {
-      setFeedback({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to load sample preview.',
-      });
-    } finally {
-      setLoadingSample(false);
-    }
-  }
-
   async function handleClearSessions() {
     setFeedback(null);
     setClearing(true);
     try {
       const res = await api.clearMikrotikSessions();
       applySnapshot(res.snapshot, false);
-      setFeedback({ type: 'success', text: 'MikroTik session list cleared.' });
+      onNetworkUpdated?.();
+      setFeedback({ type: 'success', text: 'Synced MikroTik session cache cleared.' });
     } catch (err) {
       setFeedback({
         type: 'error',
@@ -284,6 +202,7 @@ export function MikrotikView({
     try {
       const res = await api.clearMikrotikConfig();
       applySnapshot(res.snapshot, true);
+      onNetworkUpdated?.();
       setRevealedSecret(null);
       setFeedback({ type: 'success', text: 'MikroTik API disconnected and cleared.' });
     } catch (err) {
@@ -340,6 +259,7 @@ export function MikrotikView({
     try {
       const res = await api.ingestMikrotikPayload(parsed);
       applySnapshot(res.snapshot, false);
+      onNetworkUpdated?.();
       setRawJsonInput('');
       setFeedback({ type: 'success', text: res.message });
     } catch (err) {
@@ -355,14 +275,14 @@ export function MikrotikView({
   if (loading && !snapshot) {
     return (
       <div className="glass-panel rounded-2xl p-8 text-center text-sm font-semibold text-slate-600 dark:text-slate-300">
-        Loading MikroTik API telemetry...
+        Loading MikroTik API settings...
       </div>
     );
   }
 
   return (
     <div className="space-y-5">
-      {/* Header & Summary Banner */}
+      {/* Header Banner — Pure API Setup */}
       <section className="glass-panel rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="flex items-start gap-3 min-w-0">
           <div className="flex h-10 w-10 sm:h-11 sm:w-11 shrink-0 items-center justify-center rounded-xl bg-sky-500/15 text-sky-700 dark:text-sky-300">
@@ -370,17 +290,24 @@ export function MikrotikView({
           </div>
           <div className="min-w-0">
             <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white truncate">
-              MikroTik API Live Monitor · ইউজার অনলাইন স্ট্যাটাস
+              MikroTik API Configuration · রাউটার কানেকশন সেটআপ
             </h2>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-0.5">
-              Router: <span className="font-bold text-slate-800 dark:text-slate-200">{snapshot?.routerName || routerName}</span>
-              {' · '}
-              Mode: <span className="font-semibold text-sky-700 dark:text-sky-300">
-                {snapshot?.mode === 'push' ? 'LAN Push Webhook' : 'RouterOS REST Pull'}
+              Status:{' '}
+              <span
+                className={`font-bold ${
+                  snapshot?.configured
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-amber-700 dark:text-amber-300'
+                }`}
+              >
+                {snapshot?.configured ? 'Connected' : 'Not Connected'}
               </span>
-              {snapshot?.isDemoPreview && (
-                <span className="font-bold text-amber-700 dark:text-amber-300"> · Sample Preview Mode</span>
-              )}
+              {' · '}
+              Mode:{' '}
+              <span className="font-semibold text-sky-700 dark:text-sky-300">
+                {snapshot?.mode === 'push' ? 'LAN Push Webhook' : 'RouterOS REST Auto-Pull'}
+              </span>
               {snapshot?.lastSyncAt && (
                 <span className="font-mono-num text-xs text-slate-500 dark:text-slate-400">
                   {' · '}Last Sync: {new Date(snapshot.lastSyncAt).toLocaleString()}
@@ -391,17 +318,18 @@ export function MikrotikView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={handleLoadSamplePreview}
-            disabled={loadingSample}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 px-3.5 py-2 text-xs font-bold text-amber-800 dark:text-amber-300 whitespace-nowrap"
-          >
-            <FlaskConical className="h-3.5 w-3.5" />
-            {loadingSample ? 'Loading...' : 'Load Sample Preview'}
-          </button>
+          {onOpenOltDashboard && (
+            <button
+              type="button"
+              onClick={onOpenOltDashboard}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 px-4 py-2 text-xs font-bold text-white shadow-sm whitespace-nowrap"
+            >
+              Open OLT Dashboard
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          )}
 
-          {sessions.length > 0 && (
+          {(snapshot?.sessions?.length || 0) > 0 && (
             <button
               type="button"
               onClick={handleClearSessions}
@@ -409,52 +337,9 @@ export function MikrotikView({
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-700 px-3.5 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              {clearing ? 'Clearing...' : 'Clear Sessions'}
+              {clearing ? 'Clearing...' : 'Clear Cached Data'}
             </button>
           )}
-        </div>
-      </section>
-
-      {/* 4 KPI Strip */}
-      <section aria-label="MikroTik telemetry summary" className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-        <div className="glass-panel kpi-glass-emerald rounded-2xl p-4">
-          <p className="text-xs font-bold text-slate-600 dark:text-slate-300">Online PPPoE Users</p>
-          <p className="font-mono-num text-2xl sm:text-3xl font-extrabold text-emerald-700 dark:text-emerald-300 mt-1.5">
-            {metrics.onlineCount}
-          </p>
-          <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mt-1">
-            Active live tunnels
-          </p>
-        </div>
-
-        <div className="glass-panel kpi-glass-rose rounded-2xl p-4">
-          <p className="text-xs font-bold text-slate-600 dark:text-slate-300">Offline Sessions</p>
-          <p className="font-mono-num text-2xl sm:text-3xl font-extrabold text-rose-600 dark:text-rose-400 mt-1.5">
-            {metrics.offlineCount}
-          </p>
-          <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mt-1">
-            Disconnected / down
-          </p>
-        </div>
-
-        <div className="glass-panel kpi-glass-sky rounded-2xl p-4">
-          <p className="text-xs font-bold text-slate-600 dark:text-slate-300">Matched Customers</p>
-          <p className="font-mono-num text-2xl sm:text-3xl font-extrabold text-sky-700 dark:text-sky-300 mt-1.5">
-            {metrics.matchedCount}
-          </p>
-          <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mt-1">
-            Linked via PPPoE / Cust ID / MAC
-          </p>
-        </div>
-
-        <div className="glass-panel rounded-2xl p-4">
-          <p className="text-xs font-bold text-slate-600 dark:text-slate-300">Total Session Records</p>
-          <p className="font-mono-num text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white mt-1.5">
-            {metrics.total}
-          </p>
-          <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mt-1">
-            {snapshot?.lastError ? 'Sync issue reported' : snapshot?.configured ? 'Router connected' : 'Ready to connect'}
-          </p>
         </div>
       </section>
 
@@ -480,7 +365,7 @@ export function MikrotikView({
               MikroTik RouterOS Connection Settings
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              পাবলিক DDNS/Cloudflare Tunnel থাকলে REST API Pull ব্যবহার করুন; লোকাল প্রাইভেট IP (192.168.x.x) হলে LAN Push Script মোড বেছে নিন।
+              পাবলিক DDNS/Cloudflare Tunnel থাকলে REST API Pull ব্যবহার করুন; লোকাল প্রাইভেট IP (192.168.x.x) হলে LAN Push Script মোড বেছে নিন। কানেক্ট থাকলে ইউজার Active/Expired স্ট্যাটাস, আপটাইম ও Upload/Download অটো-ফেচ হবে।
             </p>
           </div>
 
@@ -601,7 +486,7 @@ export function MikrotikView({
                   onChange={(e) => setAutoSyncEnabled(e.target.checked)}
                   className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
                 />
-                Show live status badge inside Customer &amp; PON views
+                Auto-fetch live Active/Expired status &amp; telemetry in background
               </label>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -653,7 +538,10 @@ export function MikrotikView({
                     RouterOS Push Webhook Endpoint
                   </h4>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Current secret: <span className="font-mono-num font-bold">{snapshot?.ingestSecretPreview || 'Not generated'}</span>
+                    Current secret:{' '}
+                    <span className="font-mono-num font-bold">
+                      {snapshot?.ingestSecretPreview || 'Not generated'}
+                    </span>
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -735,232 +623,22 @@ export function MikrotikView({
         )}
       </section>
 
-      {/* Filter Toolbar + Live Sessions Directory */}
-      <section className="glass-panel rounded-2xl overflow-hidden">
-        <div className="p-4 sm:p-5 border-b border-slate-200/70 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div className="relative flex-1 max-w-md">
-            <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-            <input
-              type="search"
-              aria-label="Search MikroTik sessions"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search PPPoE user, Customer, Cust ID, IP, MAC..."
-              className="glass-input w-full rounded-xl pl-10 pr-4 py-2.5 text-sm"
-            />
-          </div>
-
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar sm:flex-wrap pb-0.5 sm:pb-0">
-            {(
-              [
-                { id: 'all', label: `All (${metrics.total})` },
-                { id: 'online', label: `Online (${metrics.onlineCount})` },
-                { id: 'offline', label: `Offline (${metrics.offlineCount})` },
-                { id: 'matched', label: `Matched (${metrics.matchedCount})` },
-                {
-                  id: 'unmatched',
-                  label: `Unmatched (${Math.max(0, metrics.total - metrics.matchedCount)})`,
-                },
-              ] as { id: SessionFilter; label: string }[]
-            ).map((btn) => (
-              <button
-                key={btn.id}
-                type="button"
-                onClick={() => setFilter(btn.id)}
-                className={`rounded-xl px-3 py-2 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
-                  filter === btn.id
-                    ? btn.id === 'offline'
-                      ? 'bg-rose-600 text-white'
-                      : 'bg-emerald-600 text-white'
-                    : 'bg-white/75 dark:bg-slate-800/75 border border-slate-200/80 dark:border-slate-700 text-slate-700 dark:text-slate-300'
-                }`}
-              >
-                {btn.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* Mobile Cards (< md) */}
-        <div className="md:hidden divide-y divide-slate-200/70 dark:divide-slate-800/80">
-          {filteredSessions.length === 0 ? (
-            <div className="py-12 px-4 text-center space-y-2">
-              <Activity className="h-8 w-8 text-slate-400 mx-auto" />
-              <p className="text-sm font-semibold text-slate-600 dark:text-slate-400">
-                {sessions.length === 0
-                  ? 'No MikroTik sessions synced yet. Connect your RouterOS API or click Load Sample Preview.'
-                  : 'No sessions match your current filter.'}
-              </p>
-            </div>
-          ) : (
-            filteredSessions.map(({ session, matchedCustomer }) => {
-              const due = matchedCustomer ? getCustomerDueAmount(matchedCustomer) : 0;
-              const effStatus = matchedCustomer
-                ? getEffectiveCustomerStatus(matchedCustomer, referenceDate)
-                : null;
-              return (
-                <div key={session.id} className="p-4 space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white truncate">
-                        {session.username}
-                      </p>
-                      <p className="text-xs text-slate-600 dark:text-slate-300 truncate">
-                        {matchedCustomer ? (
-                          <>
-                            <span className="font-bold">{matchedCustomer.name}</span> · ID:{' '}
-                            <span className="font-mono-num">{matchedCustomer.custId}</span>
-                          </>
-                        ) : (
-                          <span className="text-slate-500 dark:text-slate-400">
-                            Unlinked portal customer
-                          </span>
-                        )}
-                      </p>
-                    </div>
-                    <span
-                      className={`text-xs font-extrabold whitespace-nowrap shrink-0 ${
-                        session.online
-                          ? 'text-emerald-700 dark:text-emerald-300'
-                          : 'text-rose-600 dark:text-rose-400'
-                      }`}
-                    >
-                      {session.online ? '● Online' : '○ Offline'}
-                    </span>
-                  </div>
-
-                  <p className="font-mono-num text-xs text-slate-600 dark:text-slate-400 truncate">
-                    IP: {session.ipAddress || '—'} · MAC: {session.callerId || '—'}
-                  </p>
-                  <div className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
-                    <span className="font-mono-num">
-                      Uptime: {session.uptime || '—'} · ↓{formatBytesCompact(session.rxBytes)} / ↑
-                      {formatBytesCompact(session.txBytes)}
-                    </span>
-                    {matchedCustomer && (
-                      <span
-                        className={`font-mono-num font-bold whitespace-nowrap ${
-                          due > 0 || effStatus === 'Expired'
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : 'text-emerald-700 dark:text-emerald-400'
-                        }`}
-                      >
-                        {due > 0 ? `Due ${formatTaka(due)}` : effStatus}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              );
-            })
-          )}
-        </div>
-
-        {/* Desktop Table (>= md) */}
-        <div className="hidden md:block overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="border-b border-slate-200/70 dark:border-slate-800 text-xs font-bold text-slate-500 dark:text-slate-400 bg-slate-900/[0.02] dark:bg-white/[0.02]">
-                <th className="py-3.5 px-4">PPPoE User</th>
-                <th className="py-3.5 px-4">Matched Customer</th>
-                <th className="py-3.5 px-4">Connection Status</th>
-                <th className="py-3.5 px-4">IP Address</th>
-                <th className="py-3.5 px-4">Caller-ID / MAC</th>
-                <th className="py-3.5 px-4">Uptime</th>
-                <th className="py-3.5 px-4 text-right">Usage (Rx / Tx)</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/80 text-sm">
-              {filteredSessions.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="py-12 text-center text-slate-500 dark:text-slate-400">
-                    {sessions.length === 0
-                      ? 'No MikroTik sessions synced yet. Connect your RouterOS API or click Load Sample Preview.'
-                      : 'No sessions match your current filter.'}
-                  </td>
-                </tr>
-              ) : (
-                filteredSessions.map(({ session, matchedCustomer }) => {
-                  const due = matchedCustomer ? getCustomerDueAmount(matchedCustomer) : 0;
-                  const effStatus = matchedCustomer
-                    ? getEffectiveCustomerStatus(matchedCustomer, referenceDate)
-                    : null;
-                  return (
-                    <tr
-                      key={session.id}
-                      className="hover:bg-slate-900/[0.02] dark:hover:bg-white/[0.02]"
-                    >
-                      <td className="py-3.5 px-4">
-                        <p className="font-mono-num font-bold text-slate-900 dark:text-white">
-                          {session.username}
-                        </p>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
-                          {session.profile || session.service || 'pppoe'}
-                        </p>
-                      </td>
-                      <td className="py-3.5 px-4">
-                        {matchedCustomer ? (
-                          <div>
-                            <p className="font-bold text-slate-900 dark:text-white">
-                              {matchedCustomer.name}
-                            </p>
-                            <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400">
-                              ID: {matchedCustomer.custId} · {matchedCustomer.packageName}
-                              {due > 0 ? (
-                                <span className="text-rose-600 dark:text-rose-400 font-bold">
-                                  {' '}
-                                  · Due {formatTaka(due)}
-                                </span>
-                              ) : effStatus ? (
-                                <span
-                                  className={
-                                    effStatus === 'Expired'
-                                      ? 'text-rose-600 dark:text-rose-400 font-bold'
-                                      : 'text-emerald-700 dark:text-emerald-400 font-semibold'
-                                  }
-                                >
-                                  {' '}
-                                  · {effStatus}
-                                </span>
-                              ) : null}
-                            </p>
-                          </div>
-                        ) : (
-                          <span className="text-xs text-slate-500 dark:text-slate-400">
-                            Not linked in portal
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-3.5 px-4 whitespace-nowrap">
-                        <span
-                          className={`text-xs font-extrabold ${
-                            session.online
-                              ? 'text-emerald-700 dark:text-emerald-300'
-                              : 'text-rose-600 dark:text-rose-400'
-                          }`}
-                        >
-                          {session.online ? '● Online' : '○ Offline'}
-                        </span>
-                      </td>
-                      <td className="py-3.5 px-4 font-mono-num text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                        {session.ipAddress || '—'}
-                      </td>
-                      <td className="py-3.5 px-4 font-mono-num text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                        {session.callerId || '—'}
-                      </td>
-                      <td className="py-3.5 px-4 font-mono-num text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                        {session.uptime || '—'}
-                      </td>
-                      <td className="py-3.5 px-4 text-right font-mono-num text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                        ↓ {formatBytesCompact(session.rxBytes)} / ↑{' '}
-                        {formatBytesCompact(session.txBytes)}
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+      {/* Clean Redirect Note — All monitoring lives in OLT Dashboard */}
+      <section className="glass-panel rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300">
+          সকল লাইভ PPPoE স্ট্যাটাস (Active / Expired), আপটাইম, Upload/Download এবং ONU লেজার দেখতে{' '}
+          <strong className="text-emerald-700 dark:text-emerald-300">OLT Dashboard</strong> ব্যবহার করুন। API পেজে শুধুমাত্র কানেকশন সেটিংস রাখা হয়েছে।
+        </p>
+        {onOpenOltDashboard && (
+          <button
+            type="button"
+            onClick={onOpenOltDashboard}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-4 py-2 text-xs font-bold text-emerald-800 dark:text-emerald-300 whitespace-nowrap shrink-0"
+          >
+            Go to OLT Dashboard
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        )}
       </section>
     </div>
   );

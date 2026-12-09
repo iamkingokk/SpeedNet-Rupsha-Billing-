@@ -3,8 +3,10 @@ import dns from 'dns/promises';
 import net from 'net';
 import type {
   Customer,
+  CustomerStatus,
   MikrotikSession,
   MikrotikStatusSnapshot,
+  NetworkConnectionSummary,
   VsolOltStatusSnapshot,
   VsolOnuRecord,
 } from '../src/types/portal';
@@ -230,6 +232,35 @@ export function buildVsolOltPublicSnapshot(
   };
 }
 
+export function buildNetworkConnectionSummary(
+  mikrotikConfig: StoredMikrotikConfig | undefined,
+  oltConfig: StoredOltConfig | undefined
+): NetworkConnectionSummary {
+  const mkApiUrl = mikrotikConfig?.apiUrl || String(process.env.MIKROTIK_API_URL || '').trim();
+  const mkSecret =
+    mikrotikConfig?.ingestSecret || String(process.env.MIKROTIK_INGEST_SECRET || '').trim();
+  const oltApiUrl = oltConfig?.apiUrl || String(process.env.VSOL_OLT_API_URL || '').trim();
+  const oltSecret =
+    oltConfig?.ingestSecret || String(process.env.VSOL_OLT_INGEST_SECRET || '').trim();
+
+  return {
+    mikrotikConfigured: Boolean(mkApiUrl || mkSecret),
+    mikrotikRouterName: mikrotikConfig?.routerName || 'SpeedNet Core MikroTik',
+    mikrotikMode: mikrotikConfig?.mode || 'rest',
+    mikrotikAutoSync: Boolean(mikrotikConfig?.autoSyncEnabled),
+    mikrotikLastSyncAt: mikrotikConfig?.lastSyncAt || null,
+    mikrotikLastError: mikrotikConfig?.lastError || null,
+    mikrotikDemo: Boolean(mikrotikConfig?.isDemoPreview),
+    oltConfigured: Boolean(oltApiUrl || oltSecret),
+    oltModel: oltConfig?.oltModel || 'VSOL EPON V1600D',
+    oltMode: oltConfig?.mode || 'api',
+    oltAutoSync: Boolean(oltConfig?.autoSyncEnabled),
+    oltLastSyncAt: oltConfig?.lastSyncAt || null,
+    oltLastError: oltConfig?.lastError || null,
+    oltDemo: Boolean(oltConfig?.isDemoPreview),
+  };
+}
+
 export async function pullMikrotikRestSessions(config: {
   apiUrl: string;
   username: string;
@@ -241,11 +272,15 @@ export async function pullMikrotikRestSessions(config: {
   }
 
   const baseUrl = validated.url.toString().replace(/\/+$/, '');
-  const endpoint = baseUrl.endsWith('/rest/ppp/active')
-    ? baseUrl
-    : baseUrl.endsWith('/rest')
-      ? `${baseUrl}/ppp/active`
-      : `${baseUrl}/rest/ppp/active`;
+  const restRoot = baseUrl.endsWith('/rest/ppp/active')
+    ? baseUrl.slice(0, -'/ppp/active'.length)
+    : baseUrl.endsWith('/rest/ppp/secret')
+      ? baseUrl.slice(0, -'/ppp/secret'.length)
+      : baseUrl.endsWith('/rest')
+        ? baseUrl
+        : `${baseUrl}/rest`;
+  const activeEndpoint = `${restRoot}/ppp/active`;
+  const secretEndpoint = `${restRoot}/ppp/secret`;
 
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -256,23 +291,96 @@ export async function pullMikrotikRestSessions(config: {
   }
 
   try {
-    const res = await fetch(endpoint, {
-      method: 'GET',
-      headers,
-      redirect: 'error',
-      signal: AbortSignal.timeout(9000),
-    });
+    const [activeRes, secretRes] = await Promise.all([
+      fetch(activeEndpoint, {
+        method: 'GET',
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(9000),
+      }),
+      fetch(secretEndpoint, {
+        method: 'GET',
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(9000),
+      }).catch(() => null),
+    ]);
 
-    if (!res.ok) {
+    if (!activeRes.ok) {
       return {
         ok: false,
-        error: `MikroTik REST API HTTP ${res.status} — ইউজারনেম/পাসওয়ার্ড বা RouterOS v7 REST সক্রিয় আছে কিনা দেখুন।`,
+        error: `MikroTik REST API HTTP ${activeRes.status} — ইউজারনেম/পাসওয়ার্ড বা RouterOS v7 REST সক্রিয় আছে কিনা দেখুন।`,
       };
     }
 
-    const payload = (await res.json()) as unknown;
-    const sessions = parseMikrotikSessionsPayload(payload);
-    return { ok: true, sessions };
+    const activePayload = (await activeRes.json()) as unknown;
+    const activeSessions = parseMikrotikSessionsPayload(activePayload);
+
+    // Enrich with /rest/ppp/secret so we also know offline, disabled, expired-profile & last-logged-out users
+    if (secretRes && secretRes.ok) {
+      try {
+        const secretRaw = (await secretRes.json()) as unknown;
+        if (Array.isArray(secretRaw)) {
+          const byUser = new Map<string, MikrotikSession>();
+          for (const s of activeSessions) {
+            byUser.set(s.username.trim().toLowerCase(), s);
+          }
+          const nowIso = new Date().toISOString();
+
+          for (let i = 0; i < secretRaw.length; i += 1) {
+            const rawItem = secretRaw[i];
+            if (!rawItem || typeof rawItem !== 'object') continue;
+            const sec = rawItem as Record<string, unknown>;
+            const uname = String(sec.name ?? sec.username ?? '').trim();
+            if (!uname) continue;
+            const key = uname.toLowerCase();
+            const profile = String(sec.profile ?? '').trim() || undefined;
+            const isDisabled =
+              sec.disabled === true ||
+              String(sec.disabled ?? '').trim().toLowerCase() === 'true';
+            const lastLoggedOut =
+              String(sec['last-logged-out'] ?? sec.lastLoggedOut ?? '').trim() || undefined;
+            const callerIdRaw = String(sec['last-caller-id'] ?? sec['caller-id'] ?? '').trim();
+            const callerId = callerIdRaw ? normalizeMacAddress(callerIdRaw) : undefined;
+            const accountStatus: CustomerStatus =
+              isDisabled || /expire/i.test(profile || '')
+                ? 'Expired'
+                : /disable|block|suspend/i.test(profile || '')
+                  ? 'Disabled'
+                  : 'Active';
+
+            const existingActive = byUser.get(key);
+            if (existingActive) {
+              if (!existingActive.profile && profile) existingActive.profile = profile;
+              if (!existingActive.lastLog && lastLoggedOut) existingActive.lastLog = lastLoggedOut;
+              if (isDisabled || accountStatus !== 'Active') {
+                existingActive.disabled = isDisabled;
+                existingActive.accountStatus = accountStatus;
+              }
+            } else {
+              const offlineSession: MikrotikSession = {
+                id: String(sec['.id'] ?? `mk-sec-${i + 1}-${uname}`),
+                username: uname,
+                online: false,
+                ...(callerId ? { callerId } : {}),
+                ...(profile ? { profile } : {}),
+                service: String(sec.service ?? 'pppoe').trim() || 'pppoe',
+                accountStatus,
+                ...(isDisabled ? { disabled: true } : {}),
+                ...(lastLoggedOut ? { lastLog: lastLoggedOut } : {}),
+                lastSeenAt: nowIso,
+              };
+              activeSessions.push(offlineSession);
+              byUser.set(key, offlineSession);
+            }
+          }
+        }
+      } catch {
+        // Ignore secret parse errors and keep active sessions
+      }
+    }
+
+    return { ok: true, sessions: activeSessions };
   } catch (err) {
     return {
       ok: false,
@@ -282,6 +390,73 @@ export async function pullMikrotikRestSessions(config: {
           : 'MikroTik রাউটারে কানেক্ট করা যায়নি।',
     };
   }
+}
+
+export function syncCustomerStatusesFromMikrotik(
+  customers: Customer[],
+  sessions: MikrotikSession[],
+  today: string
+): boolean {
+  if (sessions.length === 0 || customers.length === 0) return false;
+  const byUser = new Map<string, MikrotikSession>();
+  const byMac = new Map<string, MikrotikSession>();
+  for (const s of sessions) {
+    if (s.username.trim()) byUser.set(s.username.trim().toLowerCase(), s);
+    if (s.callerId) byMac.set(normalizeMacAddress(s.callerId), s);
+  }
+
+  let changed = false;
+  const nowIso = new Date().toISOString();
+
+  for (const c of customers) {
+    const pppoeKey = c.pppoeUsername?.trim().toLowerCase() || '';
+    const custKey = c.custId.trim().toLowerCase();
+    const macKey = c.onuMac ? normalizeMacAddress(c.onuMac) : '';
+
+    const matched =
+      (pppoeKey ? byUser.get(pppoeKey) : undefined) ||
+      (custKey ? byUser.get(custKey) : undefined) ||
+      (macKey ? byMac.get(macKey) : undefined);
+
+    if (!matched) continue;
+
+    if (!c.pppoeUsername && matched.username) {
+      c.pppoeUsername = matched.username;
+      c.updatedAt = nowIso;
+      changed = true;
+    }
+
+    if (!matched.online && matched.lastLog && c.lastLogout !== matched.lastLog) {
+      c.lastLogout = matched.lastLog;
+      c.updatedAt = nowIso;
+      changed = true;
+    }
+
+    if (matched.disabled || matched.accountStatus === 'Expired') {
+      if (c.status !== 'Disabled' && c.status !== 'Expired') {
+        c.status = 'Expired';
+        c.updatedAt = nowIso;
+        changed = true;
+      }
+    } else if (matched.accountStatus === 'Disabled') {
+      if (c.status !== 'Disabled') {
+        c.status = 'Disabled';
+        c.updatedAt = nowIso;
+        changed = true;
+      }
+    } else if (
+      matched.online &&
+      matched.accountStatus === 'Active' &&
+      c.status === 'Expired' &&
+      c.expDate >= today
+    ) {
+      c.status = 'Active';
+      c.updatedAt = nowIso;
+      changed = true;
+    }
+  }
+
+  return changed;
 }
 
 export async function pullVsolOltOnus(config: {
@@ -346,14 +521,14 @@ export async function pullVsolOltOnus(config: {
 }
 
 export function buildDemoMikrotikSessions(customers: Customer[]): MikrotikSession[] {
-  const baseCustomers = customers.slice(0, 8);
+  const baseCustomers = customers.slice(0, 10);
   const nowIso = new Date().toISOString();
 
   if (baseCustomers.length === 0) {
     return [
       {
         id: 'mk-demo-1',
-        username: '15011',
+        username: 'jakir_15011',
         online: true,
         ipAddress: '10.20.1.11',
         callerId: 'E0:67:B3:11:22:33',
@@ -362,11 +537,15 @@ export function buildDemoMikrotikSessions(customers: Customer[]): MikrotikSessio
         profile: '50Mbps',
         rxBytes: 1845493760,
         txBytes: 429916160,
+        downloadBytes: 1845493760,
+        uploadBytes: 429916160,
+        accountStatus: 'Active',
+        lastLog: 'Connected · 2d 14h ago',
         lastSeenAt: nowIso,
       },
       {
         id: 'mk-demo-2',
-        username: '15012',
+        username: 'karim_15012',
         online: true,
         ipAddress: '10.20.1.12',
         callerId: 'B4:A5:AC:44:55:66',
@@ -375,39 +554,100 @@ export function buildDemoMikrotikSessions(customers: Customer[]): MikrotikSessio
         profile: '30Mbps',
         rxBytes: 642252800,
         txBytes: 158334976,
+        downloadBytes: 642252800,
+        uploadBytes: 158334976,
+        accountStatus: 'Active',
+        lastLog: 'Connected · 18h ago',
         lastSeenAt: nowIso,
       },
       {
         id: 'mk-demo-3',
-        username: '15013',
+        username: 'salam_15013',
         online: false,
-        ipAddress: undefined,
         callerId: '4C:5E:0C:77:88:99',
-        uptime: undefined,
+        service: 'pppoe',
+        profile: 'expired',
+        disabled: true,
+        accountStatus: 'Expired',
+        lastLog: 'Disconnected · 2026-12-08 21:40',
+        lastSeenAt: nowIso,
+      },
+      {
+        id: 'mk-demo-4',
+        username: 'hasan_15014',
+        online: true,
+        ipAddress: '10.20.2.14',
+        callerId: 'A4:2B:B0:22:33:44',
+        uptime: '4d 06h 11m',
+        service: 'pppoe',
+        profile: '40Mbps',
+        rxBytes: 2450000000,
+        txBytes: 512000000,
+        downloadBytes: 2450000000,
+        uploadBytes: 512000000,
+        accountStatus: 'Active',
+        lastLog: 'Connected · 4d ago',
+        lastSeenAt: nowIso,
+      },
+      {
+        id: 'mk-demo-5',
+        username: 'rafiq_15015',
+        online: false,
+        callerId: 'D8:50:E6:55:66:77',
         service: 'pppoe',
         profile: '30Mbps',
+        accountStatus: 'Active',
+        lastLog: 'Power Off · 2026-12-09 18:10',
+        lastSeenAt: nowIso,
+      },
+      {
+        id: 'mk-demo-6',
+        username: 'mizan_15016',
+        online: true,
+        ipAddress: '10.20.3.16',
+        callerId: 'C0:25:E9:88:99:AA',
+        uptime: '9h 42m',
+        service: 'pppoe',
+        profile: '60Mbps',
+        rxBytes: 980000000,
+        txBytes: 215000000,
+        downloadBytes: 980000000,
+        uploadBytes: 215000000,
+        accountStatus: 'Active',
+        lastLog: 'Connected · 9h ago',
         lastSeenAt: nowIso,
       },
     ];
   }
 
   return baseCustomers.map((c, idx) => {
-    const isOffline = c.status === 'Disabled' || idx % 5 === 4;
+    const isOffline = c.status === 'Disabled' || c.status === 'Expired' || idx % 5 === 4;
+    const isExpired = c.status === 'Expired';
     const hexIdx = (16 + idx).toString(16).toUpperCase().padStart(2, '0');
+    const dlBytes = (idx + 1) * 425_000_000;
+    const ulBytes = (idx + 1) * 95_000_000;
+    const uptimeStr = `${(idx % 4) + 1}d ${(idx * 3 + 5) % 24}h ${(idx * 11 + 12) % 60}m`;
     return {
       id: `mk-demo-${idx + 1}`,
       username: c.pppoeUsername?.trim() || c.custId,
       online: !isOffline,
       ...(isOffline ? {} : { ipAddress: `10.20.${1 + (idx % 4)}.${10 + idx}` }),
       callerId: c.onuMac ? normalizeMacAddress(c.onuMac) : `E0:67:B3:10:20:${hexIdx}`,
-      ...(isOffline ? {} : { uptime: `${(idx % 4) + 1}d ${(idx * 3 + 5) % 24}h ${(idx * 11 + 12) % 60}m` }),
+      ...(isOffline ? {} : { uptime: uptimeStr }),
       service: 'pppoe',
-      profile: c.packageName || '30Mbps',
+      profile: isExpired ? 'expired' : c.packageName || '30Mbps',
+      accountStatus: isExpired ? 'Expired' : c.status === 'Disabled' ? 'Disabled' : 'Active',
+      ...(isExpired ? { disabled: true } : {}),
+      lastLog: isOffline
+        ? c.lastLogout || 'Offline · Last disconnect logged'
+        : `Connected · ${uptimeStr}`,
       ...(isOffline
         ? {}
         : {
-            rxBytes: (idx + 1) * 425_000_000,
-            txBytes: (idx + 1) * 95_000_000,
+            rxBytes: dlBytes,
+            txBytes: ulBytes,
+            downloadBytes: dlBytes,
+            uploadBytes: ulBytes,
           }),
       lastSeenAt: nowIso,
     };
@@ -415,7 +655,7 @@ export function buildDemoMikrotikSessions(customers: Customer[]): MikrotikSessio
 }
 
 export function buildDemoVsolOnus(customers: Customer[]): VsolOnuRecord[] {
-  const baseCustomers = customers.slice(0, 8);
+  const baseCustomers = customers.slice(0, 10);
   const nowIso = new Date().toISOString();
 
   if (baseCustomers.length === 0) {
@@ -427,14 +667,22 @@ export function buildDemoVsolOnus(customers: Customer[]): VsolOnuRecord[] {
         onuName: 'Jakir-15011',
         macOrSn: 'E0:67:B3:11:22:33',
         status: 'Online',
+        powerStatus: 'Power On',
         onuRxDbm: -19.45,
         oltRxDbm: -21.8,
         txPowerDbm: 2.1,
         distanceMeters: 420,
+        oltToTjMeters: 365,
+        tjNumber: 'TJ-01',
+        tjDistanceMeters: 55,
         temperatureC: 41.2,
+        uptime: '2d 14h 22m',
+        lastLog: 'Online · Auth OK',
+        downloadBytes: 1845493760,
+        uploadBytes: 429916160,
         description: 'ID: 15011',
         custId: '15011',
-        pppoeUsername: '15011',
+        pppoeUsername: 'jakir_15011',
         lastUpdatedAt: nowIso,
       },
       {
@@ -444,14 +692,22 @@ export function buildDemoVsolOnus(customers: Customer[]): VsolOnuRecord[] {
         onuName: 'Karim-15012',
         macOrSn: 'B4:A5:AC:44:55:66',
         status: 'Online',
+        powerStatus: 'Power On',
         onuRxDbm: -25.85,
         oltRxDbm: -27.4,
         txPowerDbm: 1.9,
         distanceMeters: 1280,
+        oltToTjMeters: 1140,
+        tjNumber: 'TJ-02',
+        tjDistanceMeters: 140,
         temperatureC: 44.5,
+        uptime: '18h 05m',
+        lastLog: 'Weak Rx warning (-25.85 dBm)',
+        downloadBytes: 642252800,
+        uploadBytes: 158334976,
         description: 'ID: 15012',
         custId: '15012',
-        pppoeUsername: '15012',
+        pppoeUsername: 'karim_15012',
         lastUpdatedAt: nowIso,
       },
       {
@@ -461,41 +717,207 @@ export function buildDemoVsolOnus(customers: Customer[]): VsolOnuRecord[] {
         onuName: 'Salam-15013',
         macOrSn: '4C:5E:0C:77:88:99',
         status: 'LOS',
+        powerStatus: 'LOS (No Optical)',
         onuRxDbm: -31.4,
         oltRxDbm: null,
         distanceMeters: 890,
+        oltToTjMeters: 795,
+        tjNumber: 'TJ-03',
+        tjDistanceMeters: 95,
+        lastLog: 'LOS · 2026-12-08 21:40',
         description: 'ID: 15013',
         custId: '15013',
-        pppoeUsername: '15013',
+        pppoeUsername: 'salam_15013',
+        lastUpdatedAt: nowIso,
+      },
+      {
+        id: 'onu-demo-4',
+        ponPort: 'EPON0/2',
+        onuId: '2',
+        onuName: 'Hasan-15014',
+        macOrSn: 'A4:2B:B0:22:33:44',
+        status: 'Online',
+        powerStatus: 'Power On',
+        onuRxDbm: -21.1,
+        oltRxDbm: -22.9,
+        txPowerDbm: 2.25,
+        distanceMeters: 865,
+        oltToTjMeters: 795,
+        tjNumber: 'TJ-03',
+        tjDistanceMeters: 70,
+        temperatureC: 40.8,
+        uptime: '4d 06h 11m',
+        lastLog: 'Online · Stable link',
+        downloadBytes: 2450000000,
+        uploadBytes: 512000000,
+        description: 'ID: 15014',
+        custId: '15014',
+        pppoeUsername: 'hasan_15014',
+        lastUpdatedAt: nowIso,
+      },
+      {
+        id: 'onu-demo-5',
+        ponPort: 'EPON0/3',
+        onuId: '1',
+        onuName: 'Rafiq-15015',
+        macOrSn: 'D8:50:E6:55:66:77',
+        status: 'DyingGasp',
+        powerStatus: 'Power Off (DyingGasp)',
+        onuRxDbm: null,
+        oltRxDbm: null,
+        distanceMeters: 710,
+        oltToTjMeters: 630,
+        tjNumber: 'TJ-04',
+        tjDistanceMeters: 80,
+        lastLog: 'DyingGasp · 2026-12-09 18:10',
+        description: 'ID: 15015',
+        custId: '15015',
+        pppoeUsername: 'rafiq_15015',
+        lastUpdatedAt: nowIso,
+      },
+      {
+        id: 'onu-demo-6',
+        ponPort: 'EPON0/4',
+        onuId: '1',
+        onuName: 'Mizan-15016',
+        macOrSn: 'C0:25:E9:88:99:AA',
+        status: 'Online',
+        powerStatus: 'Power On',
+        onuRxDbm: -28.9,
+        oltRxDbm: -29.6,
+        txPowerDbm: 1.65,
+        distanceMeters: 1850,
+        oltToTjMeters: 1685,
+        tjNumber: 'TJ-05',
+        tjDistanceMeters: 165,
+        temperatureC: 46.1,
+        uptime: '9h 42m',
+        lastLog: 'Critical Rx alert (-28.90 dBm)',
+        downloadBytes: 980000000,
+        uploadBytes: 215000000,
+        description: 'ID: 15016',
+        custId: '15016',
+        pppoeUsername: 'mizan_15016',
         lastUpdatedAt: nowIso,
       },
     ];
   }
 
-  const sampleSignals = [-18.4, -20.15, -23.6, -26.2, -30.5, -19.8, -21.45, -25.3];
-  const sampleLaser = [-20.2, -22.4, -25.1, -27.9, null, -21.7, -23.1, -26.8];
-  const sampleDistances = [245, 480, 760, 1280, 910, 355, 620, 1540];
+  const sampleSignals = [-18.4, -20.15, -23.6, -26.2, -30.5, -19.8, -21.45, -25.3, -29.1, -18.9];
+  const sampleLaser = [-20.2, -22.4, -25.1, -27.9, null, -21.7, -23.1, -26.8, -29.4, -20.8];
+  const sampleDistances = [245, 480, 760, 1280, 910, 355, 620, 1540, 1790, 410];
+  const sampleTjDistances = [45, 70, 95, 130, 85, 55, 75, 145, 160, 60];
 
   return baseCustomers.map((c, idx) => {
-    const isLos = c.status === 'Disabled' || idx % 5 === 4;
+    const isLos = idx % 5 === 4;
+    const isDying = !isLos && (c.status === 'Disabled' || idx % 7 === 6);
+    const status = isLos ? 'LOS' : isDying ? 'DyingGasp' : 'Online';
     const hexIdx = (16 + idx).toString(16).toUpperCase().padStart(2, '0');
     const ponNum = (idx % 4) + 1;
-    return {
+    const uptimeStr = `${(idx % 4) + 1}d ${(idx * 3 + 5) % 24}h ${(idx * 11 + 12) % 60}m`;
+    const dlBytes = (idx + 1) * 425_000_000;
+    const ulBytes = (idx + 1) * 95_000_000;
+      const totalDist = sampleDistances[idx % sampleDistances.length];
+      const dropDist = c.tjDistanceMeters ?? sampleTjDistances[idx % sampleTjDistances.length];
+      const trunkDist =
+        c.oltToTjMeters ?? (totalDist >= dropDist ? totalDist - dropDist : Math.round(totalDist * 0.85));
+      return {
       id: `onu-demo-${idx + 1}`,
       ponPort: `EPON0/${ponNum}`,
       onuId: String(Math.floor(idx / 4) + 1),
       onuName: `${c.name.split(' ')[0]}-${c.custId}`,
       macOrSn: c.onuMac ? normalizeMacAddress(c.onuMac) : `E0:67:B3:10:20:${hexIdx}`,
-      status: isLos ? 'LOS' : 'Online',
-      onuRxDbm: sampleSignals[idx % sampleSignals.length],
-      oltRxDbm: sampleLaser[idx % sampleLaser.length],
-      txPowerDbm: isLos ? null : Number((1.8 + (idx % 3) * 0.25).toFixed(2)),
-      distanceMeters: sampleDistances[idx % sampleDistances.length],
-      temperatureC: isLos ? null : Number((39.5 + idx * 0.9).toFixed(1)),
+      status,
+      powerStatus:
+        status === 'Online'
+          ? 'Power On'
+          : status === 'DyingGasp'
+            ? 'Power Off (DyingGasp)'
+            : 'LOS (No Optical)',
+      onuRxDbm: isDying ? null : sampleSignals[idx % sampleSignals.length],
+      oltRxDbm: isDying ? null : sampleLaser[idx % sampleLaser.length],
+      txPowerDbm: status === 'Online' ? Number((1.8 + (idx % 3) * 0.25).toFixed(2)) : null,
+      distanceMeters: c.oltToTjMeters !== undefined && c.tjDistanceMeters !== undefined ? c.oltToTjMeters + c.tjDistanceMeters : totalDist,
+      oltToTjMeters: trunkDist,
+      tjNumber: c.tjNumber || `TJ-0${ponNum}`,
+      tjDistanceMeters: dropDist,
+      temperatureC: status === 'Online' ? Number((39.5 + idx * 0.9).toFixed(1)) : null,
+      ...(status === 'Online'
+        ? {
+            uptime: uptimeStr,
+            downloadBytes: dlBytes,
+            uploadBytes: ulBytes,
+            lastLog: `Online · ${uptimeStr}`,
+          }
+        : {
+            lastLog:
+              c.lastLogout ||
+              (status === 'DyingGasp' ? 'DyingGasp · Power off' : 'LOS · Fiber link down'),
+          }),
       description: `${c.custId} · ${c.name}`,
       custId: c.custId,
       pppoeUsername: c.pppoeUsername || c.custId,
       lastUpdatedAt: nowIso,
+    };
+  });
+}
+
+/**
+ * Merges incoming live VSOL OLT ONU snapshots with previously stored ONU metadata so
+ * live optical polling/ingest never erases user-tagged TJ boxes, fiber distances, or
+ * manual customer/PPPoE bindings when the OLT API does not supply them.
+ */
+export function mergeIncomingVsolOnus(
+  existingOnus: VsolOnuRecord[] | undefined,
+  incomingOnus: VsolOnuRecord[]
+): VsolOnuRecord[] {
+  const prevList = Array.isArray(existingOnus) ? existingOnus : [];
+  if (prevList.length === 0) return incomingOnus;
+
+  const prevByMac = new Map<string, VsolOnuRecord>();
+  const prevByPortOnu = new Map<string, VsolOnuRecord>();
+  const prevById = new Map<string, VsolOnuRecord>();
+
+  for (const prev of prevList) {
+    prevById.set(prev.id, prev);
+    const mac = normalizeMacAddress(prev.macOrSn);
+    if (mac && !mac.startsWith('ONU-')) {
+      prevByMac.set(mac, prev);
+    }
+    const portKey = `${prev.ponPort.trim().toLowerCase()}::${prev.onuId.trim().toLowerCase()}`;
+    prevByPortOnu.set(portKey, prev);
+  }
+
+  return incomingOnus.map((inc) => {
+    const mac = normalizeMacAddress(inc.macOrSn);
+    const portKey = `${inc.ponPort.trim().toLowerCase()}::${inc.onuId.trim().toLowerCase()}`;
+    const prev =
+      (mac && !mac.startsWith('ONU-') ? prevByMac.get(mac) : undefined) ||
+      prevByPortOnu.get(portKey) ||
+      prevById.get(inc.id);
+    if (!prev) return inc;
+
+    return {
+      ...inc,
+      // Keep stable ID if matched so linked edits/bookmarks stay consistent
+      id: prev.id || inc.id,
+      onuName: inc.onuName || prev.onuName,
+      description: inc.description || prev.description,
+      custId: inc.custId || prev.custId,
+      pppoeUsername: inc.pppoeUsername || prev.pppoeUsername,
+      tjNumber: inc.tjNumber || prev.tjNumber,
+      oltToTjMeters:
+        inc.oltToTjMeters !== undefined && inc.oltToTjMeters !== null
+          ? inc.oltToTjMeters
+          : prev.oltToTjMeters,
+      tjDistanceMeters:
+        inc.tjDistanceMeters !== undefined && inc.tjDistanceMeters !== null
+          ? inc.tjDistanceMeters
+          : prev.tjDistanceMeters,
+      distanceMeters:
+        inc.distanceMeters !== undefined && inc.distanceMeters !== null
+          ? inc.distanceMeters
+          : prev.distanceMeters,
     };
   });
 }

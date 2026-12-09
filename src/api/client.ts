@@ -2,15 +2,20 @@ import type {
   Customer,
   EmployeePublic,
   EmployeeRole,
+  MikrotikSession,
   MikrotikStatusSnapshot,
+  NetworkConnectionSummary,
+  NetworkNotificationEventItem,
   PaymentMethod,
   PaymentReceipt,
   PonArea,
   PonGroup,
+  PonTjBox,
   PortalDataSnapshot,
   SectionPermissions,
   UploadPreviewRow,
   VsolOltStatusSnapshot,
+  VsolOnuRecord,
 } from '../types/portal';
 
 // In-memory Bearer token fallback alongside HttpOnly Partitioned session cookie
@@ -134,6 +139,66 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ direction }),
     }),
+
+  getDatabaseStatus: () =>
+    apiFetch<{
+      ok: boolean;
+      schemaVersion: string;
+      storageMode: 'serverless_sheets' | 'local_json_plus_sheets';
+      localFile: {
+        exists: boolean;
+        sizeBytes: number;
+        backupExists: boolean;
+        backupSizeBytes: number;
+        lastSavedAt: string | null;
+        lastWriteError: string | null;
+        recoveredFromBackupOnBoot: boolean;
+      };
+      sheets: {
+        configured: boolean;
+        source: 'portal' | 'env' | 'none';
+        hasSecret: boolean;
+        lastHydratedAt: string | null;
+        lastReadError: string | null;
+        lastWriteError: string | null;
+      };
+      integrity: {
+        healthy: boolean;
+        pendingRepairs: string[];
+        bootRepairs: string[];
+      };
+      counts: {
+        customers: number;
+        receipts: number;
+        employees: number;
+        pons: number;
+        areas: number;
+        tjBoxes: number;
+        oltOnus: number;
+        mikrotikSessions: number;
+      };
+    }>('/api/database/status'),
+
+  downloadDatabaseBackup: async (): Promise<{ filename: string; text: string }> => {
+    const headers = new Headers();
+    headers.set('X-Requested-With', 'SpeedNetPortal');
+    if (authToken) {
+      headers.set('Authorization', `Bearer ${authToken}`);
+    }
+    const res = await fetch('/api/database/backup', {
+      method: 'GET',
+      credentials: 'include',
+      headers,
+    });
+    if (!res.ok) {
+      throw new Error(`Backup export failed (HTTP ${res.status})`);
+    }
+    const disposition = res.headers.get('content-disposition') || '';
+    const match = /filename="([^"]+)"/i.exec(disposition);
+    const filename = match ? match[1] : `speednet-rupsha-db-backup.json`;
+    const text = await res.text();
+    return { filename, text };
+  },
 
   getDiscordStatus: () =>
     apiFetch<{
@@ -283,6 +348,8 @@ export const api = {
     ponId?: string;
     area?: string;
     tjNumber?: string;
+    oltToTjMeters?: number;
+    tjDistanceMeters?: number;
     pppoeUsername?: string;
     onuMac?: string;
     lastPaymentDate?: string;
@@ -307,6 +374,8 @@ export const api = {
       ponId?: string;
       area?: string;
       tjNumber?: string;
+      oltToTjMeters?: number;
+      tjDistanceMeters?: number;
       pppoeUsername?: string;
       onuMac?: string;
       lastPaymentDate?: string;
@@ -336,10 +405,46 @@ export const api = {
     }),
 
   deletePon: (id: string) =>
-    apiFetch<{ ok: boolean; areas: PonArea[]; customers: Customer[] }>(
+    apiFetch<{ ok: boolean; areas: PonArea[]; tjBoxes?: PonTjBox[]; customers: Customer[] }>(
       `/api/pons/${encodeURIComponent(id)}`,
       { method: 'DELETE' }
     ),
+
+  createTjBox: (payload: {
+    ponId: string;
+    name: string;
+    area?: string;
+    parentTjId?: string;
+    splitterRatio?: string;
+    oltToTjMeters?: number;
+    measuredPowerDbm?: number;
+  }) =>
+    apiFetch<{ tjBox: PonTjBox }>('/api/tjs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateTjBox: (
+    id: string,
+    payload: {
+      ponId: string;
+      name: string;
+      area?: string;
+      parentTjId?: string | null;
+      splitterRatio?: string | null;
+      oltToTjMeters?: number | null;
+      measuredPowerDbm?: number | null;
+    }
+  ) =>
+    apiFetch<{ tjBox: PonTjBox; customers?: Customer[] }>(`/api/tjs/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTjBox: (id: string) =>
+    apiFetch<{ ok: boolean; customers: Customer[] }>(`/api/tjs/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 
   createArea: (payload: { ponId: string; name: string }) =>
     apiFetch<{ area: PonArea }>('/api/areas', {
@@ -366,6 +471,8 @@ export const api = {
     ponId: string;
     area?: string;
     tjNumber?: string;
+    oltToTjMeters?: number;
+    tjDistanceMeters?: number;
   }) =>
     apiFetch<{ updatedCount: number; customers: Customer[] }>('/api/pon/assign-customers', {
       method: 'POST',
@@ -539,4 +646,50 @@ export const api = {
         body: JSON.stringify({ onus: payload }),
       }
     ),
+
+  syncNetworkDashboardNow: () =>
+    apiFetch<{
+      ok: boolean;
+      mikrotikSynced: boolean;
+      oltSynced: boolean;
+      errors: string[];
+      message: string;
+      customers: Customer[];
+      mikrotikSessions: MikrotikSession[];
+      oltOnus: VsolOnuRecord[];
+      networkEvents?: NetworkNotificationEventItem[];
+      networkSummary: NetworkConnectionSummary;
+    }>('/api/network/sync-now', { method: 'POST' }),
+
+  loadNetworkDemoPreview: () =>
+    apiFetch<{
+      ok: boolean;
+      message: string;
+      mikrotikSessions: MikrotikSession[];
+      oltOnus: VsolOnuRecord[];
+      networkSummary: NetworkConnectionSummary;
+    }>('/api/network/demo-preview', { method: 'POST' }),
+
+  updateOltOnuLocation: (
+    onuId: string,
+    payload: {
+      customerId?: string;
+      ponId?: string;
+      ponPort?: string;
+      area?: string;
+      tjNumber?: string;
+      oltToTjMeters?: number | null;
+      tjDistanceMeters?: number | null;
+      distanceMeters?: number | null;
+    }
+  ) =>
+    apiFetch<{
+      ok: boolean;
+      message: string;
+      oltOnus: VsolOnuRecord[];
+      customers: Customer[];
+    }>(`/api/olt/onus/${encodeURIComponent(onuId)}/location`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
 };

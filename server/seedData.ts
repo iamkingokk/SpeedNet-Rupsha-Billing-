@@ -5,6 +5,7 @@ import type {
   PaymentReceipt,
   PonArea,
   PonGroup,
+  PonTjBox,
   SectionPermissions,
   VsolOnuRecord,
 } from '../src/types/portal';
@@ -51,6 +52,7 @@ export interface PortalDatabase {
   employees: StoredEmployee[];
   pons?: PonGroup[];
   areas?: PonArea[];
+  tjBoxes?: PonTjBox[];
 }
 
 export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, SectionPermissions> = {
@@ -61,6 +63,8 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
     paidCustomers: true,
     customers: true,
     pon: true,
+    oltDashboard: true,
+    networkDiagram: true,
     mikrotik: true,
     olt: true,
     dataUpload: true,
@@ -75,6 +79,8 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
     paidCustomers: true,
     customers: true,
     pon: true,
+    oltDashboard: false,
+    networkDiagram: true,
     mikrotik: false,
     olt: false,
     dataUpload: false,
@@ -89,6 +95,8 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
     paidCustomers: false,
     customers: true,
     pon: true,
+    oltDashboard: false,
+    networkDiagram: true,
     mikrotik: false,
     olt: false,
     dataUpload: false,
@@ -103,6 +111,8 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
     paidCustomers: false,
     customers: true,
     pon: true,
+    oltDashboard: true,
+    networkDiagram: true,
     mikrotik: true,
     olt: true,
     dataUpload: false,

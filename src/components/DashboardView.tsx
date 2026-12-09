@@ -5,6 +5,7 @@ import {
   Megaphone,
   MessageCircle,
   Phone,
+  Radio,
   Search,
   TrendingUp,
   Wallet,
@@ -16,6 +17,7 @@ import type {
   DashboardKpiFilter,
   ExpiryCategory,
   MikrotikSession,
+  NetworkConnectionSummary,
   PaymentReceipt,
   PonArea,
   PonGroup,
@@ -41,6 +43,7 @@ import {
   sortCustomersByExpiryAsc,
   toBengaliDigits,
 } from '../utils/billing';
+import { buildOltDashboardSummary } from '../utils/network';
 import { getCustomerLocationTagParts } from '../utils/pon';
 import { CustomerTelemetryInline } from './CustomerTelemetryInline';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
@@ -52,9 +55,11 @@ interface DashboardViewProps {
   areas?: PonArea[];
   mikrotikSessions?: MikrotikSession[];
   oltOnus?: VsolOnuRecord[];
+  networkSummary?: NetworkConnectionSummary;
   referenceDate: string;
   onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
   onNavigateDueBucket: (bucket: ExpiryCategory | 'all') => void;
+  onOpenOltDashboard?: () => void;
 }
 
 export function DashboardView({
@@ -64,9 +69,11 @@ export function DashboardView({
   areas = [],
   mikrotikSessions = [],
   oltOnus = [],
+  networkSummary,
   referenceDate,
   onOpenWhatsApp,
   onNavigateDueBucket,
+  onOpenOltDashboard,
 }: DashboardViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [kpiFilter, setKpiFilter] = useState<DashboardKpiFilter | null>(null);
@@ -82,6 +89,24 @@ export function DashboardView({
     () => getRunningMonthPaidBreakdown(customers, receipts, referenceDate),
     [customers, receipts, referenceDate]
   );
+
+  const showNetworkStrip =
+    oltOnus.length > 0 ||
+    mikrotikSessions.length > 0 ||
+    Boolean(networkSummary?.oltConfigured) ||
+    Boolean(networkSummary?.mikrotikConfigured);
+
+  const networkTotals = useMemo(() => {
+    if (!showNetworkStrip) return null;
+    return buildOltDashboardSummary({
+      onus: oltOnus,
+      mikrotikSessions,
+      customers,
+      pons,
+      areas,
+      referenceDate,
+    }).totals;
+  }, [areas, customers, mikrotikSessions, oltOnus, pons, referenceDate, showNetworkStrip]);
 
   // Upcoming List: All overdue + expiring within 5 days ordered serially by expDate ascending
   const upcomingExpiryCustomers = useMemo(() => {
@@ -113,6 +138,7 @@ export function DashboardView({
       const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
       return (
         c.custId.toLowerCase().includes(q) ||
+        (c.pppoeUsername || '').toLowerCase().includes(q) ||
         c.name.toLowerCase().includes(q) ||
         c.mobile.toLowerCase().includes(q) ||
         c.packageName.toLowerCase().includes(q) ||
@@ -333,7 +359,14 @@ export function DashboardView({
                             {NEW_CONNECTION_TAG_LABEL}
                           </span>
                         )}
-                        <span className="font-mono-num text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                      </div>
+                      {c.pppoeUsername && (
+                        <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                          {c.pppoeUsername}
+                        </p>
+                      )}
+                      <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                        <span className="font-mono-num text-xs font-semibold text-slate-500 dark:text-slate-400">
                           ID: {c.custId}
                         </span>
                         <span className="text-xs text-slate-400">·</span>
@@ -547,6 +580,50 @@ export function DashboardView({
         </button>
       </section>
 
+      {/* Compact Live OLT & Network Status Strip */}
+      {networkTotals && (
+        <section className="glass-panel rounded-2xl p-4 sm:px-5 sm:py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+              <Radio className="h-5 w-5" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white truncate">
+                Live OLT &amp; Network Summary
+              </p>
+              <p className="font-mono-num text-[11px] sm:text-xs text-slate-600 dark:text-slate-300 mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5">
+                <span>
+                  Total ONU: <strong>{networkTotals.totalOnus}</strong>
+                </span>
+                <span className="text-emerald-700 dark:text-emerald-300">
+                  Online: <strong>{networkTotals.onlineOnus}</strong>
+                </span>
+                <span className="text-rose-600 dark:text-rose-400">
+                  Off/LOS: <strong>{networkTotals.offlineOrLosTotal}</strong>
+                </span>
+                <span className="text-amber-700 dark:text-amber-300">
+                  Alerts: <strong>{networkTotals.activeAlerts}</strong>
+                </span>
+                <span className="text-sky-700 dark:text-sky-300">
+                  PPPoE Online: <strong>{networkTotals.pppoeOnlineCount}</strong>
+                </span>
+              </p>
+            </div>
+          </div>
+
+          {onOpenOltDashboard && (
+            <button
+              type="button"
+              onClick={onOpenOltDashboard}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-4 py-2 text-xs font-bold text-white shadow-xs whitespace-nowrap shrink-0"
+            >
+              Open OLT Dashboard
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </section>
+      )}
+
       {/* Active Hyperlink Filter Panel (shown when user clicks Received Money / Total Due / Net Bill) */}
       {kpiFilter && (
         <section
@@ -632,7 +709,12 @@ export function DashboardView({
                               </span>
                             )}
                           </div>
-                          <p className="font-mono-num text-xs text-emerald-700 dark:text-emerald-400">
+                          {c.pppoeUsername && (
+                            <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                              {c.pppoeUsername}
+                            </p>
+                          )}
+                          <p className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400">
                             ID: {c.custId}
                           </p>
                           {(ponName || areaName || tjLabel) && (
@@ -812,7 +894,12 @@ export function DashboardView({
                           </span>
                         )}
                       </div>
-                      <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                      {c.pppoeUsername && (
+                        <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-0.5 truncate">
+                          {c.pppoeUsername}
+                        </p>
+                      )}
+                      <p className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
                         ID: {c.custId} · {c.mobile} · {c.packageName}
                       </p>
                       {(ponName || areaName || tjLabel) && (
@@ -945,7 +1032,12 @@ export function DashboardView({
                             </span>
                           )}
                         </div>
-                        <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400">
+                        {c.pppoeUsername && (
+                          <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                            {c.pppoeUsername}
+                          </p>
+                        )}
+                        <p className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400">
                           ID: {c.custId}
                         </p>
                         {(ponName || areaName || tjLabel) && (

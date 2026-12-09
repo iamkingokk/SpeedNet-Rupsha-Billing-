@@ -10,7 +10,7 @@ import {
   Users,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import type { Customer, PaymentReceipt, PonArea, PonGroup } from '../types/portal';
+import type { Customer, PaymentReceipt, PonArea, PonGroup, PonTjBox } from '../types/portal';
 import {
   buildPaymentConfirmationMessage,
   calculatePaidMetrics,
@@ -27,10 +27,13 @@ import {
   NEW_CONNECTION_TAG_LABEL,
   resolveCustomerPaymentDate,
   REVENUE_SHARE_RATE,
-  sortCustomersByExpiryAsc,
   toBengaliDigits,
 } from '../utils/billing';
-import { getCustomerLocationTagParts } from '../utils/pon';
+import {
+  collectUniqueAreaOptions,
+  filterCustomersByPonAndArea,
+  getCustomerLocationTagParts,
+} from '../utils/pon';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
 interface PaidCustomersViewProps {
@@ -38,6 +41,7 @@ interface PaidCustomersViewProps {
   receipts: PaymentReceipt[];
   pons?: PonGroup[];
   areas?: PonArea[];
+  tjBoxes?: PonTjBox[];
   referenceDate: string;
   onRefresh: () => void;
   onOpenInvoice: (receipt: PaymentReceipt) => void;
@@ -51,13 +55,28 @@ export function PaidCustomersView({
   receipts,
   pons = [],
   areas = [],
+  tjBoxes = [],
   referenceDate,
   onRefresh,
   onOpenInvoice,
   onOpenWhatsApp,
 }: PaidCustomersViewProps) {
   const [search, setSearch] = useState('');
+  const [ponFilter, setPonFilter] = useState<string>('all');
+  const [areaFilter, setAreaFilter] = useState<string>('all');
   const [tab, setTab] = useState<PaidViewTab>('paid');
+
+  const areaOptions = useMemo(
+    () =>
+      collectUniqueAreaOptions({
+        areas,
+        tjBoxes,
+        customers,
+        pons,
+        ponId: ponFilter,
+      }),
+    [areas, customers, ponFilter, pons, tjBoxes]
+  );
 
   const paidMetrics = useMemo(
     () => calculatePaidMetrics(customers, receipts, referenceDate),
@@ -99,47 +118,72 @@ export function PaidCustomersView({
 
   const paidCustomers = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const matched = customers
-      .filter((c) => isCustomerPaid(c, referenceDate))
-      .filter((c) => {
-        if (!q) return true;
-        const inv = c.lastInvoiceNo || `SPNET-${c.custId}`;
-        const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
-        return (
-          c.custId.toLowerCase().includes(q) ||
-          c.name.toLowerCase().includes(q) ||
-          c.mobile.toLowerCase().includes(q) ||
-          inv.toLowerCase().includes(q) ||
-          (ponName || '').toLowerCase().includes(q) ||
-          (areaName || '').toLowerCase().includes(q) ||
-          (c.tjNumber || '').toLowerCase().includes(q) ||
-          (tjLabel || '').toLowerCase().includes(q)
-        );
-      });
-    return sortCustomersByExpiryAsc(matched);
-  }, [areas, customers, pons, referenceDate, search]);
+    const basePaid = customers.filter((c) => isCustomerPaid(c, referenceDate));
+    const ponAreaFiltered = filterCustomersByPonAndArea({
+      customers: basePaid,
+      pons,
+      areas,
+      tjBoxes,
+      selectedPonId: ponFilter,
+      selectedAreaName: areaFilter,
+    });
+    if (!q) return ponAreaFiltered;
+    return ponAreaFiltered.filter((c) => {
+      const inv = c.lastInvoiceNo || `SPNET-${c.custId}`;
+      const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
+      return (
+        c.custId.toLowerCase().includes(q) ||
+        (c.pppoeUsername || '').toLowerCase().includes(q) ||
+        c.name.toLowerCase().includes(q) ||
+        c.mobile.toLowerCase().includes(q) ||
+        inv.toLowerCase().includes(q) ||
+        (ponName || '').toLowerCase().includes(q) ||
+        (areaName || '').toLowerCase().includes(q) ||
+        (c.tjNumber || '').toLowerCase().includes(q) ||
+        (tjLabel || '').toLowerCase().includes(q)
+      );
+    });
+  }, [areaFilter, areas, customers, ponFilter, pons, referenceDate, search, tjBoxes]);
 
   const runningMonthCustomers = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const matched = customers
-      .filter((c) => runningMonthBreakdown.paidCustKeys.has(c.custId.trim().toLowerCase()))
-      .filter((c) => {
-        if (!q) return true;
-        const inv = c.lastInvoiceNo || `SPNET-${c.custId}`;
-        const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
-        return (
-          c.custId.toLowerCase().includes(q) ||
-          c.name.toLowerCase().includes(q) ||
-          c.mobile.toLowerCase().includes(q) ||
-          inv.toLowerCase().includes(q) ||
-          (ponName || '').toLowerCase().includes(q) ||
-          (areaName || '').toLowerCase().includes(q) ||
-          (c.tjNumber || '').toLowerCase().includes(q) ||
-          (tjLabel || '').toLowerCase().includes(q)
-        );
-      });
-    return sortCustomersByExpiryAsc(matched);
-  }, [areas, customers, pons, runningMonthBreakdown.paidCustKeys, search]);
+    const baseRunning = customers.filter((c) =>
+      runningMonthBreakdown.paidCustKeys.has(c.custId.trim().toLowerCase())
+    );
+    const ponAreaFiltered = filterCustomersByPonAndArea({
+      customers: baseRunning,
+      pons,
+      areas,
+      tjBoxes,
+      selectedPonId: ponFilter,
+      selectedAreaName: areaFilter,
+    });
+    if (!q) return ponAreaFiltered;
+    return ponAreaFiltered.filter((c) => {
+      const inv = c.lastInvoiceNo || `SPNET-${c.custId}`;
+      const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
+      return (
+        c.custId.toLowerCase().includes(q) ||
+        (c.pppoeUsername || '').toLowerCase().includes(q) ||
+        c.name.toLowerCase().includes(q) ||
+        c.mobile.toLowerCase().includes(q) ||
+        inv.toLowerCase().includes(q) ||
+        (ponName || '').toLowerCase().includes(q) ||
+        (areaName || '').toLowerCase().includes(q) ||
+        (c.tjNumber || '').toLowerCase().includes(q) ||
+        (tjLabel || '').toLowerCase().includes(q)
+      );
+    });
+  }, [
+    areaFilter,
+    areas,
+    customers,
+    ponFilter,
+    pons,
+    runningMonthBreakdown.paidCustKeys,
+    search,
+    tjBoxes,
+  ]);
 
   const filteredReceipts = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -370,18 +414,53 @@ export function PaidCustomersView({
         </div>
       </section>
 
-      {/* Search + Segmented Toggle Bar */}
+      {/* Search + PON & Area Filter + Segmented Toggle Bar */}
       <section className="glass-panel rounded-2xl p-3.5 sm:p-4 flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 no-print">
-        <div className="relative flex-1">
-          <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-          <input
-            type="search"
-            aria-label="Search paid customers or invoices"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="গ্রাহক আইডি, নাম, মোবাইল বা ইনভয়েস নং দিয়ে খুঁজুন..."
-            className="glass-input w-full rounded-xl pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-white"
-          />
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-1">
+          <div className="relative flex-1">
+            <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+            <input
+              type="search"
+              aria-label="Search paid customers or invoices"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="গ্রাহক আইডি, নাম, মোবাইল বা ইনভয়েস নং দিয়ে খুঁজুন..."
+              className="glass-input w-full rounded-xl pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-white"
+            />
+          </div>
+
+          <select
+            aria-label="Filter paid customers by PON"
+            value={ponFilter}
+            onChange={(e) => {
+              setPonFilter(e.target.value);
+              setAreaFilter('all');
+            }}
+            className="glass-input rounded-xl px-2.5 py-2.5 text-xs font-bold shrink-0"
+          >
+            <option value="all">All PONs ({pons.length})</option>
+            {pons.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+            <option value="unassigned">Unassigned</option>
+          </select>
+
+          <select
+            aria-label="Filter paid customers by Area"
+            value={areaFilter}
+            onChange={(e) => setAreaFilter(e.target.value)}
+            className="glass-input rounded-xl px-2.5 py-2.5 text-xs font-bold shrink-0"
+          >
+            <option value="all">All Areas ({areaOptions.length})</option>
+            {areaOptions.map((ar) => (
+              <option key={ar} value={ar}>
+                {ar}
+              </option>
+            ))}
+            <option value="__none__">No Area Tagged</option>
+          </select>
         </div>
 
         <div className="flex items-center overflow-x-auto no-scrollbar sm:inline-flex sm:flex-wrap rounded-xl bg-slate-900/[0.05] dark:bg-white/[0.06] p-1 gap-1 shrink-0">
@@ -478,7 +557,12 @@ export function PaidCustomersView({
                             </span>
                           )}
                         </div>
-                        <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 truncate">
+                        {c.pppoeUsername && (
+                          <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 truncate mt-0.5">
+                            {c.pppoeUsername}
+                          </p>
+                        )}
+                        <p className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400 truncate">
                           ID: {c.custId} · {c.mobile} · {c.packageName}
                         </p>
                         {(ponName || areaName || tjLabel) && (
@@ -674,7 +758,12 @@ export function PaidCustomersView({
                               </span>
                             )}
                           </div>
-                          <p className="font-mono-num text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                          {c.pppoeUsername && (
+                            <p className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                              {c.pppoeUsername}
+                            </p>
+                          )}
+                          <p className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400">
                             ID: {c.custId}
                           </p>
                           {(ponName || areaName || tjLabel) && (

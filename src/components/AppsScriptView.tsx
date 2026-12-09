@@ -26,15 +26,15 @@ interface AppsScriptViewProps {
 const SHEET_TABS = [
   {
     name: 'Customers',
-    bengali: 'সকল গ্রাহক তালিকা',
+    bengali: 'সকল গ্রাহক তালিকা (২১ কলাম)',
     columns:
-      'id, custId, name, mobile, packageName, netBill, balance, expDate, status, area, lastPaymentDate, lastInvoiceNo',
+      'id, custId, name, mobile, packageName, netBill, balance, expDate, status, area, lastPaymentDate, lastInvoiceNo, updatedAt, newConnectionUntil, ponId, tjNumber, pppoeUsername, onuMac, oltToTjMeters, tjDistanceMeters, lastLogout',
   },
   {
     name: 'Payments_Invoices',
     bengali: 'পেমেন্ট ও পিডিএফ ইনভয়েস লগ',
     columns:
-      'id, invoiceNo, custId, customerName, customerMobile, packageName, amount, method, paymentDate, extendDays, newExpDate, receivedBy',
+      'id, invoiceNo, paymentDate, custId, customerName, mobile, packageName, amount, method, extendDays, previousExpDate, newExpDate, receivedBy, receivedById, createdAt',
   },
   {
     name: 'Employees',
@@ -42,9 +42,31 @@ const SHEET_TABS = [
     columns: 'id, name, mobile, role, active, permissionsJson, pinSalt, pinHash, createdAt',
   },
   {
+    name: 'PON_Groups',
+    bengali: 'PON গ্রুপ তালিকা',
+    columns: 'id, name, description, createdAt',
+  },
+  {
+    name: 'PON_Areas',
+    bengali: 'PON এরিয়া তালিকা',
+    columns: 'id, ponId, name, createdAt',
+  },
+  {
+    name: 'TJ_Splitters',
+    bengali: 'TJ বক্স ও স্প্লিটার (1:4 / 1:8)',
+    columns:
+      'id, ponId, name, area, parentTjId, splitterRatio, oltToTjMeters, measuredPowerDbm, createdAt',
+  },
+  {
+    name: 'OLT_ONUs',
+    bengali: 'OLT ONU অপটিক্যাল ও দূরত্ব ডাটা',
+    columns:
+      'id, ponPort, onuId, onuName, macOrSn, status, onuRxDbm, oltRxDbm, txPowerDbm, distanceMeters, tjNumber, oltToTjMeters, tjDistanceMeters, tempC, description, custId, pppoeUsername, powerStatus, uptime, lastLog, uploadBytes, downloadBytes, lastUpdatedAt',
+  },
+  {
     name: 'Portal_Meta',
     bengali: 'সিস্টেম কনফিগারেশন',
-    columns: 'key, value (adminClaimed, lastSyncedAt)',
+    columns: 'schemaVersion (2.0), adminClaimed, lastSyncedAt',
   },
 ];
 
@@ -53,7 +75,7 @@ const SETUP_STEPS = [
     step: '01',
     title: 'Create a Google Sheet',
     bengali: 'নতুন Google Sheet খুলুন',
-    desc: 'Open Google Sheets and create a blank spreadsheet named "SpeedNet Rupsha Billing DB". All 4 tabs are auto-created.',
+    desc: 'Open Google Sheets and create a blank spreadsheet named "SpeedNet Rupsha Billing DB". All 8 tabs are auto-created.',
   },
   {
     step: '02',
@@ -92,6 +114,10 @@ export function AppsScriptView({
   const [disconnecting, setDisconnecting] = useState(false);
   const [copied, setCopied] = useState(false);
   const [syncingDir, setSyncingDir] = useState<'push' | 'pull' | null>(null);
+  const [downloadingBackup, setDownloadingBackup] = useState(false);
+  const [dbStatus, setDbStatus] = useState<Awaited<ReturnType<typeof api.getDatabaseStatus>> | null>(
+    null
+  );
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'warning' | 'error';
     text: string;
@@ -102,9 +128,10 @@ export function AppsScriptView({
     async function load() {
       setLoadingCode(true);
       try {
-        const [tpl, status] = await Promise.all([
+        const [tpl, status, dbHealth] = await Promise.all([
           api.getAppsScriptTemplate(),
           api.getAppsScriptStatus(),
+          api.getDatabaseStatus().catch(() => null),
         ]);
         if (!active) return;
         setCode(tpl.code);
@@ -113,6 +140,7 @@ export function AppsScriptView({
         setIsServerless(Boolean(status.isServerless));
         setSavedUrl(status.url || '');
         setUrlInput(status.url || '');
+        if (dbHealth) setDbStatus(dbHealth);
       } catch (err) {
         if (!active) return;
         setFeedback({
@@ -215,6 +243,34 @@ export function AppsScriptView({
     URL.revokeObjectURL(url);
   }
 
+  async function handleDownloadBackup() {
+    setDownloadingBackup(true);
+    setFeedback(null);
+    try {
+      const { filename, text } = await api.downloadDatabaseBackup();
+      const blob = new Blob([text], { type: 'application/json;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setFeedback({
+        type: 'success',
+        text: `সম্পূর্ণ ডাটাবেজ ব্যাকআপ (${filename}) ডাউনলোড হয়েছে।`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Database backup export failed.',
+      });
+    } finally {
+      setDownloadingBackup(false);
+    }
+  }
+
   async function handleSync(direction: 'push' | 'pull') {
     setSyncingDir(direction);
     setFeedback(null);
@@ -224,6 +280,8 @@ export function AppsScriptView({
       if (direction === 'pull') {
         await onDataSynced();
       }
+      const nextStatus = await api.getDatabaseStatus().catch(() => null);
+      if (nextStatus) setDbStatus(nextStatus);
     } catch (err) {
       setFeedback({
         type: 'error',
@@ -276,6 +334,15 @@ export function AppsScriptView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={downloadingBackup}
+              onClick={() => void handleDownloadBackup()}
+              className="inline-flex items-center justify-center gap-2 rounded-xl border border-sky-400/50 bg-sky-500/12 hover:bg-sky-500/20 disabled:opacity-50 px-3.5 py-2.5 text-xs sm:text-sm font-bold text-sky-800 dark:text-sky-300 transition-all active:scale-95 whitespace-nowrap"
+            >
+              <Download className="h-4 w-4" />
+              {downloadingBackup ? 'Exporting...' : 'JSON Backup'}
+            </button>
             <button
               type="button"
               disabled={!configured || syncingDir !== null}
@@ -410,45 +477,56 @@ export function AppsScriptView({
         </div>
       )}
 
-      {/* Synced Dataset Summary */}
-      <section className="grid grid-cols-3 gap-2.5 sm:gap-4">
-        <div className="glass-panel rounded-2xl p-3 sm:p-5 min-w-0">
-          <p className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap truncate">
-            <span className="sm:hidden">Customers</span>
-            <span className="hidden sm:inline">Customers Tab</span>
-          </p>
-          <p className="font-mono-num text-xl sm:text-3xl font-extrabold text-slate-900 dark:text-white mt-1 whitespace-nowrap">
-            {customerCount}
-          </p>
-          <p className="text-[10.5px] sm:text-[11px] text-emerald-700 dark:text-emerald-400 font-medium mt-0.5 whitespace-nowrap truncate">
-            Synced rows
-          </p>
+      {/* Synced Dataset Summary & Local Database Health */}
+      <section className="glass-panel rounded-3xl p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Database className="h-4.5 w-4.5 text-emerald-600 dark:text-emerald-400" />
+            <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+              Database Health &amp; Storage Status (Schema v{dbStatus?.schemaVersion || '2.0'})
+            </h3>
+          </div>
+          {dbStatus && (
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
+              <span
+                className={`rounded-full px-2.5 py-0.5 border ${
+                  dbStatus.integrity.healthy
+                    ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-amber-500/15 border-amber-500/35 text-amber-800 dark:text-amber-300'
+                }`}
+              >
+                {dbStatus.integrity.healthy ? 'Integrity OK' : 'Auto-Repaired'}
+              </span>
+              <span className="rounded-full bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 px-2.5 py-0.5 text-slate-700 dark:text-slate-200 font-mono-num">
+                Local DB: {Math.max(1, Math.round(dbStatus.localFile.sizeBytes / 1024))} KB
+                {dbStatus.localFile.backupExists ? ' · Rolling Backup Ready' : ''}
+              </span>
+            </div>
+          )}
         </div>
-        <div className="glass-panel rounded-2xl p-3 sm:p-5 min-w-0">
-          <p className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap truncate">
-            <span className="sm:hidden">Invoices</span>
-            <span className="hidden sm:inline">Payments_Invoices</span>
-          </p>
-          <p className="font-mono-num text-xl sm:text-3xl font-extrabold text-sky-700 dark:text-sky-400 mt-1 whitespace-nowrap">
-            {receiptCount}
-          </p>
-          <p className="text-[10.5px] sm:text-[11px] text-slate-500 dark:text-slate-400 font-medium mt-0.5 whitespace-nowrap truncate">
-            <span className="sm:hidden">Receipts</span>
-            <span className="hidden sm:inline">Invoice receipts</span>
-          </p>
-        </div>
-        <div className="glass-panel rounded-2xl p-3 sm:p-5 min-w-0">
-          <p className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap truncate">
-            <span className="sm:hidden">Employees</span>
-            <span className="hidden sm:inline">Employees Tab</span>
-          </p>
-          <p className="font-mono-num text-xl sm:text-3xl font-extrabold text-violet-700 dark:text-violet-400 mt-1 whitespace-nowrap">
-            {employeeCount}
-          </p>
-          <p className="text-[10.5px] sm:text-[11px] text-slate-500 dark:text-slate-400 font-medium mt-0.5 whitespace-nowrap truncate">
-            <span className="sm:hidden">Staff</span>
-            <span className="hidden sm:inline">Staff accounts</span>
-          </p>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
+          {[
+            { label: 'Customers', val: dbStatus?.counts.customers ?? customerCount, cls: 'text-slate-900 dark:text-white' },
+            { label: 'Invoices', val: dbStatus?.counts.receipts ?? receiptCount, cls: 'text-sky-700 dark:text-sky-400' },
+            { label: 'Employees', val: dbStatus?.counts.employees ?? employeeCount, cls: 'text-violet-700 dark:text-violet-400' },
+            { label: 'PONs', val: dbStatus?.counts.pons ?? 0, cls: 'text-indigo-700 dark:text-indigo-400' },
+            { label: 'Areas', val: dbStatus?.counts.areas ?? 0, cls: 'text-emerald-700 dark:text-emerald-400' },
+            { label: 'TJ / Splitters', val: dbStatus?.counts.tjBoxes ?? 0, cls: 'text-fuchsia-700 dark:text-fuchsia-400' },
+            { label: 'OLT ONUs', val: dbStatus?.counts.oltOnus ?? 0, cls: 'text-amber-700 dark:text-amber-400' },
+          ].map((stat) => (
+            <div
+              key={stat.label}
+              className="rounded-2xl border border-slate-200/80 dark:border-slate-700/70 bg-white/65 dark:bg-slate-900/50 p-3 min-w-0"
+            >
+              <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate">
+                {stat.label}
+              </p>
+              <p className={`font-mono-num text-xl font-extrabold mt-0.5 ${stat.cls}`}>
+                {stat.val}
+              </p>
+            </div>
+          ))}
         </div>
       </section>
 
@@ -500,7 +578,7 @@ export function AppsScriptView({
               <span className="hidden sm:inline">Auto-Created Google Sheet Tabs (স্বয়ংক্রিয় শিট স্ট্রাকচার)</span>
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-              Code.gs auto-initializes these 4 tabs when connected.
+              Code.gs v2.0 auto-initializes these 8 structured tabs when connected.
             </p>
           </div>
         </div>

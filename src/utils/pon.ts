@@ -1,4 +1,4 @@
-import type { Customer, PonArea, PonGroup } from '../types/portal';
+import type { Customer, PonArea, PonGroup, PonTjBox } from '../types/portal';
 import {
   getCustomerDueAmount,
   getEffectiveCustomerStatus,
@@ -25,28 +25,47 @@ export function getAreasForPon(areas: PonArea[], ponId: string): PonArea[] {
   return areas.filter((a) => a.ponId === ponId);
 }
 
+export function getTjsForPon(tjBoxes: PonTjBox[], ponId: string): PonTjBox[] {
+  return tjBoxes
+    .filter((t) => t.ponId === ponId)
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+}
+
 /**
  * Resolves a customer's effective PON ID:
  * 1. Direct customer.ponId if it matches an existing PON.
  * 2. Fallback: if the customer's area string uniquely matches an Area belonging to a PON.
+ * 3. Fallback: if the customer's tjNumber uniquely matches a saved PonTjBox belonging to a PON.
  */
 export function resolveCustomerPonId(
-  customer: Pick<Customer, 'ponId' | 'area'>,
+  customer: Pick<Customer, 'ponId' | 'area' | 'tjNumber'>,
   pons: PonGroup[],
-  areas: PonArea[]
+  areas: PonArea[],
+  tjBoxes: PonTjBox[] = []
 ): string | null {
   const ponSet = new Set(pons.map((p) => p.id));
   if (customer.ponId && ponSet.has(customer.ponId)) {
     return customer.ponId;
   }
   const areaNorm = String(customer.area || '').trim().toLowerCase();
-  if (!areaNorm) return null;
-
-  const matchingAreas = areas.filter(
-    (a) => a.name.trim().toLowerCase() === areaNorm && ponSet.has(a.ponId)
-  );
-  if (matchingAreas.length === 1) {
-    return matchingAreas[0].ponId;
+  if (areaNorm) {
+    const matchingAreas = areas.filter(
+      (a) => a.name.trim().toLowerCase() === areaNorm && ponSet.has(a.ponId)
+    );
+    if (matchingAreas.length === 1) {
+      return matchingAreas[0].ponId;
+    }
+  }
+  const tjNorm = (formatTjLabel(customer.tjNumber) || '').toLowerCase();
+  if (tjNorm && tjBoxes.length > 0) {
+    const matchingTjs = tjBoxes.filter(
+      (t) =>
+        (formatTjLabel(t.name) || t.name.trim()).toLowerCase() === tjNorm &&
+        ponSet.has(t.ponId)
+    );
+    if (matchingTjs.length === 1) {
+      return matchingTjs[0].ponId;
+    }
   }
   return null;
 }
@@ -247,24 +266,226 @@ export function formatCustomerLocationTag(
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
+export interface TjBoxSummary {
+  id: string;
+  ponId: string;
+  ponName: string;
+  name: string;
+  area?: string;
+  oltToTjMeters: number | null;
+  savedRecord?: PonTjBox;
+  customerCount: number;
+  activeCount: number;
+  dueCount: number;
+  expiredCount: number;
+  totalBill: number;
+  totalDue: number;
+}
+
+/**
+ * Summarizes TJ Boxes grouped inside PONs. Includes both explicitly saved PonTjBox records
+ * and any customer-tagged TJs under that PON so PON -> TJ division is always complete.
+ */
+export function summarizePonTjs(params: {
+  pons: PonGroup[];
+  areas: PonArea[];
+  tjBoxes: PonTjBox[];
+  customers: Customer[];
+  referenceDate: string;
+  ponId?: string;
+}): TjBoxSummary[] {
+  const { pons, areas, tjBoxes, customers, referenceDate, ponId } = params;
+  const ponNameById = new Map<string, string>();
+  for (const p of pons) ponNameById.set(p.id, p.name);
+
+  const map = new Map<string, TjBoxSummary>();
+  for (const tj of tjBoxes) {
+    if (ponId && tj.ponId !== ponId) continue;
+    const ponName = ponNameById.get(tj.ponId);
+    if (!ponName) continue;
+    const normName = formatTjLabel(tj.name) || tj.name.trim();
+    const key = `${tj.ponId}::${normName.toLowerCase()}`;
+    map.set(key, {
+      id: tj.id,
+      ponId: tj.ponId,
+      ponName,
+      name: normName,
+      area: tj.area,
+      oltToTjMeters:
+        tj.oltToTjMeters !== undefined && tj.oltToTjMeters !== null ? tj.oltToTjMeters : null,
+      savedRecord: tj,
+      customerCount: 0,
+      activeCount: 0,
+      dueCount: 0,
+      expiredCount: 0,
+      totalBill: 0,
+      totalDue: 0,
+    });
+  }
+
+  for (const c of customers) {
+    const resolvedPonId = resolveCustomerPonId(c, pons, areas, tjBoxes);
+    if (!resolvedPonId) continue;
+    if (ponId && resolvedPonId !== ponId) continue;
+    const tjLabel = formatTjLabel(c.tjNumber);
+    if (!tjLabel) continue;
+    const ponName = ponNameById.get(resolvedPonId) || '';
+    const key = `${resolvedPonId}::${tjLabel.toLowerCase()}`;
+    const existing = map.get(key) || {
+      id: `derived-${key}`,
+      ponId: resolvedPonId,
+      ponName,
+      name: tjLabel,
+      area: c.area?.trim() || undefined,
+      oltToTjMeters:
+        c.oltToTjMeters !== undefined && c.oltToTjMeters !== null ? c.oltToTjMeters : null,
+      customerCount: 0,
+      activeCount: 0,
+      dueCount: 0,
+      expiredCount: 0,
+      totalBill: 0,
+      totalDue: 0,
+    };
+
+    const due = getCustomerDueAmount(c);
+    const bill = Math.max(0, Math.round(c.netBill || 0));
+    const st = getEffectiveCustomerStatus(c, referenceDate);
+    existing.customerCount += 1;
+    if (st === 'Active' || st === 'Expiring Soon') existing.activeCount += 1;
+    if (due > 0) existing.dueCount += 1;
+    if (st === 'Expired') existing.expiredCount += 1;
+    existing.totalBill += bill;
+    existing.totalDue += due;
+    if (!existing.area && c.area?.trim()) existing.area = c.area.trim();
+    if (existing.oltToTjMeters === null && c.oltToTjMeters !== undefined) {
+      existing.oltToTjMeters = c.oltToTjMeters;
+    }
+    map.set(key, existing);
+  }
+
+  return Array.from(map.values()).sort((a, b) => {
+    const pCmp = a.ponName.localeCompare(b.ponName, undefined, { numeric: true });
+    if (pCmp !== 0) return pCmp;
+    return a.name.localeCompare(b.name, undefined, { numeric: true });
+  });
+}
+
+/**
+ * Collects unique, case-insensitive deduplicated Area names across PonArea[], PonTjBox[],
+ * and Customer[], optionally scoped to a single PON.
+ */
+export function collectUniqueAreaOptions(params: {
+  areas?: PonArea[];
+  tjBoxes?: PonTjBox[];
+  customers?: Customer[];
+  pons?: PonGroup[];
+  ponId?: string;
+}): string[] {
+  const { areas = [], tjBoxes = [], customers = [], pons = [], ponId } = params;
+  const scopedPon = ponId && ponId !== 'all' && ponId !== 'unassigned' ? ponId : null;
+  const map = new Map<string, string>();
+  const add = (raw?: string | null) => {
+    const cleaned = String(raw || '').trim();
+    if (!cleaned) return;
+    const key = cleaned.toLowerCase();
+    if (!map.has(key)) map.set(key, cleaned);
+  };
+
+  for (const a of areas) {
+    if (scopedPon && a.ponId !== scopedPon) continue;
+    add(a.name);
+  }
+  for (const tb of tjBoxes) {
+    if (scopedPon && tb.ponId !== scopedPon) continue;
+    add(tb.area);
+  }
+  for (const c of customers) {
+    if (scopedPon || ponId === 'unassigned') {
+      const resolved = resolveCustomerPonId(c, pons, areas, tjBoxes);
+      if (ponId === 'unassigned' && resolved !== null) continue;
+      if (scopedPon && resolved !== scopedPon) continue;
+    }
+    add(c.area);
+  }
+
+  return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * Collects unique canonical TJ Box labels across PonTjBox[] and Customer[], optionally scoped to a PON.
+ */
+export function collectUniqueTjOptions(params: {
+  tjBoxes?: PonTjBox[];
+  customers?: Customer[];
+  areas?: PonArea[];
+  pons?: PonGroup[];
+  ponId?: string;
+}): string[] {
+  const { tjBoxes = [], customers = [], areas = [], pons = [], ponId } = params;
+  const scopedPon = ponId && ponId !== 'all' && ponId !== 'unassigned' ? ponId : null;
+  const map = new Map<string, string>();
+  const add = (raw?: string | null) => {
+    const formatted = formatTjLabel(raw);
+    if (!formatted) return;
+    const key = formatted.toLowerCase();
+    if (!map.has(key)) map.set(key, formatted);
+  };
+
+  for (const tb of tjBoxes) {
+    if (scopedPon && tb.ponId !== scopedPon) continue;
+    add(tb.name);
+  }
+  for (const c of customers) {
+    if (scopedPon || ponId === 'unassigned') {
+      const resolved = resolveCustomerPonId(c, pons, areas, tjBoxes);
+      if (ponId === 'unassigned' && resolved !== null) continue;
+      if (scopedPon && resolved !== scopedPon) continue;
+    }
+    add(c.tjNumber);
+  }
+
+  return Array.from(map.values()).sort((a, b) =>
+    a.localeCompare(b, undefined, { numeric: true })
+  );
+}
+
 export function filterCustomersByPonAndArea(params: {
   customers: Customer[];
   pons: PonGroup[];
   areas: PonArea[];
+  tjBoxes?: PonTjBox[];
   selectedPonId: PonSelection;
   selectedAreaName: string;
+  selectedTjLabel?: string;
   searchQuery?: string;
 }): Customer[] {
-  const { customers, pons, areas, selectedPonId, selectedAreaName, searchQuery = '' } = params;
+  const {
+    customers,
+    pons,
+    areas,
+    tjBoxes = [],
+    selectedPonId,
+    selectedAreaName,
+    selectedTjLabel = 'all',
+    searchQuery = '',
+  } = params;
   const q = searchQuery.trim().toLowerCase();
   const areaFilterNorm = selectedAreaName.trim().toLowerCase();
+  const tjFilterNorm =
+    selectedTjLabel === '__none__'
+      ? '__none__'
+      : (
+          selectedTjLabel && selectedTjLabel !== 'all'
+            ? formatTjLabel(selectedTjLabel) || selectedTjLabel.trim()
+            : ''
+        ).toLowerCase();
   const ponNameById = new Map<string, string>();
   for (const p of pons) {
     ponNameById.set(p.id, p.name);
   }
 
   const filtered = customers.filter((c) => {
-    const resolvedPon = resolveCustomerPonId(c, pons, areas);
+    const resolvedPon = resolveCustomerPonId(c, pons, areas, tjBoxes);
     if (selectedPonId === 'unassigned') {
       if (resolvedPon !== null) return false;
     } else if (selectedPonId !== 'all') {
@@ -273,7 +494,20 @@ export function filterCustomersByPonAndArea(params: {
 
     if (areaFilterNorm && areaFilterNorm !== 'all') {
       const custAreaNorm = String(c.area || '').trim().toLowerCase();
-      if (custAreaNorm !== areaFilterNorm) return false;
+      if (areaFilterNorm === '__none__') {
+        if (custAreaNorm) return false;
+      } else if (custAreaNorm !== areaFilterNorm) {
+        return false;
+      }
+    }
+
+    if (tjFilterNorm) {
+      const custTjNorm = (formatTjLabel(c.tjNumber) || '').toLowerCase();
+      if (tjFilterNorm === '__none__') {
+        if (custTjNorm) return false;
+      } else if (custTjNorm !== tjFilterNorm) {
+        return false;
+      }
     }
 
     if (q) {

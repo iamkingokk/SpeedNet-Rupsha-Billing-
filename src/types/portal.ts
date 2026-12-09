@@ -5,6 +5,8 @@ export type NavSection =
   | 'paidCustomers'
   | 'customers'
   | 'pon'
+  | 'oltDashboard'
+  | 'networkDiagram'
   | 'mikrotik'
   | 'olt'
   | 'dataUpload'
@@ -19,6 +21,8 @@ export interface SectionPermissions {
   paidCustomers: boolean;
   customers: boolean;
   pon: boolean;
+  oltDashboard: boolean;
+  networkDiagram: boolean;
   mikrotik: boolean;
   olt: boolean;
   dataUpload: boolean;
@@ -38,6 +42,24 @@ export interface PonArea {
   id: string;
   ponId: string;
   name: string;
+  createdAt: string;
+}
+
+export interface PonTjBox {
+  id: string;
+  ponId: string;
+  /** Canonical TJ label, e.g. TJ-01 */
+  name: string;
+  /** Optional area/location label covered by this TJ box */
+  area?: string;
+  /** Optional parent TJ Box ID for cascaded splitters (e.g. Splitter 1:4 -> Splitter 1:8) */
+  parentTjId?: string;
+  /** Optional optical splitter ratio label (e.g. 1:4, 1:8, 1:16) */
+  splitterRatio?: string;
+  /** Distance from OLT / PON port to this TJ box in meters */
+  oltToTjMeters?: number;
+  /** Optional optical power meter reading (dBm) measured at the TJ splitter */
+  measuredPowerDbm?: number;
   createdAt: string;
 }
 
@@ -70,10 +92,16 @@ export interface Customer {
   ponId?: string;
   area?: string;
   tjNumber?: string;
-  /** Optional MikroTik PPPoE username (defaults to custId matching if blank) */
+  /** Distance from OLT/PON port to the TJ Box in meters */
+  oltToTjMeters?: number;
+  /** Distance from TJ Box to customer ONU in meters */
+  tjDistanceMeters?: number;
+  /** Optional MikroTik PPPoE username (populated from Username column on upload) */
   pppoeUsername?: string;
   /** Optional VSOL ONU MAC address or GPON SN */
   onuMac?: string;
+  /** Optional last logout / disconnect timestamp from CSV/OLT */
+  lastLogout?: string;
   lastPaymentDate?: string;
   lastInvoiceNo?: string;
   /** ISO YYYY-MM-DD expiry of automatic 30-day "নিউ কানেকশন" tag */
@@ -92,6 +120,11 @@ export interface MikrotikSession {
   profile?: string;
   rxBytes?: number;
   txBytes?: number;
+  uploadBytes?: number;
+  downloadBytes?: number;
+  accountStatus?: CustomerStatus;
+  disabled?: boolean;
+  lastLog?: string;
   lastSeenAt?: string;
 }
 
@@ -128,10 +161,19 @@ export interface VsolOnuRecord {
   txPowerDbm?: number | null;
   /** Ranging distance from OLT in meters — "OLT theke koto meter dure" */
   distanceMeters: number | null;
+  /** Optional TJ box label, OLT->TJ distance, and drop distance from TJ box to customer ONU */
+  tjNumber?: string;
+  oltToTjMeters?: number | null;
+  tjDistanceMeters?: number | null;
   temperatureC?: number | null;
   description?: string;
   custId?: string;
   pppoeUsername?: string;
+  powerStatus?: string;
+  uptime?: string;
+  lastLog?: string;
+  uploadBytes?: number | null;
+  downloadBytes?: number | null;
   lastUpdatedAt?: string;
 }
 
@@ -199,11 +241,52 @@ export interface UploadPreviewRow {
   ponId?: string;
   area?: string;
   tjNumber?: string;
+  tjDistanceMeters?: number;
+  pppoeUsername?: string;
+  onuMac?: string;
+  lastLogout?: string;
   lastPaymentDate?: string;
   paymentDetected?: boolean;
   action: 'new' | 'update' | 'unchanged' | 'invalid';
   error?: string;
   changes?: string[];
+}
+
+export interface NetworkConnectionSummary {
+  mikrotikConfigured: boolean;
+  mikrotikRouterName: string;
+  mikrotikMode: 'rest' | 'push';
+  mikrotikAutoSync: boolean;
+  mikrotikLastSyncAt: string | null;
+  mikrotikLastError: string | null;
+  mikrotikDemo: boolean;
+  oltConfigured: boolean;
+  oltModel: string;
+  oltMode: 'api' | 'push';
+  oltAutoSync: boolean;
+  oltLastSyncAt: string | null;
+  oltLastError: string | null;
+  oltDemo: boolean;
+}
+
+export type NetworkNotificationEventKind =
+  | 'connection_down'
+  | 'connection_online'
+  | 'db_high';
+
+export interface NetworkNotificationEventItem {
+  id: string;
+  type: NetworkNotificationEventKind;
+  severity: 'critical' | 'warning' | 'success';
+  title: string;
+  body: string;
+  customerName: string;
+  pppoeUsername?: string;
+  ponPort?: string;
+  tjLabel?: string;
+  onuRxDbm?: number | null;
+  statusLabel: string;
+  timestamp: string;
 }
 
 export interface PortalDataSnapshot {
@@ -212,7 +295,10 @@ export interface PortalDataSnapshot {
   employees: EmployeePublic[];
   pons: PonGroup[];
   areas: PonArea[];
+  tjBoxes?: PonTjBox[];
   mikrotikSessions?: MikrotikSession[];
   oltOnus?: VsolOnuRecord[];
+  networkEvents?: NetworkNotificationEventItem[];
+  networkSummary?: NetworkConnectionSummary;
   referenceDate: string;
 }

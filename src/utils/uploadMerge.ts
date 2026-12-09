@@ -6,6 +6,7 @@ import {
   parseFlexibleDate,
   subtractCalendarMonths,
 } from './billing.js';
+import { normalizeMacAddress } from './network.js';
 
 /**
  * Infers the payment date from a renewed Exp Date + optional Bill Cycle when a CSV/Excel export
@@ -111,8 +112,14 @@ export function mergeUploadedCustomers(
 ): UploadMergeResult {
   const { today, nowIso, createId } = options;
   const byCustId = new Map<string, Customer>();
+  const byPppoe = new Map<string, Customer>();
   for (const c of existingCustomers) {
-    byCustId.set(c.custId.trim().toLowerCase(), c);
+    if (c.custId.trim()) {
+      byCustId.set(c.custId.trim().toLowerCase(), c);
+    }
+    if (c.pppoeUsername && c.pppoeUsername.trim()) {
+      byPppoe.set(c.pppoeUsername.trim().toLowerCase(), c);
+    }
   }
 
   let added = 0;
@@ -123,17 +130,24 @@ export function mergeUploadedCustomers(
 
   for (const raw of incomingRows) {
     const row = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-    const custId = String(row.custId ?? '').trim().slice(0, 40);
-    const name = String(row.name ?? '').trim().slice(0, 100);
+    const rawCustId = String(row.custId ?? '').trim().slice(0, 40);
+    const rawPppoe = String(row.pppoeUsername ?? row.username ?? '').trim().slice(0, 80);
+    const existing =
+      (rawCustId ? byCustId.get(rawCustId.toLowerCase()) : undefined) ||
+      (rawPppoe ? byPppoe.get(rawPppoe.toLowerCase()) : undefined) ||
+      (rawPppoe ? byCustId.get(rawPppoe.toLowerCase()) : undefined);
+
+    const custId = rawCustId || existing?.custId || rawPppoe;
+    const rawName = String(row.name ?? '').trim().slice(0, 100);
+    const name = rawName || existing?.name || '';
     if (!custId || !name) {
       skipped += 1;
       continue;
     }
 
     const key = custId.toLowerCase();
-    const existing = byCustId.get(key);
 
-    const mobile = normalizeMobile(String(row.mobile ?? ''));
+    const mobile = normalizeMobile(String(row.mobile ?? '')) || existing?.mobile || '';
     const rawPackage = String(row.packageName ?? '').trim().slice(0, 60);
     const packageName = rawPackage || existing?.packageName || 'Standard';
     const parsedNetBill =
@@ -159,6 +173,9 @@ export function mergeUploadedCustomers(
     const ponId = String(row.ponId ?? '').trim().slice(0, 60);
     const area = String(row.area ?? '').trim().slice(0, 80);
     const tjNumber = String(row.tjNumber ?? '').trim().slice(0, 40);
+    const rawOnuMac = String(row.onuMac ?? '').trim().slice(0, 40);
+    const onuMac = rawOnuMac ? normalizeMacAddress(rawOnuMac) : '';
+    const lastLogout = String(row.lastLogout ?? '').trim().slice(0, 60);
     const status = normalizeStatus(row.status, expDate, today, existing?.status);
     const rawLastPayment = String(row.lastPaymentDate ?? '').trim();
     const incomingPaymentDate = /^\d{4}-\d{2}-\d{2}$/.test(rawLastPayment)
@@ -172,7 +189,7 @@ export function mergeUploadedCustomers(
         balance >= 0 && expDate > existing.expDate && status !== 'Disabled';
       const paymentDetected = wasDueNowPaid || expExtendedWhilePaid;
 
-      if (existing.name !== name) {
+      if (rawName && existing.name !== name) {
         existing.name = name;
         hasChanges = true;
       }
@@ -200,11 +217,24 @@ export function mergeUploadedCustomers(
         existing.status = status;
         hasChanges = true;
       }
+      if (rawPppoe && (existing.pppoeUsername || '') !== rawPppoe) {
+        existing.pppoeUsername = rawPppoe;
+        byPppoe.set(rawPppoe.toLowerCase(), existing);
+        hasChanges = true;
+      }
+      if (onuMac && (existing.onuMac || '') !== onuMac) {
+        existing.onuMac = onuMac;
+        hasChanges = true;
+      }
+      if (lastLogout && (existing.lastLogout || '') !== lastLogout) {
+        existing.lastLogout = lastLogout;
+        hasChanges = true;
+      }
       if (ponId && (existing.ponId || '') !== ponId) {
         existing.ponId = ponId;
         hasChanges = true;
       }
-      if (area && (existing.area || '') !== area) {
+      if (area && (!existing.ponId || !existing.area) && (existing.area || '') !== area) {
         existing.area = area;
         hasChanges = true;
       }
@@ -250,11 +280,17 @@ export function mergeUploadedCustomers(
         ...(ponId ? { ponId } : {}),
         area,
         ...(tjNumber ? { tjNumber } : {}),
+        ...(rawPppoe ? { pppoeUsername: rawPppoe } : {}),
+        ...(onuMac ? { onuMac } : {}),
+        ...(lastLogout ? { lastLogout } : {}),
         ...(incomingPaymentDate ? { lastPaymentDate: incomingPaymentDate } : {}),
         updatedAt: nowIso,
       };
       existingCustomers.push(created);
       byCustId.set(key, created);
+      if (rawPppoe) {
+        byPppoe.set(rawPppoe.toLowerCase(), created);
+      }
       added += 1;
     }
   }
