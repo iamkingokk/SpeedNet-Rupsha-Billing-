@@ -46,7 +46,6 @@ import {
   summarizePonTjs,
   type PonSelection,
 } from '../utils/pon';
-import { CustomerTelemetryInline } from './CustomerTelemetryInline';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
 interface PonViewProps {
@@ -1546,11 +1545,6 @@ export function PonView({
                           </span>
                         )}
                       </p>
-                      <CustomerTelemetryInline
-                        customer={c}
-                        mikrotikSessions={mikrotikSessions}
-                        oltOnus={oltOnus}
-                      />
                     </div>
                     <div className="text-right shrink-0">
                       <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white">
@@ -1650,11 +1644,6 @@ export function PonView({
                             {c.pppoeUsername}
                           </p>
                         )}
-                        <CustomerTelemetryInline
-                          customer={c}
-                          mikrotikSessions={mikrotikSessions}
-                          oltOnus={oltOnus}
-                        />
                       </td>
                       <td className="py-3.5 px-3 text-xs whitespace-nowrap">
                         <span

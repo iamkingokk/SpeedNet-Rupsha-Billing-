@@ -45,7 +45,6 @@ import {
   getTjsForPon,
   resolveCustomerPonId,
 } from '../utils/pon';
-import { CustomerTelemetryInline } from './CustomerTelemetryInline';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
 interface CustomersViewProps {
@@ -109,7 +108,6 @@ export function CustomersView({
   areas = [],
   tjBoxes = [],
   mikrotikSessions = [],
-  oltOnus = [],
   referenceDate,
   onCreateCustomer,
   onUpdateCustomer,
@@ -520,11 +518,6 @@ export function CustomersView({
                           )}
                         </p>
                       )}
-                      <CustomerTelemetryInline
-                        customer={c}
-                        mikrotikSessions={mikrotikSessions}
-                        oltOnus={oltOnus}
-                      />
                     </div>
                     <div className="text-right shrink-0">
                       <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white whitespace-nowrap">
@@ -680,11 +673,6 @@ export function CustomersView({
                             )}
                           </p>
                         )}
-                        <CustomerTelemetryInline
-                          customer={c}
-                          mikrotikSessions={mikrotikSessions}
-                          oltOnus={oltOnus}
-                        />
                       </td>
                       <td className="py-3.5 px-3 font-mono-num text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
                         {c.mobile}

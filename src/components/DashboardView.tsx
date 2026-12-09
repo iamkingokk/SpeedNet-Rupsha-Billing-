@@ -45,7 +45,6 @@ import {
 } from '../utils/billing';
 import { buildOltDashboardSummary } from '../utils/network';
 import { getCustomerLocationTagParts } from '../utils/pon';
-import { CustomerTelemetryInline } from './CustomerTelemetryInline';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
 interface DashboardViewProps {
@@ -422,11 +421,6 @@ export function DashboardView({
                           </span>
                         )}
                       </p>
-                      <CustomerTelemetryInline
-                        customer={c}
-                        mikrotikSessions={mikrotikSessions}
-                        oltOnus={oltOnus}
-                      />
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
