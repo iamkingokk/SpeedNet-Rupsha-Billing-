@@ -76,7 +76,7 @@ export async function showOsNotification(event: NetworkNotificationEvent): Promi
     requireInteraction: event.severity === 'critical',
     vibrate: event.severity === 'critical' ? [220, 90, 220] : [120],
     data: {
-      url: '/#oltDashboard',
+      url: event.type === 'admin_broadcast' ? '/#dashboard' : '/#oltDashboard',
       eventId: event.id,
       type: event.type,
     },
@@ -153,5 +153,162 @@ export function playAlertChime(severity: 'critical' | 'warning' | 'success'): vo
     }, 500);
   } catch {
     // Ignore autoplay restriction errors
+  }
+}
+
+export function isWebPushSupported(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    'serviceWorker' in navigator &&
+    'PushManager' in window &&
+    'Notification' in window &&
+    window.isSecureContext
+  );
+}
+
+export function detectDeviceLabel(): string {
+  if (typeof window === 'undefined') return 'Web Device';
+  const ua = window.navigator.userAgent || '';
+  const isStandalone =
+    window.matchMedia('(display-mode: standalone)').matches ||
+    (window.navigator as Navigator & { standalone?: boolean }).standalone === true;
+
+  let os = 'Desktop';
+  if (/android/i.test(ua)) os = 'Android';
+  else if (/iphone/i.test(ua)) os = 'iPhone';
+  else if (/ipad/i.test(ua)) os = 'iPad';
+  else if (/windows/i.test(ua)) os = 'Windows';
+  else if (/mac os x|macintosh/i.test(ua)) os = 'macOS';
+  else if (/linux/i.test(ua)) os = 'Linux';
+
+  let browser = 'Browser';
+  if (/edg\//i.test(ua)) browser = 'Edge';
+  else if (/opr\/|opera/i.test(ua)) browser = 'Opera';
+  else if (/samsungbrowser/i.test(ua)) browser = 'Samsung';
+  else if (/chrome|crios/i.test(ua)) browser = 'Chrome';
+  else if (/firefox|fxios/i.test(ua)) browser = 'Firefox';
+  else if (/safari/i.test(ua)) browser = 'Safari';
+
+  return `${os} · ${browser}${isStandalone ? ' (PWA)' : ''}`;
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; i += 1) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+function uint8ArrayToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return window.btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+async function getActiveServiceWorkerRegistration(
+  timeoutMs = 5000
+): Promise<ServiceWorkerRegistration | null> {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null;
+  try {
+    const existing = await navigator.serviceWorker.getRegistration();
+    if (existing && (existing.active || existing.installing || existing.waiting)) {
+      const ready = await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise<null>((resolve) => window.setTimeout(() => resolve(null), timeoutMs)),
+      ]);
+      return ready || existing;
+    }
+    return await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise<null>((resolve) => window.setTimeout(() => resolve(null), timeoutMs)),
+    ]);
+  } catch {
+    return null;
+  }
+}
+
+export interface BrowserPushSubscriptionData {
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  deviceLabel: string;
+}
+
+export async function subscribeBrowserToWebPush(
+  vapidPublicKey: string
+): Promise<{ ok: true; subscription: BrowserPushSubscriptionData } | { ok: false; error: string }> {
+  if (!isWebPushSupported()) {
+    return {
+      ok: false,
+      error: 'এই ব্রাউজারে ব্যাকগ্রাউন্ড Push সাপোর্ট নেই (HTTPS ও Chrome/Edge/Safari PWA ব্যবহার করুন)।',
+    };
+  }
+  if (Notification.permission !== 'granted') {
+    return { ok: false, error: 'প্রথমে Notification permission Allow দিন।' };
+  }
+  const reg = await getActiveServiceWorkerRegistration(6000);
+  if (!reg || !reg.pushManager) {
+    return { ok: false, error: 'Service Worker এখনো প্রস্তুত হয়নি — পেজটি একবার reload দিয়ে চেষ্টা করুন।' };
+  }
+
+  try {
+    const appServerKey = urlBase64ToUint8Array(vapidPublicKey);
+    let sub = await reg.pushManager.getSubscription();
+    if (sub && sub.options?.applicationServerKey) {
+      const existingKey = uint8ArrayToBase64Url(new Uint8Array(sub.options.applicationServerKey));
+      if (existingKey !== vapidPublicKey) {
+        await sub.unsubscribe().catch(() => {});
+        sub = null;
+      }
+    }
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: appServerKey,
+      });
+    }
+    const json = sub.toJSON();
+    const p256dh = json.keys?.p256dh || '';
+    const auth = json.keys?.auth || '';
+    if (!sub.endpoint || !p256dh || !auth) {
+      return { ok: false, error: 'ব্রাউজার Push subscription key তৈরি করতে পারেনি।' };
+    }
+    return {
+      ok: true,
+      subscription: {
+        endpoint: sub.endpoint,
+        keys: { p256dh, auth },
+        deviceLabel: detectDeviceLabel(),
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Push subscription চালু করা যায়নি।',
+    };
+  }
+}
+
+export async function unsubscribeBrowserFromWebPush(): Promise<string | null> {
+  if (!isWebPushSupported()) return null;
+  try {
+    const reg = await getActiveServiceWorkerRegistration(3000);
+    if (!reg || !reg.pushManager) return null;
+    const sub = await reg.pushManager.getSubscription();
+    if (!sub) return null;
+    const endpoint = sub.endpoint;
+    await sub.unsubscribe().catch(() => {});
+    return endpoint;
+  } catch {
+    return null;
   }
 }

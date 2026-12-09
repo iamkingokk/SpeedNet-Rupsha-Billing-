@@ -272,7 +272,40 @@ export interface NetworkConnectionSummary {
 export type NetworkNotificationEventKind =
   | 'connection_down'
   | 'connection_online'
-  | 'db_high';
+  | 'db_high'
+  | 'admin_broadcast';
+
+export type BroadcastPriority = 'info' | 'warning' | 'urgent';
+export type BroadcastTargetMode = 'all' | 'role' | 'employee';
+
+export interface PushDevicePublic {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  employeeRole: string;
+  deviceLabel: string;
+  endpointHost: string;
+  createdAt: string;
+  lastUsedAt: string;
+}
+
+export interface AdminBroadcastRecord {
+  id: string;
+  title: string;
+  body: string;
+  priority: BroadcastPriority;
+  targetMode: BroadcastTargetMode;
+  targetValue?: string;
+  sentById: string;
+  sentByName: string;
+  createdAt: string;
+  delivery?: {
+    targeted: number;
+    pushDelivered: number;
+    pushFailed: number;
+    prunedExpired: number;
+  };
+}
 
 export interface NetworkNotificationEventItem {
   id: string;
@@ -299,6 +332,7 @@ export interface PortalDataSnapshot {
   mikrotikSessions?: MikrotikSession[];
   oltOnus?: VsolOnuRecord[];
   networkEvents?: NetworkNotificationEventItem[];
+  broadcasts?: AdminBroadcastRecord[];
   networkSummary?: NetworkConnectionSummary;
   referenceDate: string;
 }

@@ -63,7 +63,21 @@ import {
   validateExternalHardwareUrl,
   verifyConstantTimeSecret,
 } from './networkApi.js';
+import {
+  base64UrlDecode,
+  broadcastWebPush,
+  isSubscriptionTargetedByBroadcast,
+  resolveVapidKeys,
+  validatePushEndpointSyntax,
+  type BroadcastPriority,
+  type BroadcastTargetMode,
+  type StoredBroadcastNotification,
+  type StoredPushSubscription,
+  type StoredVapidKeys,
+  type WebPushPayload,
+} from './webPush.js';
 import type {
+  AdminBroadcastRecord,
   Customer,
   EmployeePublic,
   EmployeeRole,
@@ -73,6 +87,7 @@ import type {
   PonArea,
   PonGroup,
   PonTjBox,
+  PushDevicePublic,
   SectionPermissions,
 } from '../src/types/portal';
 import {
@@ -575,6 +590,15 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
       pons: Array.isArray(remote.pons) ? remote.pons : db.pons || createDefaultPonGroups(),
       areas: Array.isArray(remote.areas) ? remote.areas : db.areas || [],
       tjBoxes: Array.isArray(remote.tjBoxes) ? remote.tjBoxes : db.tjBoxes || [],
+      pushVapidKeys: remote.pushVapidKeys || db.pushVapidKeys,
+      pushSubscriptions:
+        Array.isArray(remote.pushSubscriptions) && remote.pushSubscriptions.length > 0
+          ? remote.pushSubscriptions
+          : db.pushSubscriptions || [],
+      broadcastNotifications:
+        Array.isArray(remote.broadcastNotifications) && remote.broadcastNotifications.length > 0
+          ? remote.broadcastNotifications
+          : db.broadcastNotifications || [],
     };
     const { database: cleanMerged, report } = sanitizeAndNormalizeDatabase(mergedDb);
     db = cleanMerged;
@@ -1358,6 +1382,7 @@ export function createApiApp(): express.Express {
       mikrotikSessions: canSeeTelemetry ? db.mikrotikSessions || [] : [],
       oltOnus: canSeeTelemetry ? db.oltOnus || [] : [],
       networkEvents: canSeeTelemetry ? recentNetworkEvents.slice(0, 50) : [],
+      broadcasts: getVisibleBroadcastsForEmployee(emp),
       networkSummary: canSeeTelemetry
         ? buildNetworkConnectionSummary(db.mikrotikConfig, db.oltConfig)
         : undefined,
@@ -1462,7 +1487,7 @@ export function createApiApp(): express.Express {
   });
 
   app.get('/api/database/backup', requireAuth, requirePermission('appsScript'), (_req, res) => {
-    const safeSnapshot = buildSanitizedPortableDatabase(db);
+    const safeSnapshot = buildSanitizedPortableDatabase(db, { includePushRuntime: false });
     const exportedAt = new Date().toISOString();
     const dateStamp = getLocalISODate();
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -3961,6 +3986,337 @@ export function createApiApp(): express.Express {
       oltOnus: db.oltOnus || [],
       customers: db.customers,
     });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Admin Broadcast Push Notifications & PWA Device Subscriptions (Web Push VAPID)
+  // ---------------------------------------------------------------------------
+  function toPublicPushDevice(sub: StoredPushSubscription): PushDevicePublic {
+    let endpointHost = 'push-service';
+    try {
+      endpointHost = new URL(sub.endpoint).hostname;
+    } catch {
+      // ignore
+    }
+    return {
+      id: sub.id,
+      employeeId: sub.employeeId,
+      employeeName: sub.employeeName,
+      employeeRole: sub.employeeRole,
+      deviceLabel: sub.deviceLabel,
+      endpointHost,
+      createdAt: sub.createdAt,
+      lastUsedAt: sub.lastUsedAt,
+    };
+  }
+
+  function getVisibleBroadcastsForEmployee(emp: StoredEmployee): AdminBroadcastRecord[] {
+    const all = Array.isArray(db.broadcastNotifications) ? db.broadcastNotifications : [];
+    if (emp.role === 'Admin') {
+      return all.slice(0, 50);
+    }
+    return all
+      .filter((b) =>
+        isSubscriptionTargetedByBroadcast(
+          { employeeId: emp.id, employeeRole: emp.role },
+          b.targetMode,
+          b.targetValue
+        )
+      )
+      .slice(0, 50);
+  }
+
+  async function ensureVapidKeysReady(): Promise<StoredVapidKeys> {
+    if (IS_SERVERLESS && !hasHydratedFromSheets) {
+      await ensureHydrated({ pushIfEmpty: false });
+    }
+    const { keys, created } = resolveVapidKeys(db.pushVapidKeys);
+    if (created || !db.pushVapidKeys || db.pushVapidKeys.publicKey !== keys.publicKey) {
+      db.pushVapidKeys = keys;
+      await persistDatabase(db);
+    }
+    return keys;
+  }
+
+  app.get('/api/notifications/push-config', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const emp = req.employee!;
+      const vapid = await ensureVapidKeysReady();
+      const subs = Array.isArray(db.pushSubscriptions) ? db.pushSubscriptions : [];
+      const ownSubs = subs.filter((s) => s.employeeId === emp.id);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        publicKey: vapid.publicKey,
+        registeredDevicesCount: subs.length,
+        isCurrentEmployeeRegistered: ownSubs.length > 0,
+        ownDevicesCount: ownSubs.length,
+        devices: (emp.role === 'Admin' ? subs : ownSubs).map(toPublicPushDevice),
+        broadcasts: getVisibleBroadcastsForEmployee(emp),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/notifications/push-subscribe', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const emp = req.employee!;
+      if (IS_SERVERLESS && !hasHydratedFromSheets) {
+        await ensureHydrated({ pushIfEmpty: false });
+      }
+      const endpoint = String(req.body?.endpoint ?? '').trim();
+      const p256dh = String(req.body?.keys?.p256dh ?? '').trim();
+      const auth = String(req.body?.keys?.auth ?? '').trim();
+      const deviceLabel = String(req.body?.deviceLabel ?? 'Web Device').trim().slice(0, 80);
+
+      if (!validatePushEndpointSyntax(endpoint)) {
+        res.status(400).json({ error: 'Invalid or insecure Web Push endpoint URL.' });
+        return;
+      }
+      try {
+        const pubBuf = base64UrlDecode(p256dh);
+        const authBuf = base64UrlDecode(auth);
+        if (pubBuf.length !== 65 || pubBuf[0] !== 0x04 || authBuf.length !== 16) {
+          res.status(400).json({ error: 'Invalid Web Push encryption keys (p256dh/auth).' });
+          return;
+        }
+      } catch {
+        res.status(400).json({ error: 'Malformed Web Push subscription keys.' });
+        return;
+      }
+
+      await ensureVapidKeysReady();
+      const nowIso = new Date().toISOString();
+      const subs = Array.isArray(db.pushSubscriptions) ? [...db.pushSubscriptions] : [];
+      const existingIdx = subs.findIndex((s) => s.endpoint === endpoint);
+      const userAgent = String(req.get('user-agent') || '').slice(0, 180);
+
+      let subId: string;
+      if (existingIdx !== -1) {
+        subId = subs[existingIdx].id;
+        subs[existingIdx] = {
+          ...subs[existingIdx],
+          keys: { p256dh, auth },
+          employeeId: emp.id,
+          employeeName: emp.name,
+          employeeRole: emp.role,
+          deviceLabel: deviceLabel || subs[existingIdx].deviceLabel,
+          userAgent,
+          lastUsedAt: nowIso,
+        };
+      } else {
+        subId = `push-${crypto.randomUUID().slice(0, 10)}`;
+        subs.unshift({
+          id: subId,
+          endpoint,
+          keys: { p256dh, auth },
+          employeeId: emp.id,
+          employeeName: emp.name,
+          employeeRole: emp.role,
+          deviceLabel: deviceLabel || 'Web Device',
+          userAgent,
+          createdAt: nowIso,
+          lastUsedAt: nowIso,
+        });
+      }
+
+      db.pushSubscriptions = subs.slice(0, 150);
+      await persistDatabase(db);
+
+      res.json({
+        ok: true,
+        subscriptionId: subId,
+        registeredDevicesCount: db.pushSubscriptions.length,
+        devices: (emp.role === 'Admin'
+          ? db.pushSubscriptions
+          : db.pushSubscriptions.filter((s) => s.employeeId === emp.id)
+        ).map(toPublicPushDevice),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/notifications/push-unsubscribe', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const emp = req.employee!;
+      const endpoint = String(req.body?.endpoint ?? '').trim();
+      if (!endpoint) {
+        res.status(400).json({ error: 'Push endpoint is required.' });
+        return;
+      }
+      const prev = Array.isArray(db.pushSubscriptions) ? db.pushSubscriptions : [];
+      const nextSubs = prev.filter((s) => {
+        if (s.endpoint !== endpoint) return true;
+        return emp.role !== 'Admin' && s.employeeId !== emp.id;
+      });
+      if (nextSubs.length !== prev.length) {
+        db.pushSubscriptions = nextSubs;
+        await persistDatabase(db);
+      }
+      res.json({ ok: true, registeredDevicesCount: (db.pushSubscriptions || []).length });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/notifications/push-devices/:id', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const emp = req.employee!;
+      if (emp.role !== 'Admin') {
+        res.status(403).json({ error: 'Only Admin can remove registered notification devices.' });
+        return;
+      }
+      const targetId = String(req.params.id || '').trim();
+      const prev = Array.isArray(db.pushSubscriptions) ? db.pushSubscriptions : [];
+      db.pushSubscriptions = prev.filter((s) => s.id !== targetId);
+      await persistDatabase(db);
+      res.json({
+        ok: true,
+        registeredDevicesCount: db.pushSubscriptions.length,
+        devices: db.pushSubscriptions.map(toPublicPushDevice),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/notifications/broadcasts', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const emp = req.employee!;
+      if (IS_SERVERLESS && Date.now() - lastHydratedAt > 30_000) {
+        await ensureHydrated({ pushIfEmpty: false });
+      }
+      const subs = Array.isArray(db.pushSubscriptions) ? db.pushSubscriptions : [];
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        broadcasts: getVisibleBroadcastsForEmployee(emp),
+        registeredDevicesCount: subs.length,
+        devices: (emp.role === 'Admin'
+          ? subs
+          : subs.filter((s) => s.employeeId === emp.id)
+        ).map(toPublicPushDevice),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/notifications/broadcast', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const emp = req.employee!;
+      if (emp.role !== 'Admin') {
+        res.status(403).json({ error: 'শুধুমাত্র Admin অ্যাকাউন্ট থেকে ব্রডকাস্ট নোটিফিকেশন পাঠানো যাবে।' });
+        return;
+      }
+
+      if (IS_SERVERLESS && isSheetsDatabaseConfigured(db.appsScriptUrl)) {
+        // Pull latest registered phone subscriptions across serverless instances before sending
+        await ensureHydrated({ force: true, pushIfEmpty: false });
+      }
+
+      const title = String(req.body?.title ?? '').trim().slice(0, 120);
+      const body = String(req.body?.body ?? '').trim().slice(0, 600);
+      const rawPriority = String(req.body?.priority ?? 'info').trim();
+      const priority: BroadcastPriority =
+        rawPriority === 'urgent' || rawPriority === 'warning' ? rawPriority : 'info';
+      const rawTargetMode = String(req.body?.targetMode ?? 'all').trim();
+      const targetMode: BroadcastTargetMode =
+        rawTargetMode === 'role' || rawTargetMode === 'employee' ? rawTargetMode : 'all';
+      const targetValue = String(req.body?.targetValue ?? '').trim().slice(0, 80) || undefined;
+
+      if (!title || !body) {
+        res.status(400).json({ error: 'নোটিফিকেশনের Title এবং Message দুটিই লিখুন।' });
+        return;
+      }
+      if (targetMode !== 'all' && !targetValue) {
+        res.status(400).json({ error: 'টার্গেট রোল অথবা কর্মচারী সিলেক্ট করুন।' });
+        return;
+      }
+
+      const vapid = await ensureVapidKeysReady();
+      const nowIso = new Date().toISOString();
+      const broadcastId = `bc-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+
+      const allSubs = Array.isArray(db.pushSubscriptions) ? db.pushSubscriptions : [];
+      const targetSubs = allSubs.filter((s) =>
+        isSubscriptionTargetedByBroadcast(s, targetMode, targetValue)
+      );
+
+      const severity: 'critical' | 'warning' | 'success' =
+        priority === 'urgent' ? 'critical' : priority === 'warning' ? 'warning' : 'success';
+
+      const pushPayload: WebPushPayload = {
+        title,
+        body,
+        tag: `broadcast-${broadcastId}`,
+        severity,
+        priority,
+        url: '/#dashboard',
+        broadcastId,
+        sentByName: emp.name,
+        timestamp: nowIso,
+      };
+
+      const pushStats = await broadcastWebPush(targetSubs, pushPayload, vapid);
+
+      // Prune expired (404 / 410) device subscriptions cleanly
+      if (pushStats.expiredIds.length > 0) {
+        const expiredSet = new Set(pushStats.expiredIds);
+        db.pushSubscriptions = allSubs.filter((s) => !expiredSet.has(s.id));
+      }
+
+      const record: StoredBroadcastNotification = {
+        id: broadcastId,
+        title,
+        body,
+        priority,
+        targetMode,
+        ...(targetValue ? { targetValue } : {}),
+        sentById: emp.id,
+        sentByName: emp.name,
+        createdAt: nowIso,
+        delivery: {
+          targeted: pushStats.targeted,
+          pushDelivered: pushStats.pushDelivered,
+          pushFailed: pushStats.pushFailed,
+          prunedExpired: pushStats.expiredIds.length,
+        },
+      };
+
+      const prevBroadcasts = Array.isArray(db.broadcastNotifications)
+        ? db.broadcastNotifications
+        : [];
+      db.broadcastNotifications = [record, ...prevBroadcasts].slice(0, 60);
+      await persistDatabase(db);
+
+      res.status(201).json({
+        ok: true,
+        broadcast: record,
+        delivery: record.delivery,
+        registeredDevicesCount: (db.pushSubscriptions || []).length,
+        devices: (db.pushSubscriptions || []).map(toPublicPushDevice),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/notifications/broadcast/:id', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const emp = req.employee!;
+      if (emp.role !== 'Admin') {
+        res.status(403).json({ error: 'Only Admin can delete broadcast notifications.' });
+        return;
+      }
+      const targetId = String(req.params.id || '').trim();
+      const prev = Array.isArray(db.broadcastNotifications) ? db.broadcastNotifications : [];
+      db.broadcastNotifications = prev.filter((b) => b.id !== targetId);
+      await persistDatabase(db);
+      res.json({ ok: true, broadcasts: getVisibleBroadcastsForEmployee(emp) });
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Express JSON error fallback so serverless routes never return opaque blank 500 HTML

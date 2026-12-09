@@ -22,6 +22,7 @@ import { PonView } from './components/PonView';
 import { NAV_ITEMS, Sidebar } from './components/Sidebar';
 import { WhatsAppModal, type WhatsAppModalPayload } from './components/WhatsAppModal';
 import type {
+  AdminBroadcastRecord,
   Customer,
   EmployeePublic,
   ExpiryCategory,
@@ -32,6 +33,7 @@ import type {
   PonArea,
   PonGroup,
   PonTjBox,
+  PushDevicePublic,
   UploadPreviewRow,
   VsolOnuRecord,
 } from './types/portal';
@@ -42,7 +44,13 @@ import {
   type NetworkNotificationEvent,
   type NetworkNotificationPrefs,
 } from './utils/networkNotifications';
-import { playAlertChime, showOsNotification } from './utils/osNotifications';
+import {
+  getOsNotificationSupport,
+  isWebPushSupported,
+  playAlertChime,
+  showOsNotification,
+  subscribeBrowserToWebPush,
+} from './utils/osNotifications';
 
 export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(() => {
@@ -106,6 +114,51 @@ export default function App() {
     return [];
   });
   const [unreadNotifIds, setUnreadNotifIds] = useState<string[]>([]);
+  const [broadcasts, setBroadcasts] = useState<AdminBroadcastRecord[]>([]);
+  const [pushDevices, setPushDevices] = useState<PushDevicePublic[]>([]);
+  const [registeredDevicesCount, setRegisteredDevicesCount] = useState(0);
+  const [pushVapidKey, setPushVapidKey] = useState<string | null>(null);
+  const [pushDeviceRegistered, setPushDeviceRegistered] = useState(false);
+
+  const seenBroadcastIdsRef = useRef<Set<string>>(
+    (() => {
+      try {
+        const raw = localStorage.getItem('speednet_seen_broadcast_ids_v1');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) return new Set(parsed.map(String));
+        }
+      } catch {
+        // ignore
+      }
+      return new Set<string>();
+    })()
+  );
+  const broadcastsInitializedRef = useRef(false);
+
+  const persistSeenBroadcastIds = useCallback(() => {
+    try {
+      const list = Array.from(seenBroadcastIdsRef.current).slice(-120);
+      localStorage.setItem('speednet_seen_broadcast_ids_v1', JSON.stringify(list));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const broadcastToEvent = useCallback((bc: AdminBroadcastRecord): NetworkNotificationEvent => {
+    const severity: 'critical' | 'warning' | 'success' =
+      bc.priority === 'urgent' ? 'critical' : bc.priority === 'warning' ? 'warning' : 'success';
+    return {
+      id: `broadcast-${bc.id}`,
+      type: 'admin_broadcast',
+      severity,
+      title: bc.title,
+      body: bc.sentByName ? `${bc.body} — ${bc.sentByName}` : bc.body,
+      customerName: bc.sentByName || 'Admin',
+      statusLabel: bc.priority === 'urgent' ? 'Urgent Notice' : 'Admin Notice',
+      timestamp: bc.createdAt,
+    };
+  }, []);
 
   const notifPrefsRef = useRef<NetworkNotificationPrefs>(notifPrefs);
   notifPrefsRef.current = notifPrefs;
@@ -260,6 +313,14 @@ export default function App() {
         setOltOnus(data.oltOnus || []);
         setNetworkSummary(data.networkSummary);
         setReferenceDate(data.referenceDate || getLocalISODate());
+        if (Array.isArray(data.broadcasts)) {
+          setBroadcasts(data.broadcasts);
+          if (!broadcastsInitializedRef.current) {
+            broadcastsInitializedRef.current = true;
+            for (const bc of data.broadcasts) seenBroadcastIdsRef.current.add(bc.id);
+            persistSeenBroadcastIds();
+          }
+        }
         processNetworkTelemetryUpdate({
           nextOnus: data.oltOnus || [],
           nextSessions: data.mikrotikSessions || [],
@@ -591,6 +652,171 @@ export default function App() {
     [showToast]
   );
 
+  // Sync incoming Admin Broadcast notifications -> live OS Notification + Bell Log + Toast
+  const ingestIncomingBroadcasts = useCallback(
+    (incoming: AdminBroadcastRecord[], triggerAlerts: boolean) => {
+      setBroadcasts(incoming);
+      if (!broadcastsInitializedRef.current) {
+        broadcastsInitializedRef.current = true;
+        for (const bc of incoming) seenBroadcastIdsRef.current.add(bc.id);
+        persistSeenBroadcastIds();
+        return;
+      }
+
+      const fresh: AdminBroadcastRecord[] = [];
+      for (const bc of incoming) {
+        if (seenBroadcastIdsRef.current.has(bc.id)) continue;
+        seenBroadcastIdsRef.current.add(bc.id);
+        fresh.push(bc);
+      }
+      if (fresh.length === 0) return;
+      persistSeenBroadcastIds();
+
+      const freshEvents = fresh.map(broadcastToEvent);
+      setNotifEvents((prev) => {
+        const existing = new Set(prev.map((e) => e.id));
+        const nextList = [...freshEvents.filter((e) => !existing.has(e.id)), ...prev].slice(0, 60);
+        persistNotifEvents(nextList);
+        return nextList;
+      });
+      setUnreadNotifIds((prev) => [...freshEvents.map((e) => e.id), ...prev].slice(0, 60));
+
+      if (!triggerAlerts) return;
+
+      const latest = fresh[0];
+      showToast(`📢 ${latest.title}: ${latest.body}`);
+      const prefs = notifPrefsRef.current;
+      if (getOsNotificationSupport().permission === 'granted') {
+        for (const ev of freshEvents.slice(0, 3)) {
+          void showOsNotification(ev);
+        }
+      }
+      if (prefs.soundEnabled) {
+        const topSeverity = freshEvents.some((e) => e.severity === 'critical')
+          ? 'critical'
+          : freshEvents.some((e) => e.severity === 'warning')
+            ? 'warning'
+            : 'success';
+        playAlertChime(topSeverity);
+      }
+    },
+    [broadcastToEvent, persistNotifEvents, persistSeenBroadcastIds, showToast]
+  );
+
+  // Load Push VAPID config + auto-register phone/PC for background Web Push if permission granted
+  useEffect(() => {
+    if (!employee) {
+      setBroadcasts([]);
+      setPushDevices([]);
+      setRegisteredDevicesCount(0);
+      setPushDeviceRegistered(false);
+      broadcastsInitializedRef.current = false;
+      return;
+    }
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const cfg = await api.getPushConfig();
+        if (cancelled) return;
+        setPushVapidKey(cfg.publicKey);
+        setPushDevices(cfg.devices);
+        setRegisteredDevicesCount(cfg.registeredDevicesCount);
+        setPushDeviceRegistered(cfg.isCurrentEmployeeRegistered);
+        ingestIncomingBroadcasts(cfg.broadcasts || [], false);
+
+        // Automatically bind this saved phone/PC to Web Push whenever notification permission is already granted
+        if (
+          isWebPushSupported() &&
+          getOsNotificationSupport().permission === 'granted' &&
+          cfg.publicKey
+        ) {
+          const subRes = await subscribeBrowserToWebPush(cfg.publicKey);
+          if (!cancelled && subRes.ok) {
+            const saved = await api.subscribePushDevice(subRes.subscription).catch(() => null);
+            if (!cancelled && saved) {
+              setPushDevices(saved.devices);
+              setRegisteredDevicesCount(saved.registeredDevicesCount);
+              setPushDeviceRegistered(true);
+            }
+          }
+        }
+      } catch {
+        // Silent fallback if push config unavailable
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [employee, ingestIncomingBroadcasts]);
+
+  // Listen for Service Worker push messages while app is open (deduplicates OS popups & updates live bell)
+  useEffect(() => {
+    if (!employee || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const handleSwMessage = (event: MessageEvent) => {
+      const msg = event.data as
+        | { type?: string; payload?: { broadcastId?: string; title?: string; body?: string; priority?: 'info' | 'warning' | 'urgent'; sentByName?: string; timestamp?: string } }
+        | undefined;
+      if (!msg || msg.type !== 'SPEEDNET_PUSH_RECEIVED' || !msg.payload) return;
+      const p = msg.payload;
+      if (p.broadcastId) {
+        seenBroadcastIdsRef.current.add(p.broadcastId);
+        persistSeenBroadcastIds();
+        const ev = broadcastToEvent({
+          id: p.broadcastId,
+          title: p.title || 'SpeedNet Rupsha Alert',
+          body: p.body || '',
+          priority: p.priority || 'info',
+          targetMode: 'all',
+          sentById: 'admin',
+          sentByName: p.sentByName || 'Admin',
+          createdAt: p.timestamp || new Date().toISOString(),
+        });
+        setNotifEvents((prev) => {
+          if (prev.some((x) => x.id === ev.id)) return prev;
+          const next = [ev, ...prev].slice(0, 60);
+          persistNotifEvents(next);
+          return next;
+        });
+        setUnreadNotifIds((prev) => (prev.includes(ev.id) ? prev : [ev.id, ...prev].slice(0, 60)));
+        showToast(`📢 ${ev.title}`);
+        if (notifPrefsRef.current.soundEnabled) {
+          playAlertChime(ev.severity);
+        }
+      }
+      void api
+        .getBroadcastNotifications()
+        .then((res) => {
+          setBroadcasts(res.broadcasts);
+          setPushDevices(res.devices);
+          setRegisteredDevicesCount(res.registeredDevicesCount);
+        })
+        .catch(() => {});
+    };
+
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    };
+  }, [broadcastToEvent, employee, persistNotifEvents, persistSeenBroadcastIds, showToast]);
+
+  // Poll for new Admin Broadcasts every 20s while any staff/admin has the portal open
+  useEffect(() => {
+    if (!employee) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await api.getBroadcastNotifications();
+        setPushDevices(res.devices);
+        setRegisteredDevicesCount(res.registeredDevicesCount);
+        ingestIncomingBroadcasts(res.broadcasts || [], true);
+      } catch {
+        // Silent background check
+      }
+    }, 20_000);
+    return () => window.clearInterval(timer);
+  }, [employee, ingestIncomingBroadcasts]);
+
   // Auto-fetch live status periodically when MikroTik/OLT API is connected or Live Notifications are ON
   useEffect(() => {
     if (!employee) return;
@@ -740,6 +966,8 @@ export default function App() {
           refreshing={refreshing}
           notificationSlot={
             <NotificationCenter
+              employee={employee}
+              employees={employees}
               prefs={notifPrefs}
               onUpdatePrefs={handleUpdateNotifPrefs}
               events={notifEvents}
@@ -760,6 +988,36 @@ export default function App() {
               }}
               oltOnus={oltOnus}
               customers={customers}
+              broadcasts={broadcasts}
+              pushDevices={pushDevices}
+              registeredDevicesCount={registeredDevicesCount}
+              pushVapidKey={pushVapidKey}
+              pushDeviceRegistered={pushDeviceRegistered}
+              onPushDevicesChanged={(nextDevices, count, isReg) => {
+                setPushDevices(nextDevices);
+                setRegisteredDevicesCount(count);
+                if (typeof isReg === 'boolean') {
+                  setPushDeviceRegistered(isReg);
+                }
+              }}
+              onBroadcastSent={(record, nextDevices, count) => {
+                seenBroadcastIdsRef.current.add(record.id);
+                persistSeenBroadcastIds();
+                setBroadcasts((prev) => [record, ...prev.filter((b) => b.id !== record.id)].slice(0, 60));
+                setPushDevices(nextDevices);
+                setRegisteredDevicesCount(count);
+                const ev = broadcastToEvent(record);
+                setNotifEvents((prev) => {
+                  const next = [ev, ...prev.filter((e) => e.id !== ev.id)].slice(0, 60);
+                  persistNotifEvents(next);
+                  return next;
+                });
+                showToast(`📢 ব্রডকাস্ট পাঠানো হয়েছে (${record.delivery?.pushDelivered ?? 0}টি ডিভাইসে Push)`);
+              }}
+              onDeleteBroadcast={async (id) => {
+                const res = await api.deleteBroadcastNotification(id);
+                setBroadcasts(res.broadcasts);
+              }}
               onOpenOltDashboard={
                 employee.permissions.oltDashboard
                   ? () => selectSection('oltDashboard')

@@ -10,6 +10,11 @@ import type {
   VsolOnuRecord,
 } from '../src/types/portal';
 import type { StoredMikrotikConfig, StoredOltConfig } from './networkApi';
+import type {
+  StoredBroadcastNotification,
+  StoredPushSubscription,
+  StoredVapidKeys,
+} from './webPush';
 
 export interface StoredEmployee {
   id: string;
@@ -53,6 +58,9 @@ export interface PortalDatabase {
   pons?: PonGroup[];
   areas?: PonArea[];
   tjBoxes?: PonTjBox[];
+  pushVapidKeys?: StoredVapidKeys;
+  pushSubscriptions?: StoredPushSubscription[];
+  broadcastNotifications?: StoredBroadcastNotification[];
 }
 
 export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, SectionPermissions> = {

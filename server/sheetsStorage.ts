@@ -233,6 +233,35 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
     });
   }
 
+  // 7. Push Subscriptions (deduplicated by endpoint) & Broadcast Notifications
+  const seenEndpoints = new Set<string>();
+  const pushSubscriptions = (
+    Array.isArray(database.pushSubscriptions) ? database.pushSubscriptions : []
+  ).filter((sub) => {
+    if (
+      !sub ||
+      !sub.endpoint ||
+      !sub.keys?.p256dh ||
+      !sub.keys?.auth ||
+      seenEndpoints.has(sub.endpoint)
+    ) {
+      return false;
+    }
+    seenEndpoints.add(sub.endpoint);
+    return true;
+  });
+
+  const seenBroadcastIds = new Set<string>();
+  const broadcastNotifications = (
+    Array.isArray(database.broadcastNotifications) ? database.broadcastNotifications : []
+  )
+    .filter((b) => {
+      if (!b || !b.id || !b.title || seenBroadcastIds.has(b.id)) return false;
+      seenBroadcastIds.add(b.id);
+      return true;
+    })
+    .slice(0, 60);
+
   const normalizedDb: PortalDatabase = {
     ...database,
     customers,
@@ -243,6 +272,8 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
     tjBoxes,
     oltOnus,
     mikrotikSessions: Array.isArray(database.mikrotikSessions) ? database.mikrotikSessions : [],
+    pushSubscriptions,
+    broadcastNotifications,
   };
 
   return {
@@ -263,8 +294,12 @@ export function normalizeDatabaseDates(database: PortalDatabase): PortalDatabase
  * Strips local-only secret configs (API passwords, webhook tokens, ingest secrets, appsScriptUrl)
  * for safe Google Sheets sync or downloadable JSON database backups.
  */
-export function buildSanitizedPortableDatabase(database: PortalDatabase): PortalDatabase {
+export function buildSanitizedPortableDatabase(
+  database: PortalDatabase,
+  options?: { includePushRuntime?: boolean }
+): PortalDatabase {
   const { database: normalized } = sanitizeAndNormalizeDatabase(database);
+  const includePushRuntime = options?.includePushRuntime ?? true;
   return {
     adminClaimed: Boolean(normalized.adminClaimed),
     customers: normalized.customers,
@@ -274,6 +309,11 @@ export function buildSanitizedPortableDatabase(database: PortalDatabase): Portal
     areas: normalized.areas || [],
     tjBoxes: normalized.tjBoxes || [],
     oltOnus: normalized.oltOnus || [],
+    ...(includePushRuntime && normalized.pushVapidKeys
+      ? { pushVapidKeys: normalized.pushVapidKeys }
+      : {}),
+    ...(includePushRuntime ? { pushSubscriptions: normalized.pushSubscriptions || [] } : {}),
+    broadcastNotifications: normalized.broadcastNotifications || [],
   };
 }
 

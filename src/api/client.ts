@@ -1,4 +1,7 @@
 import type {
+  AdminBroadcastRecord,
+  BroadcastPriority,
+  BroadcastTargetMode,
   Customer,
   EmployeePublic,
   EmployeeRole,
@@ -12,6 +15,7 @@ import type {
   PonGroup,
   PonTjBox,
   PortalDataSnapshot,
+  PushDevicePublic,
   SectionPermissions,
   UploadPreviewRow,
   VsolOltStatusSnapshot,
@@ -695,4 +699,81 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+
+  // Admin Broadcast Push & Device Subscription APIs
+  getPushConfig: () =>
+    apiFetch<{
+      publicKey: string;
+      registeredDevicesCount: number;
+      isCurrentEmployeeRegistered: boolean;
+      ownDevicesCount: number;
+      devices: PushDevicePublic[];
+      broadcasts: AdminBroadcastRecord[];
+    }>('/api/notifications/push-config'),
+
+  subscribePushDevice: (payload: {
+    endpoint: string;
+    keys: { p256dh: string; auth: string };
+    deviceLabel: string;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      subscriptionId: string;
+      registeredDevicesCount: number;
+      devices: PushDevicePublic[];
+    }>('/api/notifications/push-subscribe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  unsubscribePushDevice: (endpoint: string) =>
+    apiFetch<{ ok: boolean; registeredDevicesCount: number }>('/api/notifications/push-unsubscribe', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint }),
+    }),
+
+  removePushDevice: (deviceId: string) =>
+    apiFetch<{
+      ok: boolean;
+      registeredDevicesCount: number;
+      devices: PushDevicePublic[];
+    }>(`/api/notifications/push-devices/${encodeURIComponent(deviceId)}`, {
+      method: 'DELETE',
+    }),
+
+  getBroadcastNotifications: () =>
+    apiFetch<{
+      broadcasts: AdminBroadcastRecord[];
+      registeredDevicesCount: number;
+      devices: PushDevicePublic[];
+    }>('/api/notifications/broadcasts'),
+
+  sendBroadcastNotification: (payload: {
+    title: string;
+    body: string;
+    priority: BroadcastPriority;
+    targetMode: BroadcastTargetMode;
+    targetValue?: string;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      broadcast: AdminBroadcastRecord;
+      delivery: {
+        targeted: number;
+        pushDelivered: number;
+        pushFailed: number;
+        prunedExpired: number;
+      };
+      registeredDevicesCount: number;
+      devices: PushDevicePublic[];
+    }>('/api/notifications/broadcast', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteBroadcastNotification: (broadcastId: string) =>
+    apiFetch<{ ok: boolean; broadcasts: AdminBroadcastRecord[] }>(
+      `/api/notifications/broadcast/${encodeURIComponent(broadcastId)}`,
+      { method: 'DELETE' }
+    ),
 };

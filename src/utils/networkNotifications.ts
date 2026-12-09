@@ -7,7 +7,11 @@ import {
 } from './network.js';
 import { formatTjLabel } from './pon.js';
 
-export type NetworkNotificationType = 'connection_down' | 'connection_online' | 'db_high';
+export type NetworkNotificationType =
+  | 'connection_down'
+  | 'connection_online'
+  | 'db_high'
+  | 'admin_broadcast';
 
 export interface NetworkNotificationPrefs {
   enabled: boolean;

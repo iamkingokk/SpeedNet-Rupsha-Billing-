@@ -5,10 +5,14 @@ import {
   BellOff,
   BellRing,
   CheckCheck,
+  ChevronDown,
+  ChevronUp,
+  Megaphone,
   Radio,
   Send,
   Smartphone,
   Trash2,
+  Users,
   Volume2,
   VolumeX,
   Wifi,
@@ -17,7 +21,16 @@ import {
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { Customer, VsolOnuRecord } from '../types/portal';
+import { api } from '../api/client';
+import type {
+  AdminBroadcastRecord,
+  BroadcastPriority,
+  BroadcastTargetMode,
+  Customer,
+  EmployeePublic,
+  PushDevicePublic,
+  VsolOnuRecord,
+} from '../types/portal';
 import {
   buildActiveNetworkAlertsList,
   type NetworkNotificationEvent,
@@ -25,13 +38,18 @@ import {
 } from '../utils/networkNotifications';
 import {
   getOsNotificationSupport,
+  isWebPushSupported,
   playAlertChime,
   requestOsNotificationPermission,
   showOsNotification,
+  subscribeBrowserToWebPush,
+  unsubscribeBrowserFromWebPush,
   type OsNotificationPermission,
 } from '../utils/osNotifications';
 
 interface NotificationCenterProps {
+  employee: EmployeePublic;
+  employees: EmployeePublic[];
   prefs: NetworkNotificationPrefs;
   onUpdatePrefs: (next: NetworkNotificationPrefs) => void;
   events: NetworkNotificationEvent[];
@@ -41,10 +59,50 @@ interface NotificationCenterProps {
   onAddLocalEvent: (event: NetworkNotificationEvent) => void;
   oltOnus: VsolOnuRecord[];
   customers: Customer[];
+  broadcasts: AdminBroadcastRecord[];
+  pushDevices: PushDevicePublic[];
+  registeredDevicesCount: number;
+  pushVapidKey: string | null;
+  pushDeviceRegistered: boolean;
+  onPushDevicesChanged: (devices: PushDevicePublic[], count: number, isThisDeviceRegistered?: boolean) => void;
+  onBroadcastSent: (record: AdminBroadcastRecord, devices: PushDevicePublic[], count: number) => void;
+  onDeleteBroadcast: (broadcastId: string) => Promise<void>;
   onOpenOltDashboard?: () => void;
 }
 
 const THRESHOLD_OPTIONS = [-25, -26, -27, -28];
+
+const QUICK_BROADCAST_TEMPLATES: Array<{
+  label: string;
+  title: string;
+  body: string;
+  priority: BroadcastPriority;
+}> = [
+  {
+    label: '⚡ লাইন মেইনটেন্যান্স',
+    title: 'জরুরি লাইন মেইনটেন্যান্স নোটিশ',
+    body: 'আজ মেইন লাইন আপগ্রেডের কাজ চলবে। সব টেকনিশিয়ান ও সাপোর্ট টিম প্রস্তুত থাকুন।',
+    priority: 'warning',
+  },
+  {
+    label: '💰 বিল কালেকশন',
+    title: 'মাসিক বিল কালেকশন রিমাইন্ডার',
+    body: 'সব বকেয়া ও আজ এক্সপায়ার হওয়া গ্রাহকদের বিল কালেকশন দ্রুত শেষ করে আপডেট দিন।',
+    priority: 'info',
+  },
+  {
+    label: '✅ লাইন সচল হয়েছে',
+    title: 'নেটওয়ার্ক লাইন সম্পূর্ণ সচল হয়েছে',
+    body: 'OLT ও মেইন ফাইবার লিংক এখন স্বাভাবিক অবস্থায় ফিরে এসেছে। গ্রাহকদের আপডেট জানিয়ে দিন।',
+    priority: 'info',
+  },
+  {
+    label: '🚨 জরুরি এলার্ট',
+    title: 'জরুরি নোটিশ — SpeedNet Rupsha',
+    body: 'জরুরি প্রয়োজনে এখনই অফিসে / এডমিনের সাথে যোগাযোগ করুন।',
+    priority: 'urgent',
+  },
+];
 
 function formatRelativeTime(iso: string): string {
   const ts = Date.parse(iso);
@@ -57,6 +115,8 @@ function formatRelativeTime(iso: string): string {
 }
 
 export function NotificationCenter({
+  employee,
+  employees,
   prefs,
   onUpdatePrefs,
   events,
@@ -66,17 +126,43 @@ export function NotificationCenter({
   onAddLocalEvent,
   oltOnus,
   customers,
+  broadcasts,
+  pushDevices,
+  registeredDevicesCount,
+  pushVapidKey,
+  pushDeviceRegistered,
+  onPushDevicesChanged,
+  onBroadcastSent,
+  onDeleteBroadcast,
   onOpenOltDashboard,
 }: NotificationCenterProps) {
+  const isAdmin = employee.role === 'Admin';
   const [open, setOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<'events' | 'active'>('events');
+  const [activeTab, setActiveTab] = useState<'broadcast' | 'events' | 'active'>(
+    isAdmin ? 'broadcast' : 'events'
+  );
   const [permission, setPermission] = useState<OsNotificationPermission>(
     () => getOsNotificationSupport().permission
   );
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [pushBusy, setPushBusy] = useState(false);
   const [testCounter, setTestCounter] = useState(0);
 
+  // Admin broadcast composer state
+  const [bcTitle, setBcTitle] = useState('');
+  const [bcBody, setBcBody] = useState('');
+  const [bcPriority, setBcPriority] = useState<BroadcastPriority>('info');
+  const [bcTargetMode, setBcTargetMode] = useState<BroadcastTargetMode>('all');
+  const [bcTargetValue, setBcTargetValue] = useState('');
+  const [sendingBroadcast, setSendingBroadcast] = useState(false);
+  const [broadcastFeedback, setBroadcastFeedback] = useState<{
+    kind: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [showDevicesList, setShowDevicesList] = useState(false);
+
   const support = useMemo(() => getOsNotificationSupport(), [permission, open]);
+  const webPushAvailable = useMemo(() => isWebPushSupported(), [open]);
 
   const activeAlerts = useMemo(
     () =>
@@ -91,11 +177,65 @@ export function NotificationCenter({
 
   const isOsActive = prefs.enabled && permission === 'granted';
 
+  async function registerThisDeviceForWebPush(vapidKeyOverride?: string | null): Promise<{
+    ok: boolean;
+    message?: string;
+  }> {
+    let keyToUse = vapidKeyOverride || pushVapidKey;
+    if (!keyToUse) {
+      try {
+        const cfg = await api.getPushConfig();
+        keyToUse = cfg.publicKey;
+        onPushDevicesChanged(cfg.devices, cfg.registeredDevicesCount);
+      } catch {
+        return { ok: false, message: 'সার্ভার থেকে Push Key পাওয়া যায়নি।' };
+      }
+    }
+    if (!keyToUse) {
+      return { ok: false, message: 'VAPID Push Key প্রস্তুত হয়নি।' };
+    }
+    const subRes = await subscribeBrowserToWebPush(keyToUse);
+    if (!subRes.ok) {
+      return { ok: false, message: subRes.error };
+    }
+    try {
+      const saved = await api.subscribePushDevice(subRes.subscription);
+      onPushDevicesChanged(saved.devices, saved.registeredDevicesCount, true);
+      return {
+        ok: true,
+        message: `এই ডিভাইস (${subRes.subscription.deviceLabel}) ব্যাকগ্রাউন্ড Phone/PC Push-এ রেজিস্টার হয়েছে!`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : 'ডিভাইস রেজিস্টার করা যায়নি।',
+      };
+    }
+  }
+
   async function handleToggleMaster() {
     setStatusMsg(null);
     if (prefs.enabled) {
+      setPushBusy(true);
+      try {
+        const removedEndpoint = await unsubscribeBrowserFromWebPush();
+        if (removedEndpoint) {
+          const res = await api.unsubscribePushDevice(removedEndpoint).catch(() => null);
+          if (res) {
+            onPushDevicesChanged(
+              pushDevices.filter((d) => d.employeeId !== employee.id),
+              res.registeredDevicesCount,
+              false
+            );
+          } else {
+            onPushDevicesChanged(pushDevices, registeredDevicesCount, false);
+          }
+        }
+      } finally {
+        setPushBusy(false);
+      }
       onUpdatePrefs({ ...prefs, enabled: false });
-      setStatusMsg('লাইভ নোটিফিকেশন বন্ধ করা হয়েছে।');
+      setStatusMsg('লাইভ ও ব্যাকগ্রাউন্ড Push নোটিফিকেশন বন্ধ করা হয়েছে।');
       return;
     }
 
@@ -111,31 +251,138 @@ export function NotificationCenter({
       return;
     }
 
-    const res = await requestOsNotificationPermission();
-    setPermission(res);
+    setPushBusy(true);
+    try {
+      const res = await requestOsNotificationPermission();
+      setPermission(res);
 
-    if (res === 'granted') {
-      const nextPrefs = { ...prefs, enabled: true };
-      onUpdatePrefs(nextPrefs);
-      setStatusMsg('Windows ও Mobile নোটিফিকেশন সফলভাবে চালু হয়েছে!');
-      const welcomeEvent: NetworkNotificationEvent = {
-        id: `system::enabled::${Date.now()}`,
-        type: 'connection_online',
-        severity: 'success',
-        title: 'SpeedNet Rupsha Alerts Active',
-        body: 'কার কানেকশন বন্ধ হচ্ছে, কে অনলাইন হচ্ছে এবং কার dB হাই হচ্ছে — সাথে সাথে নোটিফিকেশন পাবেন।',
-        customerName: 'SpeedNet Alert System',
-        statusLabel: 'Alerts Enabled',
-        timestamp: new Date().toISOString(),
-      };
-      await showOsNotification(welcomeEvent);
-      if (nextPrefs.soundEnabled) playAlertChime('success');
-    } else if (res === 'denied') {
+      if (res === 'granted') {
+        const nextPrefs = { ...prefs, enabled: true };
+        onUpdatePrefs(nextPrefs);
+
+        let pushNote = '';
+        if (isWebPushSupported()) {
+          const regRes = await registerThisDeviceForWebPush();
+          pushNote = regRes.ok
+            ? ' অ্যাপ বন্ধ থাকলেও Admin নোটিফিকেশন সরাসরি ফোনে/পিসিতে আসবে!'
+            : ` (ব্যাকগ্রাউন্ড Push: ${regRes.message || 'চালু হয়নি'})`;
+        }
+
+        setStatusMsg(`Windows ও Mobile নোটিফিকেশন সফলভাবে চালু হয়েছে!${pushNote}`);
+        const welcomeEvent: NetworkNotificationEvent = {
+          id: `system::enabled::${Date.now()}`,
+          type: 'connection_online',
+          severity: 'success',
+          title: 'SpeedNet Rupsha Alerts Active',
+          body: 'এখন থেকে Admin ব্রডকাস্ট নোটিফিকেশন ও OLT লাইভ এলার্ট সরাসরি আপনার ফোনে/পিসিতে আসবে।',
+          customerName: 'SpeedNet Alert System',
+          statusLabel: 'Alerts Enabled',
+          timestamp: new Date().toISOString(),
+        };
+        await showOsNotification(welcomeEvent);
+        if (nextPrefs.soundEnabled) playAlertChime('success');
+      } else if (res === 'denied') {
+        setStatusMsg(
+          'ব্রাউজারে নোটিফিকেশন ব্লক করা আছে। অ্যাড্রেস বারের Lock/Settings আইকন → Notifications → Allow দিন।'
+        );
+      } else {
+        setStatusMsg('নোটিফিকেশন পারমিশন Allow না করলে Windows/Mobile পপ-আপ আসবে না।');
+      }
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleEnableDevicePushOnly() {
+    setStatusMsg(null);
+    setBroadcastFeedback(null);
+    const currentSupport = getOsNotificationSupport();
+    if (currentSupport.needsInstallForIOS) {
       setStatusMsg(
-        'ব্রাউজারে নোটিফিকেশন ব্লক করা আছে। অ্যাড্রেস বারের Lock/Settings আইকন → Notifications → Allow দিন।'
+        'iPhone-এ প্রথমে Safari → Share → Add to Home Screen দিয়ে অ্যাপ সেভ করে ওপেন করুন।'
       );
-    } else {
-      setStatusMsg('নোটিফিকেশন পারমিশন Allow না করলে Windows/Mobile পপ-আপ আসবে না।');
+      return;
+    }
+    setPushBusy(true);
+    try {
+      let perm = currentSupport.permission;
+      if (perm !== 'granted') {
+        perm = await requestOsNotificationPermission();
+        setPermission(perm);
+      }
+      if (perm !== 'granted') {
+        setStatusMsg('Notification Permission Allow না করলে এই ফোনে/পিসিতে Push আসবে না।');
+        return;
+      }
+      if (!prefs.enabled) {
+        onUpdatePrefs({ ...prefs, enabled: true });
+      }
+      const regRes = await registerThisDeviceForWebPush();
+      setStatusMsg(
+        regRes.ok
+          ? regRes.message || 'ডিভাইস সফলভাবে যুক্ত হয়েছে!'
+          : regRes.message || 'ডিভাইস যুক্ত করা যায়নি।'
+      );
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleSendBroadcast(e: React.FormEvent) {
+    e.preventDefault();
+    setBroadcastFeedback(null);
+    const cleanTitle = bcTitle.trim();
+    const cleanBody = bcBody.trim();
+    if (!cleanTitle || !cleanBody) {
+      setBroadcastFeedback({ kind: 'error', text: 'নোটিফিকেশনের শিরোনাম (Title) ও বার্তা (Message) লিখুন।' });
+      return;
+    }
+    if (bcTargetMode !== 'all' && !bcTargetValue.trim()) {
+      setBroadcastFeedback({ kind: 'error', text: 'টার্গেট রোল অথবা নির্দিষ্ট কর্মচারী নির্বাচন করুন।' });
+      return;
+    }
+
+    setSendingBroadcast(true);
+    try {
+      const res = await api.sendBroadcastNotification({
+        title: cleanTitle,
+        body: cleanBody,
+        priority: bcPriority,
+        targetMode: bcTargetMode,
+        targetValue: bcTargetMode === 'all' ? undefined : bcTargetValue.trim(),
+      });
+      onBroadcastSent(res.broadcast, res.devices, res.registeredDevicesCount);
+      setBcTitle('');
+      setBcBody('');
+      const d = res.delivery;
+      const summaryText =
+        d.targeted > 0
+          ? `✅ নোটিফিকেশন পাঠানো হয়েছে! ${d.pushDelivered}/${d.targeted}টি সেভ করা ফোন/পিসিতে ব্যাকগ্রাউন্ড Push ডেলিভার হয়েছে${
+              d.prunedExpired > 0 ? ` (${d.prunedExpired}টি পুরোনো ডিভাইস ক্লিন করা হয়েছে)` : ''
+            } এবং সবার অ্যাপে লাইভ নোটিশ যুক্ত হয়েছে।`
+          : '✅ নোটিশ সেভ ও লাইভ ফিডে পাঠানো হয়েছে! (এই মুহূর্তে ০টি ডিভাইস Push-এ রেজিস্টার আছে — যে যার ফোনে অ্যাপ ওপেন করে Alerts → Enable ON দিলে অ্যাপ বন্ধ থাকলেও ফোনে Push যাবে।)';
+      setBroadcastFeedback({ kind: 'success', text: summaryText });
+      if (prefs.soundEnabled) {
+        playAlertChime(
+          bcPriority === 'urgent' ? 'critical' : bcPriority === 'warning' ? 'warning' : 'success'
+        );
+      }
+    } catch (err) {
+      setBroadcastFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'নোটিফিকেশন পাঠানো যায়নি।',
+      });
+    } finally {
+      setSendingBroadcast(false);
+    }
+  }
+
+  async function handleRemoveDevice(deviceId: string) {
+    try {
+      const res = await api.removePushDevice(deviceId);
+      onPushDevicesChanged(res.devices, res.registeredDevicesCount);
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'ডিভাইস রিমুভ করা যায়নি।');
     }
   }
 
@@ -150,7 +397,7 @@ export function NotificationCenter({
       setStatusMsg(
         perm === 'denied'
           ? 'ব্রাউজারে Notification Blocked আছে — Settings থেকে Allow দিন।'
-          : 'আগে Enable Notifications বাটনে ক্লিক করে Allow দিন।'
+          : 'আগে Enable ON বাটনে ক্লিক করে Allow দিন।'
       );
       return;
     }
@@ -225,11 +472,13 @@ export function NotificationCenter({
           setPermission(getOsNotificationSupport().permission);
           setOpen(true);
         }}
-        aria-label="Live Notifications & Alert Settings"
+        aria-label="Live Notifications & Admin Broadcast"
         title={
-          isOsActive
-            ? 'Live Windows & Mobile Notifications ON'
-            : 'Enable Windows & Mobile Live Notifications'
+          isAdmin
+            ? 'Live Alerts & Send Push Notification to All Saved Phones'
+            : isOsActive
+              ? 'Live Windows & Mobile Notifications ON'
+              : 'Enable Windows & Mobile Live Notifications'
         }
         className={`relative flex h-9 items-center justify-center gap-1.5 rounded-xl border px-2.5 shadow-xs active:scale-95 transition-all shrink-0 ${
           isOsActive
@@ -275,234 +524,163 @@ export function NotificationCenter({
             className="fixed inset-0 z-[100] flex justify-end bg-slate-950/55 backdrop-blur-xs no-print"
             onClick={() => setOpen(false)}
           >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Live Network Notifications"
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md h-full bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col"
-          >
-            {/* Drawer Header */}
-            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Live Network Notifications & Admin Broadcast"
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md h-full bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col"
+            >
+              {/* Drawer Header */}
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                      isOsActive
+                        ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {isOsActive ? (
+                      <BellRing className="h-4.5 w-4.5" />
+                    ) : (
+                      <Bell className="h-4.5 w-4.5" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-extrabold text-slate-900 dark:text-white truncate">
+                      Live Alerts &amp; Phone Push
+                    </h2>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {isAdmin
+                        ? 'Admin ব্রডকাস্ট · কানেকশন বন্ধ · অনলাইন · হাই dB'
+                        : 'Admin নোটিশ · কানেকশন বন্ধ · অনলাইন · হাই dB'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setOpen(false)}
+                  aria-label="Close notifications panel"
+                  className="flex h-8 w-8 items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 hover:text-slate-900 dark:hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {/* Scrollable Body */}
+              <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+                {/* Master OS + Background Web Push Switch Card */}
                 <div
-                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                  className={`rounded-2xl border p-4 space-y-3 ${
                     isOsActive
-                      ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      ? 'border-emerald-500/35 bg-emerald-50/70 dark:bg-emerald-950/25'
+                      : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60'
                   }`}
                 >
-                  {isOsActive ? <BellRing className="h-4.5 w-4.5" /> : <Bell className="h-4.5 w-4.5" />}
-                </div>
-                <div className="min-w-0">
-                  <h2 className="text-sm font-extrabold text-slate-900 dark:text-white truncate">
-                    Live Alerts (Windows &amp; Mobile)
-                  </h2>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                    কানেকশন বন্ধ · অনলাইন · হাই dB নোটিফিকেশন
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setOpen(false)}
-                aria-label="Close notifications panel"
-                className="flex h-8 w-8 items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 hover:text-slate-900 dark:hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            {/* Scrollable Body */}
-            <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
-              {/* Master OS Notification Switch Card */}
-              <div
-                className={`rounded-2xl border p-4 space-y-3 ${
-                  isOsActive
-                    ? 'border-emerald-500/35 bg-emerald-50/70 dark:bg-emerald-950/25'
-                    : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <p className="text-xs font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
-                      <Smartphone className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                      OS Push Notifications
-                    </p>
-                    <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
-                      {isOsActive
-                        ? 'চালু আছে — Windows ও Mobile-এ লাইভ নোটিফিকেশন উঠবে'
-                        : permission === 'denied'
-                          ? 'ব্রাউজারে Blocked আছে — Settings থেকে Allow দিন'
-                          : support.needsInstallForIOS
-                            ? 'iPhone-এ প্রথমে Home Screen-এ Install করুন'
-                            : 'বন্ধ আছে — চালু করতে নিচের বাটনে ক্লিক করুন'}
-                    </p>
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-xs font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                        <Smartphone className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                        Phone &amp; PC Push Notifications
+                        {pushDeviceRegistered && (
+                          <span className="rounded-md bg-emerald-600/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                            Synced
+                          </span>
+                        )}
+                      </p>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                        {isOsActive
+                          ? pushDeviceRegistered
+                            ? 'চালু ও রেজিস্টার্ড — অ্যাপ বন্ধ থাকলেও Admin নোটিফিকেশন ফোনে/পিসিতে আসবে'
+                            : 'লাইভ নোটিফিকেশন চালু আছে — ব্যাকগ্রাউন্ড Push সিঙ্ক হচ্ছে'
+                          : permission === 'denied'
+                            ? 'ব্রাউজারে Blocked আছে — Settings থেকে Allow দিন'
+                            : support.needsInstallForIOS
+                              ? 'iPhone-এ প্রথমে Home Screen-এ Install করুন'
+                              : 'বন্ধ আছে — চালু করলে Admin-এর পাঠানো নোটিফিকেশন আপনার ফোনে আসবে'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={pushBusy}
+                      onClick={() => void handleToggleMaster()}
+                      className={`shrink-0 rounded-xl px-3.5 py-2 text-xs font-extrabold transition-all shadow-xs disabled:opacity-60 ${
+                        isOsActive
+                          ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                          : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                      }`}
+                    >
+                      {pushBusy ? '...' : isOsActive ? 'Turn Off' : 'Enable ON'}
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleToggleMaster()}
-                    className={`shrink-0 rounded-xl px-3.5 py-2 text-xs font-extrabold transition-all shadow-xs ${
-                      isOsActive
-                        ? 'bg-rose-600 hover:bg-rose-700 text-white'
-                        : 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                    }`}
-                  >
-                    {isOsActive ? 'Turn Off' : 'Enable ON'}
-                  </button>
-                </div>
 
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => void handleSendTestNotification()}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-blue-500"
-                  >
-                    <Send className="h-3 w-3 text-blue-600 dark:text-blue-400" />
-                    Test Notification
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => onUpdatePrefs({ ...prefs, soundEnabled: !prefs.soundEnabled })}
-                    className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[11px] font-bold ${
-                      prefs.soundEnabled
-                        ? 'border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300'
-                        : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-500'
-                    }`}
-                  >
-                    {prefs.soundEnabled ? (
-                      <Volume2 className="h-3 w-3" />
-                    ) : (
-                      <VolumeX className="h-3 w-3" />
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {isOsActive && !pushDeviceRegistered && webPushAvailable && (
+                      <button
+                        type="button"
+                        disabled={pushBusy}
+                        onClick={() => void handleEnableDevicePushOnly()}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 text-[11px] font-bold"
+                      >
+                        <Smartphone className="h-3 w-3" />
+                        Register This Phone
+                      </button>
                     )}
-                    Sound {prefs.soundEnabled ? 'ON' : 'OFF'}
-                  </button>
-                </div>
 
-                {statusMsg && (
-                  <p className="rounded-xl bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 px-3 py-2 text-[11px] font-semibold text-slate-700 dark:text-slate-200">
-                    {statusMsg}
-                  </p>
-                )}
-              </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleSendTestNotification()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-blue-500"
+                    >
+                      <Send className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+                      Test Popup
+                    </button>
 
-              {/* Individual Event Toggles */}
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3.5 space-y-2.5">
-                <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  কোন ইভেন্টে নোটিফিকেশন উঠবে
-                </p>
-
-                <label className="flex items-center justify-between gap-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2.5 cursor-pointer">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <WifiOff className="h-4 w-4 text-rose-600 shrink-0" />
-                    <div className="min-w-0">
-                      <p className="text-xs font-bold text-slate-900 dark:text-white">
-                        Connection Down / Offline
-                      </p>
-                      <p className="text-[10.5px] text-slate-500 truncate">
-                        কার কানেকশন বন্ধ হচ্ছে (LOS · DyingGasp · PPPoE Off)
-                      </p>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onUpdatePrefs({ ...prefs, soundEnabled: !prefs.soundEnabled })}
+                      className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[11px] font-bold ${
+                        prefs.soundEnabled
+                          ? 'border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                          : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-500'
+                      }`}
+                    >
+                      {prefs.soundEnabled ? (
+                        <Volume2 className="h-3 w-3" />
+                      ) : (
+                        <VolumeX className="h-3 w-3" />
+                      )}
+                      Sound {prefs.soundEnabled ? 'ON' : 'OFF'}
+                    </button>
                   </div>
-                  <input
-                    type="checkbox"
-                    checked={prefs.notifyConnectionDown}
-                    onChange={(e) =>
-                      onUpdatePrefs({ ...prefs, notifyConnectionDown: e.target.checked })
-                    }
-                    className="h-4 w-4 accent-emerald-600 rounded"
-                  />
-                </label>
 
-                <label className="flex items-center justify-between gap-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2.5 cursor-pointer">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <Wifi className="h-4 w-4 text-emerald-600 shrink-0" />
-                    <div className="min-w-0">
-                      <p className="text-xs font-bold text-slate-900 dark:text-white">
-                        User Back Online
-                      </p>
-                      <p className="text-[10.5px] text-slate-500 truncate">
-                        কে অনলাইন হচ্ছে (ONU Online · PPPoE Connected)
-                      </p>
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={prefs.notifyConnectionOnline}
-                    onChange={(e) =>
-                      onUpdatePrefs({ ...prefs, notifyConnectionOnline: e.target.checked })
-                    }
-                    className="h-4 w-4 accent-emerald-600 rounded"
-                  />
-                </label>
-
-                <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2.5 space-y-2">
-                  <label className="flex items-center justify-between gap-3 cursor-pointer">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold text-slate-900 dark:text-white">
-                          High / Critical Optical dB
-                        </p>
-                        <p className="text-[10.5px] text-slate-500 truncate">
-                          কার dB হাই হচ্ছে (&gt; -8 dBm বা ≤ {prefs.highLossThresholdDbm} dBm)
-                        </p>
-                      </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={prefs.notifyHighDb}
-                      onChange={(e) =>
-                        onUpdatePrefs({ ...prefs, notifyHighDb: e.target.checked })
-                      }
-                      className="h-4 w-4 accent-emerald-600 rounded"
-                    />
-                  </label>
-
-                  {prefs.notifyHighDb && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-100 dark:border-slate-800">
-                      <div className="flex items-center gap-1">
-                        <span className="text-[10px] font-bold text-slate-500">Alert at:</span>
-                        {THRESHOLD_OPTIONS.map((t) => (
-                          <button
-                            key={t}
-                            type="button"
-                            onClick={() => onUpdatePrefs({ ...prefs, highLossThresholdDbm: t })}
-                            className={`rounded-md px-1.5 py-0.5 font-mono-num text-[10px] font-bold ${
-                              prefs.highLossThresholdDbm === t
-                                ? 'bg-amber-500 text-white'
-                                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                            }`}
-                          >
-                            {t} dBm
-                          </button>
-                        ))}
-                      </div>
-                      <label className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={prefs.includeWeakDb}
-                          onChange={(e) =>
-                            onUpdatePrefs({ ...prefs, includeWeakDb: e.target.checked })
-                          }
-                          className="h-3.5 w-3.5 accent-amber-500 rounded"
-                        />
-                        Weak (-25)
-                      </label>
-                    </div>
+                  {statusMsg && (
+                    <p className="rounded-xl bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 px-3 py-2 text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                      {statusMsg}
+                    </p>
                   )}
                 </div>
-              </div>
 
-              {/* Feed Tabs */}
-              <div className="space-y-3">
+                {/* Primary Navigation Tabs inside Drawer */}
                 <div className="flex items-center justify-between gap-2">
-                  <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
+                  <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800 p-1 w-full">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('broadcast')}
+                      className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors ${
+                        activeTab === 'broadcast'
+                          ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-xs'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      <Megaphone className="h-3.5 w-3.5" />
+                      {isAdmin ? 'Send Push' : `Notices (${broadcasts.length})`}
+                    </button>
                     <button
                       type="button"
                       onClick={() => setActiveTab('events')}
-                      className={`rounded-lg px-3 py-1 text-xs font-bold transition-colors ${
+                      className={`flex-1 rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors ${
                         activeTab === 'events'
                           ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
                           : 'text-slate-500 dark:text-slate-400'
@@ -513,134 +691,574 @@ export function NotificationCenter({
                     <button
                       type="button"
                       onClick={() => setActiveTab('active')}
-                      className={`rounded-lg px-3 py-1 text-xs font-bold transition-colors ${
+                      className={`flex-1 rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors ${
                         activeTab === 'active'
                           ? 'bg-white dark:bg-slate-900 text-rose-600 dark:text-rose-400 shadow-xs'
                           : 'text-slate-500 dark:text-slate-400'
                       }`}
                     >
-                      Active Issues ({activeAlerts.length})
+                      Issues ({activeAlerts.length})
                     </button>
                   </div>
-
-                  {activeTab === 'events' && events.length > 0 && (
-                    <div className="flex items-center gap-1.5">
-                      {unreadCount > 0 && (
-                        <button
-                          type="button"
-                          onClick={onMarkAllRead}
-                          title="Mark all as read"
-                          className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/10"
-                        >
-                          <CheckCheck className="h-3.5 w-3.5" />
-                          Read
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={onClearEvents}
-                        title="Clear notification log"
-                        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold text-slate-500 hover:text-rose-600 hover:bg-rose-500/10"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  )}
                 </div>
 
-                {/* Event Cards */}
-                <div className="space-y-2">
-                  {(activeTab === 'events' ? events : activeAlerts).length === 0 ? (
-                    <div className="rounded-2xl border border-dashed border-slate-200 dark:border-slate-700 p-6 text-center">
-                      <BellOff className="h-6 w-6 mx-auto text-slate-400 mb-2" />
-                      <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
-                        {activeTab === 'events'
-                          ? 'কোনো নতুন লাইভ ইভেন্ট এখনো আসেনি'
-                          : 'এই মুহূর্তে কোনো ক্রিটিক্যাল/অফলাইন এলার্ট নেই'}
-                      </p>
-                      <p className="text-[11px] text-slate-500 mt-1">
-                        {activeTab === 'events'
-                          ? 'উপরের Test Notification বাটনে ক্লিক করে Windows/Mobile পপ-আপ পরীক্ষা করতে পারেন।'
-                          : 'সব ONU সিগন্যাল ও কানেকশন স্বাভাবিক রয়েছে।'}
-                      </p>
-                    </div>
-                  ) : (
-                    (activeTab === 'events' ? events : activeAlerts).map((item) => (
-                      <div
-                        key={item.id}
-                        className={`rounded-2xl border p-3 transition-colors ${
-                          item.type === 'connection_down'
-                            ? 'border-rose-200 dark:border-rose-900/60 bg-rose-50/55 dark:bg-rose-950/20'
-                            : item.type === 'db_high'
-                              ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/55 dark:bg-amber-950/20'
-                              : 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/55 dark:bg-emerald-950/20'
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-start gap-2.5 min-w-0">
+                {/* TAB 1: ADMIN BROADCAST COMPOSER (Admin) / NOTICES FEED (All Staff) */}
+                {activeTab === 'broadcast' && (
+                  <div className="space-y-4">
+                    {isAdmin && (
+                      <>
+                        {/* Connected Saved Devices Summary */}
+                        <div className="rounded-2xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/25 p-3.5 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <Users className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                              <div className="min-w-0">
+                                <p className="text-xs font-extrabold text-slate-900 dark:text-white">
+                                  Registered Phones &amp; PCs:{' '}
+                                  <span className="font-mono-num text-indigo-700 dark:text-indigo-300">
+                                    {registeredDevicesCount}
+                                  </span>
+                                </p>
+                                <p className="text-[10.5px] text-slate-600 dark:text-slate-400">
+                                  যাদের ফোনে অ্যাপ সেভ ও Alerts ON করা আছে — সবার ফোনে Push যাবে
+                                </p>
+                              </div>
+                            </div>
+                            {pushDevices.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setShowDevicesList((v) => !v)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-indigo-300/70 dark:border-indigo-800 bg-white/80 dark:bg-slate-900/70 px-2 py-1 text-[10.5px] font-bold text-indigo-700 dark:text-indigo-300 shrink-0"
+                              >
+                                List
+                                {showDevicesList ? (
+                                  <ChevronUp className="h-3 w-3" />
+                                ) : (
+                                  <ChevronDown className="h-3 w-3" />
+                                )}
+                              </button>
+                            )}
+                          </div>
+
+                          {showDevicesList && pushDevices.length > 0 && (
+                            <div className="space-y-1.5 pt-2 border-t border-indigo-200/70 dark:border-indigo-900/50 max-h-40 overflow-y-auto">
+                              {pushDevices.map((dev) => (
+                                <div
+                                  key={dev.id}
+                                  className="flex items-center justify-between gap-2 rounded-xl bg-white/90 dark:bg-slate-900/80 px-2.5 py-1.5 text-[11px]"
+                                >
+                                  <div className="min-w-0">
+                                    <p className="font-bold text-slate-800 dark:text-slate-100 truncate">
+                                      {dev.employeeName}{' '}
+                                      <span className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400">
+                                        ({dev.employeeRole})
+                                      </span>
+                                    </p>
+                                    <p className="text-[10px] text-slate-500 truncate">
+                                      {dev.deviceLabel} · {formatRelativeTime(dev.lastUsedAt)}
+                                    </p>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleRemoveDevice(dev.id)}
+                                    title="Remove device"
+                                    className="text-slate-400 hover:text-rose-600 p-1 shrink-0"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Admin Broadcast Send Form */}
+                        <form
+                          onSubmit={(e) => void handleSendBroadcast(e)}
+                          className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/75 dark:bg-slate-800/40 p-4 space-y-3"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="text-xs font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                              <Megaphone className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                              Send Notification to All Saved Phones
+                            </p>
+                            <span className="rounded-md bg-indigo-600/12 px-1.5 py-0.5 text-[10px] font-bold text-indigo-700 dark:text-indigo-300">
+                              Admin Only
+                            </span>
+                          </div>
+
+                          {/* Quick Templates */}
+                          <div className="flex flex-wrap gap-1.5">
+                            {QUICK_BROADCAST_TEMPLATES.map((tpl) => (
+                              <button
+                                key={tpl.label}
+                                type="button"
+                                onClick={() => {
+                                  setBcTitle(tpl.title);
+                                  setBcBody(tpl.body);
+                                  setBcPriority(tpl.priority);
+                                }}
+                                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[10.5px] font-bold text-slate-700 dark:text-slate-200 hover:border-indigo-400 transition-colors"
+                              >
+                                {tpl.label}
+                              </button>
+                            ))}
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="bc-title-input"
+                              className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1"
+                            >
+                              Notification Title
+                            </label>
+                            <input
+                              id="bc-title-input"
+                              type="text"
+                              value={bcTitle}
+                              onChange={(e) => setBcTitle(e.target.value)}
+                              maxLength={120}
+                              required
+                              placeholder="যেমন: জরুরি নোটিশ / লাইন আপডেট"
+                              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                            />
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="bc-body-input"
+                              className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1"
+                            >
+                              Message
+                            </label>
+                            <textarea
+                              id="bc-body-input"
+                              rows={3}
+                              value={bcBody}
+                              onChange={(e) => setBcBody(e.target.value)}
+                              maxLength={600}
+                              required
+                              placeholder="যা সবার ফোনের নোটিফিকেশনে যাবে তা এখানে লিখুন..."
+                              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/40 resize-none"
+                            />
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2.5">
+                            <div>
+                              <label
+                                htmlFor="bc-priority-select"
+                                className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1"
+                              >
+                                Priority
+                              </label>
+                              <select
+                                id="bc-priority-select"
+                                value={bcPriority}
+                                onChange={(e) => setBcPriority(e.target.value as BroadcastPriority)}
+                                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2 text-xs font-semibold text-slate-900 dark:text-white"
+                              >
+                                <option value="info">Normal (Info)</option>
+                                <option value="warning">Warning (Alert)</option>
+                                <option value="urgent">Urgent (High Push)</option>
+                              </select>
+                            </div>
+
+                            <div>
+                              <label
+                                htmlFor="bc-target-select"
+                                className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1"
+                              >
+                                Send To
+                              </label>
+                              <select
+                                id="bc-target-select"
+                                value={bcTargetMode}
+                                onChange={(e) => {
+                                  setBcTargetMode(e.target.value as BroadcastTargetMode);
+                                  setBcTargetValue('');
+                                }}
+                                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2 text-xs font-semibold text-slate-900 dark:text-white"
+                              >
+                                <option value="all">All Devices (সবার ফোনে)</option>
+                                <option value="role">Specific Role</option>
+                                <option value="employee">Specific Staff</option>
+                              </select>
+                            </div>
+                          </div>
+
+                          {bcTargetMode === 'role' && (
+                            <select
+                              aria-label="Select target role"
+                              value={bcTargetValue}
+                              onChange={(e) => setBcTargetValue(e.target.value)}
+                              required
+                              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-900 dark:text-white"
+                            >
+                              <option value="">-- Select Role --</option>
+                              <option value="Admin">Admin</option>
+                              <option value="Accounts">Accounts</option>
+                              <option value="Collector">Collector</option>
+                              <option value="Support">Support</option>
+                            </select>
+                          )}
+
+                          {bcTargetMode === 'employee' && (
+                            <select
+                              aria-label="Select target staff member"
+                              value={bcTargetValue}
+                              onChange={(e) => setBcTargetValue(e.target.value)}
+                              required
+                              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-900 dark:text-white"
+                            >
+                              <option value="">-- Select Staff Member --</option>
+                              {employees.map((emp) => (
+                                <option key={emp.id} value={emp.id}>
+                                  {emp.name} ({emp.role})
+                                </option>
+                              ))}
+                            </select>
+                          )}
+
+                          {broadcastFeedback && (
                             <div
-                              className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${
-                                item.type === 'connection_down'
-                                  ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
-                                  : item.type === 'db_high'
-                                    ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                                    : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                              role="status"
+                              className={`rounded-xl border px-3 py-2 text-[11px] font-semibold leading-relaxed ${
+                                broadcastFeedback.kind === 'success'
+                                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                                  : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
                               }`}
                             >
-                              {item.type === 'connection_down' ? (
-                                <WifiOff className="h-3.5 w-3.5" />
-                              ) : item.type === 'db_high' ? (
-                                <Activity className="h-3.5 w-3.5" />
-                              ) : (
-                                <Wifi className="h-3.5 w-3.5" />
+                              {broadcastFeedback.text}
+                            </div>
+                          )}
+
+                          <button
+                            type="submit"
+                            disabled={sendingBroadcast}
+                            className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 to-emerald-600 hover:from-indigo-700 hover:to-emerald-700 disabled:opacity-60 py-2.5 px-4 text-xs font-extrabold text-white shadow-md transition-all"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                            {sendingBroadcast
+                              ? 'Sending Push Notification...'
+                              : bcTargetMode === 'all'
+                                ? `Send to All Saved Phones (${registeredDevicesCount})`
+                                : 'Send Targeted Push Notification'}
+                          </button>
+                        </form>
+                      </>
+                    )}
+
+                    {/* Broadcast History List */}
+                    <div className="space-y-2">
+                      <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        {isAdmin ? `Recent Sent Notices (${broadcasts.length})` : `Admin Notices (${broadcasts.length})`}
+                      </p>
+                      {broadcasts.length === 0 ? (
+                        <div className="rounded-2xl border border-dashed border-slate-200 dark:border-slate-700 p-5 text-center">
+                          <Megaphone className="h-5 w-5 mx-auto text-slate-400 mb-1.5" />
+                          <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
+                            এখনো কোনো ব্রডকাস্ট নোটিফিকেশন পাঠানো হয়নি
+                          </p>
+                        </div>
+                      ) : (
+                        broadcasts.map((bc) => (
+                          <div
+                            key={bc.id}
+                            className={`rounded-2xl border p-3 space-y-1.5 ${
+                              bc.priority === 'urgent'
+                                ? 'border-rose-200 dark:border-rose-900/60 bg-rose-50/55 dark:bg-rose-950/20'
+                                : bc.priority === 'warning'
+                                  ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/55 dark:bg-amber-950/20'
+                                  : 'border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/50 dark:bg-indigo-950/20'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <p className="text-xs font-extrabold text-slate-900 dark:text-white leading-snug">
+                                  {bc.title}
+                                </p>
+                                <p className="text-[11px] text-slate-700 dark:text-slate-300 mt-0.5 whitespace-pre-wrap leading-relaxed">
+                                  {bc.body}
+                                </p>
+                              </div>
+                              {isAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={() => void onDeleteBroadcast(bc.id)}
+                                  title="Delete notice"
+                                  className="text-slate-400 hover:text-rose-600 p-1 shrink-0"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
                               )}
                             </div>
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                              <span>
+                                By {bc.sentByName} ·{' '}
+                                {bc.targetMode === 'all'
+                                  ? 'All Devices'
+                                  : `${bc.targetMode}: ${bc.targetValue}`}
+                              </span>
+                              <span className="font-mono-num">
+                                {bc.delivery
+                                  ? `Push ${bc.delivery.pushDelivered}/${bc.delivery.targeted} · `
+                                  : ''}
+                                {formatRelativeTime(bc.createdAt)}
+                              </span>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* TAB 2 & 3: LIVE LOG + AUTO ALERT SETTINGS / ACTIVE ISSUES */}
+                {activeTab !== 'broadcast' && (
+                  <>
+                    {/* Individual Auto-Alert Event Toggles */}
+                    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3.5 space-y-2.5">
+                      <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        অটো নেটওয়ার্ক এলার্ট সেটিংস
+                      </p>
+
+                      <label className="flex items-center justify-between gap-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2 cursor-pointer">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <WifiOff className="h-4 w-4 text-rose-600 shrink-0" />
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-slate-900 dark:text-white">
+                              Connection Down / Offline
+                            </p>
+                            <p className="text-[10.5px] text-slate-500 truncate">
+                              কার কানেকশন বন্ধ হচ্ছে (LOS · DyingGasp · PPPoE Off)
+                            </p>
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={prefs.notifyConnectionDown}
+                          onChange={(e) =>
+                            onUpdatePrefs({ ...prefs, notifyConnectionDown: e.target.checked })
+                          }
+                          className="h-4 w-4 accent-emerald-600 rounded"
+                        />
+                      </label>
+
+                      <label className="flex items-center justify-between gap-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2 cursor-pointer">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <Wifi className="h-4 w-4 text-emerald-600 shrink-0" />
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-slate-900 dark:text-white">
+                              User Back Online
+                            </p>
+                            <p className="text-[10.5px] text-slate-500 truncate">
+                              কে অনলাইন হচ্ছে (ONU Online · PPPoE Connected)
+                            </p>
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={prefs.notifyConnectionOnline}
+                          onChange={(e) =>
+                            onUpdatePrefs({ ...prefs, notifyConnectionOnline: e.target.checked })
+                          }
+                          className="h-4 w-4 accent-emerald-600 rounded"
+                        />
+                      </label>
+
+                      <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2 space-y-2">
+                        <label className="flex items-center justify-between gap-3 cursor-pointer">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
                             <div className="min-w-0">
-                              <p className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
-                                {item.customerName}
+                              <p className="text-xs font-bold text-slate-900 dark:text-white">
+                                High / Critical Optical dB
                               </p>
-                              {item.pppoeUsername && (
-                                <p className="font-mono-num text-[11px] font-bold text-emerald-700 dark:text-emerald-400 truncate">
-                                  {item.pppoeUsername}
-                                </p>
-                              )}
-                              <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 leading-snug">
-                                {item.ponPort ? `${item.ponPort}` : ''}
-                                {item.tjLabel ? ` · ${item.tjLabel}` : ''}
-                                {item.ponPort || item.tjLabel ? ' · ' : ''}
-                                <strong>{item.statusLabel}</strong>
+                              <p className="text-[10.5px] text-slate-500 truncate">
+                                কার dB হাই হচ্ছে (&gt; -8 dBm বা ≤ {prefs.highLossThresholdDbm} dBm)
                               </p>
                             </div>
                           </div>
-                          <span className="font-mono-num text-[10px] font-semibold text-slate-400 shrink-0 whitespace-nowrap">
-                            {formatRelativeTime(item.timestamp)}
-                          </span>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            </div>
+                          <input
+                            type="checkbox"
+                            checked={prefs.notifyHighDb}
+                            onChange={(e) =>
+                              onUpdatePrefs({ ...prefs, notifyHighDb: e.target.checked })
+                            }
+                            className="h-4 w-4 accent-emerald-600 rounded"
+                          />
+                        </label>
 
-            {/* Footer */}
-            {onOpenOltDashboard && (
-              <div className="p-4 border-t border-slate-200 dark:border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOpen(false);
-                    onOpenOltDashboard();
-                  }}
-                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 py-2.5 text-xs font-bold text-white shadow-sm"
-                >
-                  <Radio className="h-4 w-4" />
-                  Open OLT Dashboard
-                </button>
+                        {prefs.notifyHighDb && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-100 dark:border-slate-800">
+                            <div className="flex items-center gap-1">
+                              <span className="text-[10px] font-bold text-slate-500">Alert at:</span>
+                              {THRESHOLD_OPTIONS.map((t) => (
+                                <button
+                                  key={t}
+                                  type="button"
+                                  onClick={() =>
+                                    onUpdatePrefs({ ...prefs, highLossThresholdDbm: t })
+                                  }
+                                  className={`rounded-md px-1.5 py-0.5 font-mono-num text-[10px] font-bold ${
+                                    prefs.highLossThresholdDbm === t
+                                      ? 'bg-amber-500 text-white'
+                                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                                  }`}
+                                >
+                                  {t} dBm
+                                </button>
+                              ))}
+                            </div>
+                            <label className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={prefs.includeWeakDb}
+                                onChange={(e) =>
+                                  onUpdatePrefs({ ...prefs, includeWeakDb: e.target.checked })
+                                }
+                                className="h-3.5 w-3.5 accent-amber-500 rounded"
+                              />
+                              Weak (-25)
+                            </label>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {activeTab === 'events' && events.length > 0 && (
+                      <div className="flex items-center justify-end gap-1.5">
+                        {unreadCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={onMarkAllRead}
+                            title="Mark all as read"
+                            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/10"
+                          >
+                            <CheckCheck className="h-3.5 w-3.5" />
+                            Mark Read
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={onClearEvents}
+                          title="Clear notification log"
+                          className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold text-slate-500 hover:text-rose-600 hover:bg-rose-500/10"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Clear
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Event Cards */}
+                    <div className="space-y-2">
+                      {(activeTab === 'events' ? events : activeAlerts).length === 0 ? (
+                        <div className="rounded-2xl border border-dashed border-slate-200 dark:border-slate-700 p-6 text-center">
+                          <BellOff className="h-6 w-6 mx-auto text-slate-400 mb-2" />
+                          <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
+                            {activeTab === 'events'
+                              ? 'কোনো নতুন লাইভ ইভেন্ট এখনো আসেনি'
+                              : 'এই মুহূর্তে কোনো ক্রিটিক্যাল/অফলাইন এলার্ট নেই'}
+                          </p>
+                          <p className="text-[11px] text-slate-500 mt-1">
+                            {activeTab === 'events'
+                              ? 'উপরের Test Popup বাটনে ক্লিক করে Windows/Mobile পপ-আপ পরীক্ষা করতে পারেন।'
+                              : 'সব ONU সিগন্যাল ও কানেকশন স্বাভাবিক রয়েছে।'}
+                          </p>
+                        </div>
+                      ) : (
+                        (activeTab === 'events' ? events : activeAlerts).map((item) => (
+                          <div
+                            key={item.id}
+                            className={`rounded-2xl border p-3 transition-colors ${
+                              item.type === 'admin_broadcast'
+                                ? 'border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/55 dark:bg-indigo-950/20'
+                                : item.type === 'connection_down'
+                                  ? 'border-rose-200 dark:border-rose-900/60 bg-rose-50/55 dark:bg-rose-950/20'
+                                  : item.type === 'db_high'
+                                    ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/55 dark:bg-amber-950/20'
+                                    : 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/55 dark:bg-emerald-950/20'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="flex items-start gap-2.5 min-w-0">
+                                <div
+                                  className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${
+                                    item.type === 'admin_broadcast'
+                                      ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400'
+                                      : item.type === 'connection_down'
+                                        ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                                        : item.type === 'db_high'
+                                          ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                          : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                  }`}
+                                >
+                                  {item.type === 'admin_broadcast' ? (
+                                    <Megaphone className="h-3.5 w-3.5" />
+                                  ) : item.type === 'connection_down' ? (
+                                    <WifiOff className="h-3.5 w-3.5" />
+                                  ) : item.type === 'db_high' ? (
+                                    <Activity className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <Wifi className="h-3.5 w-3.5" />
+                                  )}
+                                </div>
+                                <div className="min-w-0">
+                                  <p className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
+                                    {item.type === 'admin_broadcast' ? item.title : item.customerName}
+                                  </p>
+                                  {item.type === 'admin_broadcast' ? (
+                                    <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 leading-snug">
+                                      {item.body}
+                                    </p>
+                                  ) : (
+                                    <>
+                                      {item.pppoeUsername && (
+                                        <p className="font-mono-num text-[11px] font-bold text-emerald-700 dark:text-emerald-400 truncate">
+                                          {item.pppoeUsername}
+                                        </p>
+                                      )}
+                                      <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 leading-snug">
+                                        {item.ponPort ? `${item.ponPort}` : ''}
+                                        {item.tjLabel ? ` · ${item.tjLabel}` : ''}
+                                        {item.ponPort || item.tjLabel ? ' · ' : ''}
+                                        <strong>{item.statusLabel}</strong>
+                                      </p>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                              <span className="font-mono-num text-[10px] font-semibold text-slate-400 shrink-0 whitespace-nowrap">
+                                {formatRelativeTime(item.timestamp)}
+                              </span>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
-            )}
-          </div>
-        </div>,
+
+              {/* Footer */}
+              {onOpenOltDashboard && (
+                <div className="p-4 border-t border-slate-200 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpen(false);
+                      onOpenOltDashboard();
+                    }}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 py-2.5 text-xs font-bold text-white shadow-sm"
+                  >
+                    <Radio className="h-4 w-4" />
+                    Open OLT Dashboard
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>,
           document.body
         )}
     </>

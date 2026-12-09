@@ -405,6 +405,9 @@ function readAllData() {
   var metaPons = undefined;
   var metaAreas = undefined;
   var metaTjs = undefined;
+  var metaVapidKeys = undefined;
+  var metaPushSubs = [];
+  var metaBroadcasts = [];
   if (metaSheet.getLastRow() > 1) {
     var mRows = metaSheet.getRange(2, 1, metaSheet.getLastRow() - 1, 2).getValues();
     for (var m = 0; m < mRows.length; m++) {
@@ -423,6 +426,20 @@ function readAllData() {
       } else if (mKey === 'tjBoxesJson' && mVal) {
         try {
           metaTjs = JSON.parse(mVal);
+        } catch (err) {}
+      } else if (mKey === 'pushVapidKeysJson' && mVal) {
+        try {
+          metaVapidKeys = JSON.parse(mVal);
+        } catch (err) {}
+      } else if (mKey === 'pushSubscriptionsJson' && mVal) {
+        try {
+          var parsedSubs = JSON.parse(mVal);
+          if (Array.isArray(parsedSubs)) metaPushSubs = parsedSubs;
+        } catch (err) {}
+      } else if (mKey === 'broadcastNotificationsJson' && mVal) {
+        try {
+          var parsedBc = JSON.parse(mVal);
+          if (Array.isArray(parsedBc)) metaBroadcasts = parsedBc;
         } catch (err) {}
       }
     }
@@ -445,6 +462,9 @@ function readAllData() {
       areas: resolvedAreas,
       tjBoxes: resolvedTjs,
       oltOnus: oltOnus,
+      pushVapidKeys: metaVapidKeys,
+      pushSubscriptions: metaPushSubs,
+      broadcastNotifications: metaBroadcasts,
     },
   };
 }
@@ -615,6 +635,14 @@ function writeAllData(db) {
     if (areasStr.length <= 40000) metaRows.push(['areasJson', areasStr]);
     var tjsStr = JSON.stringify(db.tjBoxes || []);
     if (tjsStr.length <= 40000) metaRows.push(['tjBoxesJson', tjsStr]);
+    if (db.pushVapidKeys && db.pushVapidKeys.publicKey && db.pushVapidKeys.privateKey) {
+      var vapidStr = JSON.stringify(db.pushVapidKeys);
+      if (vapidStr.length <= 40000) metaRows.push(['pushVapidKeysJson', vapidStr]);
+    }
+    var subsStr = JSON.stringify((db.pushSubscriptions || []).slice(0, 150));
+    if (subsStr.length <= 45000) metaRows.push(['pushSubscriptionsJson', subsStr]);
+    var bcStr = JSON.stringify((db.broadcastNotifications || []).slice(0, 50));
+    if (bcStr.length <= 45000) metaRows.push(['broadcastNotificationsJson', bcStr]);
 
     replaceSheetRows(metaSheet, META_HEADERS, metaRows);
 
