@@ -28,6 +28,8 @@ interface DataUploadViewProps {
     unchanged: number;
     skipped: number;
     paymentsDetected?: number;
+    sheetsSaved?: boolean;
+    sheetsWarning?: string;
   }>;
   onOpenAppsScript?: () => void;
 }
@@ -58,6 +60,7 @@ export function DataUploadView({
     unchanged: number;
     skipped: number;
     paymentsDetected: number;
+    sheetsWarning?: string;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -135,6 +138,7 @@ export function DataUploadView({
             unchanged: localUnchanged + (summary.unchanged || 0),
             skipped: localInvalid + summary.skipped,
             paymentsDetected: summary.paymentsDetected ?? 0,
+            sheetsWarning: summary.sheetsWarning,
           });
           setAlreadyAutoSaved(true);
         } catch (syncErr) {
@@ -226,6 +230,7 @@ export function DataUploadView({
         unchanged: localUnchanged + (summary.unchanged || 0),
         skipped: localInvalid + summary.skipped,
         paymentsDetected: summary.paymentsDetected ?? 0,
+        sheetsWarning: summary.sheetsWarning,
       });
       setParsed(null);
       setFileName(null);
@@ -365,23 +370,42 @@ export function DataUploadView({
         )}
 
         {syncResult && (
-          <div
-            role="status"
-            className="mt-4 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3.5 flex items-center gap-3 text-sm text-emerald-800 dark:text-emerald-300"
-          >
-            <CheckCircle2 className="h-5 w-5 shrink-0" />
-            <span>
-              Sync Complete —{' '}
-              <strong className="font-mono-num">{syncResult.added}</strong> new customers added,{' '}
-              <strong className="font-mono-num">{syncResult.updated}</strong> existing updated (changed fields only)
-              {syncResult.paymentsDetected > 0
-                ? ` · ${syncResult.paymentsDetected} জন গ্রাহকের পেমেন্ট শনাক্ত হয়েছে`
-                : ''}
-              {syncResult.unchanged > 0
-                ? `, ${syncResult.unchanged} duplicate unchanged skipped`
-                : ''}
-              {syncResult.skipped > 0 ? `, ${syncResult.skipped} invalid skipped` : ''}.
-            </span>
+          <div className="mt-4 space-y-2.5">
+            <div
+              role="status"
+              className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3.5 flex items-center gap-3 text-sm text-emerald-800 dark:text-emerald-300"
+            >
+              <CheckCircle2 className="h-5 w-5 shrink-0" />
+              <span>
+                Sync Complete —{' '}
+                <strong className="font-mono-num">{syncResult.added}</strong> new customers added,{' '}
+                <strong className="font-mono-num">{syncResult.updated}</strong> existing updated (changed fields only)
+                {syncResult.paymentsDetected > 0
+                  ? ` · ${syncResult.paymentsDetected} জন গ্রাহকের পেমেন্ট শনাক্ত হয়েছে`
+                  : ''}
+                {syncResult.unchanged > 0
+                  ? `, ${syncResult.unchanged} duplicate unchanged skipped`
+                  : ''}
+                {syncResult.skipped > 0 ? `, ${syncResult.skipped} invalid skipped` : ''}.
+              </span>
+            </div>
+            {syncResult.sheetsWarning && (
+              <div
+                role="alert"
+                className="rounded-xl border border-amber-500/40 bg-amber-500/12 px-4 py-3 text-xs sm:text-sm font-semibold text-amber-900 dark:text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+              >
+                <span>{syncResult.sheetsWarning}</span>
+                {onOpenAppsScript && (
+                  <button
+                    type="button"
+                    onClick={onOpenAppsScript}
+                    className="inline-flex items-center justify-center rounded-lg bg-amber-600 hover:bg-amber-700 text-white px-3 py-1.5 text-xs font-bold whitespace-nowrap shrink-0"
+                  >
+                    Open Apps Script Setup
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -396,6 +420,22 @@ export function DataUploadView({
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 Header detected at Row {parsed.headerRowIndex} ·{' '}
+                {parsed.pppoeColumnInfo ? (
+                  <>
+                    <span className="font-mono-num font-bold text-emerald-700 dark:text-emerald-400">
+                      PPPoE: Col {parsed.pppoeColumnInfo.colLetter} ({parsed.pppoeColumnInfo.headerName}) ·{' '}
+                      {parsed.rows.filter((r) => Boolean(r.pppoeUsername)).length}/{parsed.rows.length}
+                    </span>{' '}
+                    ·{' '}
+                  </>
+                ) : (
+                  <>
+                    <span className="font-bold text-amber-700 dark:text-amber-400">
+                      PPPoE Column Not Detected
+                    </span>{' '}
+                    ·{' '}
+                  </>
+                )}
                 <span className="text-emerald-700 dark:text-emerald-400 font-bold">
                   {counts.newCount} New
                 </span>{' '}

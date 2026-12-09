@@ -451,6 +451,7 @@ let lastHydratedAt = 0;
 let hydrationInFlight: Promise<boolean> | null = null;
 let lastSheetsReadError: string | null = null;
 let lastSheetsWriteError: string | null = null;
+let lastAppsScriptSchemaVersion: string | null = null;
 
 const SERVERLESS_HYDRATE_TTL_MS = 120_000;
 
@@ -461,14 +462,14 @@ const SERVERLESS_HYDRATE_TTL_MS = 120_000;
  */
 async function persistDatabase(
   database: PortalDatabase
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string; schemaVersion?: string }> {
   saveDatabase(database);
   const activeUrl = database.appsScriptUrl;
   if (!isSheetsDatabaseConfigured(activeUrl)) {
     return { ok: true };
   }
   const snapshot: PortalDatabase = JSON.parse(JSON.stringify(database)) as PortalDatabase;
-  let writeResult: { ok: boolean; error?: string } = { ok: true };
+  let writeResult: { ok: boolean; error?: string; schemaVersion?: string } = { ok: true };
 
   const task = sheetsSyncQueue.then(async () => {
     const res = await pushDatabaseToSheets(snapshot, activeUrl);
@@ -479,7 +480,8 @@ async function persistDatabase(
     } else {
       lastSheetsWriteError = null;
       lastHydratedAt = Date.now();
-      writeResult = { ok: true };
+      lastAppsScriptSchemaVersion = res.schemaVersion || '1.0';
+      writeResult = { ok: true, schemaVersion: lastAppsScriptSchemaVersion };
     }
   });
 
@@ -511,6 +513,7 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
   lastSheetsReadError = null;
   hasHydratedFromSheets = true;
   lastHydratedAt = Date.now();
+  lastAppsScriptSchemaVersion = result.schemaVersion || '1.0';
 
   if (result.empty || !result.database) {
     if (pushIfEmpty) {
@@ -532,6 +535,31 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
       Array.isArray(remote.oltOnus) && remote.oltOnus.length > 0
         ? remote.oltOnus
         : db.oltOnus || [];
+
+    // If the deployed Apps Script is still an older v1 version (without v2 columns like PPPoE Username),
+    // preserve any already-populated v2 fields from local memory so a v1 read never wipes them silently.
+    const isOutdatedRemote = result.schemaVersion !== '2.0';
+    const localCustById = new Map(db.customers.map((c) => [c.id, c]));
+    const localCustByCustId = new Map(
+      db.customers.filter((c) => c.custId).map((c) => [c.custId.toLowerCase(), c])
+    );
+    const mergedCustomers = isOutdatedRemote
+      ? remote.customers.map((rc) => {
+          const prev =
+            localCustById.get(rc.id) ||
+            (rc.custId ? localCustByCustId.get(rc.custId.toLowerCase()) : undefined);
+          if (!prev) return rc;
+          return {
+            ...rc,
+            pppoeUsername: rc.pppoeUsername || prev.pppoeUsername,
+            onuMac: rc.onuMac || prev.onuMac,
+            oltToTjMeters: rc.oltToTjMeters ?? prev.oltToTjMeters,
+            tjDistanceMeters: rc.tjDistanceMeters ?? prev.tjDistanceMeters,
+            lastLogout: rc.lastLogout || prev.lastLogout,
+          };
+        })
+      : remote.customers;
+
     const mergedDb: PortalDatabase = {
       adminClaimed: Boolean(remote.adminClaimed) || hasConfiguredEmployee,
       appsScriptUrl: db.appsScriptUrl,
@@ -541,7 +569,7 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
       oltConfig: db.oltConfig,
       mikrotikSessions: db.mikrotikSessions || [],
       oltOnus: mergedRemoteOnus,
-      customers: remote.customers,
+      customers: mergedCustomers,
       receipts: Array.isArray(remote.receipts) ? remote.receipts : [],
       employees: remote.employees,
       pons: Array.isArray(remote.pons) ? remote.pons : db.pons || createDefaultPonGroups(),
@@ -682,10 +710,12 @@ async function requireAuth(
   next: NextFunction
 ): Promise<void> {
   try {
+    const isMutation = !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
     let authResult = getAuthenticatedEmployee(req);
     if (authResult) {
-      // Already verified locally — keep serverless data fresh in background without blocking
-      if (IS_SERVERLESS && Date.now() - lastHydratedAt > SERVERLESS_HYDRATE_TTL_MS) {
+      // Already verified locally — keep serverless data fresh in background on GET reads only
+      // (never fire async hydration on mutations where it could race with a write!)
+      if (!isMutation && IS_SERVERLESS && Date.now() - lastHydratedAt > SERVERLESS_HYDRATE_TTL_MS) {
         void ensureHydrated({ pushIfEmpty: false });
       }
     } else {
@@ -706,7 +736,6 @@ async function requireAuth(
       return;
     }
 
-    const isMutation = !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
     if (authResult.viaCookie && isMutation && !verifyCsrfForCookieMutation(req)) {
       res.status(403).json({ error: 'Cross-site request rejected. Please refresh the portal.' });
       return;
@@ -1637,10 +1666,16 @@ export function createApiApp(): express.Express {
         return;
       }
 
+      lastAppsScriptSchemaVersion = pushResult.schemaVersion || '1.0';
+      const isOutdatedScript = lastAppsScriptSchemaVersion !== '2.0';
       res.json({
         ok: true,
         direction: 'push',
-        message: 'সকল গ্রাহক, পেমেন্ট ইনভয়েস ও কর্মচারী ডাটা Google Sheet-এ সফলভাবে সেভ হয়েছে।',
+        schemaVersion: lastAppsScriptSchemaVersion,
+        outdatedScript: isOutdatedScript,
+        message: isOutdatedScript
+          ? 'ডাটা পাঠানো হয়েছে, তবে আপনার Google Apps Script এখনো পুরোনো ভার্সন (v1)-এ আছে! PPPoE Username, TJ_Splitters ও OLT_ONUs কলাম সেভ করতে নিচের নতুন v2.0 Code.gs কপি করে Deploy → Manage deployments → Version: New version দিন।'
+          : 'সকল গ্রাহক (PPPoE Username সহ), পেমেন্ট ইনভয়েস, PON/TJ/OLT ও কর্মচারী ডাটা Google Sheet-এ সফলভাবে সেভ হয়েছে।',
         syncedAt: new Date().toISOString(),
         counts: {
           customers: db.customers.length,
@@ -3012,6 +3047,10 @@ export function createApiApp(): express.Express {
         return;
       }
 
+      if (IS_SERVERLESS && !hasHydratedFromSheets) {
+        await ensureHydrated({ pushIfEmpty: false });
+      }
+
       const today = getLocalISODate();
       const nowIso = new Date().toISOString();
       const { added, updated, unchanged, skipped, paymentsDetected } = mergeUploadedCustomers(
@@ -3024,10 +3063,33 @@ export function createApiApp(): express.Express {
         }
       );
 
+      let sheetsSaved = true;
+      let sheetsWarning: string | undefined;
       if (added > 0 || updated > 0) {
-        await persistDatabase(db);
+        const persistRes = await persistDatabase(db);
+        if (!persistRes.ok) {
+          sheetsSaved = false;
+          sheetsWarning = `Google Sheet-এ সেভ করতে সমস্যা হয়েছে: ${persistRes.error || 'Unknown error'}`;
+        } else if (
+          isSheetsDatabaseConfigured(db.appsScriptUrl) &&
+          persistRes.schemaVersion !== '2.0'
+        ) {
+          sheetsSaved = false;
+          sheetsWarning =
+            'আপনার Google Apps Script এখনো পুরোনো ভার্সন (v1)-এ চলছে — তাই Google Sheet-এ PPPoE Username কলাম সেভ হয়নি! Apps Script পেজ থেকে নতুন v2.0 Code.gs কপি করে Deploy → Manage deployments → Version: New version দিয়ে আপডেট করুন, তারপর Sync বাটনে ক্লিক করুন।';
+        }
       }
-      res.json({ added, updated, unchanged, skipped, paymentsDetected, customers: db.customers });
+      res.json({
+        added,
+        updated,
+        unchanged,
+        skipped,
+        paymentsDetected,
+        sheetsSaved,
+        ...(sheetsWarning ? { sheetsWarning } : {}),
+        appsScriptSchemaVersion: lastAppsScriptSchemaVersion,
+        customers: db.customers,
+      });
     }
   );
 

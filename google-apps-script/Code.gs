@@ -236,10 +236,11 @@ function readAllData() {
         lastInvoiceNo: String(r[11] || '') || undefined,
         updatedAt: String(r[12] || new Date().toISOString()),
         newConnectionUntil: formatDateCell(r[13]) || undefined,
-        ponId: r.length > 14 ? String(r[14] || '') || undefined : undefined,
-        tjNumber: r.length > 15 ? String(r[15] || '') || undefined : undefined,
-        pppoeUsername: r.length > 16 ? String(r[16] || '') || undefined : undefined,
-        onuMac: r.length > 17 ? String(r[17] || '') || undefined : undefined,
+        ponId: r.length > 14 ? String(r[14] || '').trim() || undefined : undefined,
+        tjNumber: r.length > 15 ? String(r[15] || '').trim() || undefined : undefined,
+        pppoeUsername:
+          r.length > 16 ? String(r[16] || '').replace(/^'+/, '').trim() || undefined : undefined,
+        onuMac: r.length > 17 ? String(r[17] || '').trim() || undefined : undefined,
       };
       if (oltToTj !== undefined) cObj.oltToTjMeters = Math.round(oltToTj);
       if (tjDist !== undefined) cObj.tjDistanceMeters = Math.round(tjDist);
@@ -450,6 +451,9 @@ function readAllData() {
 
 function replaceSheetRows(sheet, headers, rows) {
   sheet.clearContents();
+  if (sheet.getMaxColumns() < headers.length) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), headers.length - sheet.getMaxColumns());
+  }
   sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
   sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
   sheet.setFrozenRows(1);
@@ -490,7 +494,7 @@ function writeAllData(db) {
         c.newConnectionUntil ? "'" + String(c.newConnectionUntil) : '',
         c.ponId || '',
         c.tjNumber || '',
-        c.pppoeUsername || '',
+        c.pppoeUsername ? "'" + String(c.pppoeUsername) : '',
         c.onuMac || '',
         c.oltToTjMeters !== undefined && c.oltToTjMeters !== null ? Number(c.oltToTjMeters) : '',
         c.tjDistanceMeters !== undefined && c.tjDistanceMeters !== null ? Number(c.tjDistanceMeters) : '',

@@ -55,40 +55,53 @@ export const TEMPLATE_29_COLUMNS = [
 
 function normalizeHeader(value: unknown): string {
   return String(value ?? '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .trim()
     .toLowerCase()
-    .replace(/[\s/_-]+/g, '');
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+function indexToExcelColLetter(index: number): string {
+  let n = index + 1;
+  let label = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    label = String.fromCharCode(65 + rem) + label;
+    n = Math.floor((n - 1) / 26);
+  }
+  return label || '?';
 }
 
 const HEADER_ALIASES: Record<string, string[]> = {
-  custId: ['custid', 'customerid', 'id', 'internetid', 'userid'],
+  custId: ['custid', 'customerid', 'internetid', 'cid', 'id', 'userid'],
   pppoeUsername: [
     'username',
     'usernamepppoe',
-    'pppoe',
-    'pppoeid',
     'pppoeusername',
+    'pppoeid',
+    'pppoe',
     'pppoeuser',
     'pppoename',
-    'mikrotikuser',
     'mikrotikusername',
-    'radiususer',
+    'mikrotikuser',
     'radiususername',
-    'accountname',
-    'login',
+    'radiususer',
+    'userid',
     'loginid',
+    'login',
+    'accountname',
     'user',
   ],
   name: ['name', 'customername', 'fullname', 'clientname'],
-  mobile: ['mobile', 'phone', 'mobileno', 'phonenumber', 'contact'],
+  mobile: ['mobile', 'mobileno', 'phone', 'phonenumber', 'contact'],
   packageName: ['package', 'packagename', 'plan', 'speed'],
-  netBill: ['netbill', 'monthlybill', 'bill', 'packagebill', 'mrc'],
-  balance: ['balance', 'due', 'currentbalance', 'balanc'],
+  netBill: ['netbill', 'monthlybill', 'packagebill', 'bill', 'mrc'],
+  balance: ['balance', 'currentbalance', 'due', 'balanc'],
   expDate: ['expdate', 'expirydate', 'expiredate', 'expiry', 'validtill'],
   status: ['status', 'state'],
   area: ['area', 'zone', 'location'],
   tjNumber: ['tj', 'tjno', 'tjnumber', 'tjbox', 'tjboxno', 'tjtag'],
-  onuMac: ['onumac', 'mac', 'macaddress', 'onusn', 'callerid'],
+  onuMac: ['onumac', 'macaddress', 'mac', 'onusn', 'callerid'],
   lastLogout: ['lastlogout', 'lastlog', 'lastseen', 'lastoffline', 'lastdisconnect'],
   paymentDate: [
     'paymentdate',
@@ -106,18 +119,70 @@ const HEADER_ALIASES: Record<string, string[]> = {
   billCycle: ['billcycle', 'cycle', 'validity', 'validitydays'],
 };
 
-
-
 function findHeaderColumnIndexes(headerRow: unknown[]): Record<string, number> {
   const normalized = headerRow.map(normalizeHeader);
   const map: Record<string, number> = {};
+  const usedCols = new Set<number>();
 
+  // Priority-ordered alias matching: earlier aliases win over generic fallbacks (e.g. 'custid' before 'id'),
+  // and each column index is assigned to at most one field.
   for (const [field, aliases] of Object.entries(HEADER_ALIASES)) {
-    const idx = normalized.findIndex((cell) => aliases.includes(cell));
-    if (idx !== -1) {
-      map[field] = idx;
+    let matchedIdx = -1;
+    for (const alias of aliases) {
+      const idx = normalized.findIndex((cell, i) => !usedCols.has(i) && cell === alias);
+      if (idx !== -1) {
+        matchedIdx = idx;
+        break;
+      }
+    }
+    if (matchedIdx !== -1) {
+      map[field] = matchedIdx;
+      usedCols.add(matchedIdx);
     }
   }
+
+  // Substring fallback for PPPoE Username column (handles e.g. "User Name (PPPoE)", "Client Username", "PPPoE Login")
+  if (!('pppoeUsername' in map)) {
+    const subIdx = normalized.findIndex(
+      (cell, i) =>
+        !usedCols.has(i) &&
+        cell.length > 0 &&
+        (cell.includes('username') ||
+          cell.includes('pppoe') ||
+          cell.includes('mikrotikuser') ||
+          cell.includes('radiususer') ||
+          cell.includes('loginid'))
+    );
+    if (subIdx !== -1) {
+      map.pppoeUsername = subIdx;
+      usedCols.add(subIdx);
+    }
+  }
+
+  // Positional fallback for the standard SpeedNet 29-column sheet:
+  // Col A (0) = SN, Col B (1) = Cust ID, Col C (2) = Username (PPPoE ID), Col D (3) = Name
+  if (
+    !('pppoeUsername' in map) &&
+    headerRow.length > 2 &&
+    !usedCols.has(2) &&
+    (map.custId === 1 || map.name === 3)
+  ) {
+    const colCHeader = normalized[2] || '';
+    const isObviouslyNotUsername =
+      colCHeader === 'sn' ||
+      colCHeader === 'sl' ||
+      colCHeader === 'serial' ||
+      colCHeader.includes('mobile') ||
+      colCHeader.includes('phone') ||
+      colCHeader.includes('bill') ||
+      colCHeader.includes('balance') ||
+      colCHeader.includes('date');
+    if (!isObviouslyNotUsername) {
+      map.pppoeUsername = 2;
+      usedCols.add(2);
+    }
+  }
+
   return map;
 }
 
@@ -151,6 +216,7 @@ export interface ParsedSpreadsheetResult {
   totalDataRows: number;
   rows: UploadPreviewRow[];
   detectedColumns: string[];
+  pppoeColumnInfo?: { colLetter: string; headerName: string } | null;
   error?: string;
 }
 
@@ -174,24 +240,22 @@ export function parseSpreadsheetMatrix(
   }
 
   // Per user specification: Row 1 (index 0) is always blank and headers start at Row 2 (index 1).
-  // Prioritize Row 2 (index 1) whenever it scores as a valid header row; fall back to Row 1 (index 0) or Row 3 (index 2).
-  let headerIdx = 1;
-  const row2Score = matrix.length > 1 ? scoreHeaderRow(matrix[1]) : 0;
-  const row1Score = scoreHeaderRow(matrix[0]);
-  const row3Score = matrix.length > 2 ? scoreHeaderRow(matrix[2]) : 0;
-
-  if (row2Score >= 6) {
-    headerIdx = 1;
-  } else if (row1Score >= 6) {
-    headerIdx = 0;
-  } else if (row3Score >= 6) {
-    headerIdx = 2;
-  } else {
+  // Prioritize Row 2 (index 1) whenever it scores as a valid header row; fall back to Row 1 (index 0) or Rows 3-5.
+  let headerIdx = -1;
+  const candidateRows = [1, 0, 2, 3, 4].filter((idx) => idx < matrix.length);
+  for (const idx of candidateRows) {
+    if (scoreHeaderRow(matrix[idx]) >= 6) {
+      headerIdx = idx;
+      break;
+    }
+  }
+  if (headerIdx === -1) {
     return {
       headerRowIndex: 2,
       totalDataRows: 0,
       rows: [],
       detectedColumns: [],
+      pppoeColumnInfo: null,
       error:
         'Could not locate required headers (Cust ID, Name, Mobile, Package, Net Bill, Balance, Exp Date) on Row 2.',
     };
@@ -420,11 +484,20 @@ export function parseSpreadsheetMatrix(
     }
   }
 
+  const pppoeColumnInfo =
+    'pppoeUsername' in colMap
+      ? {
+          colLetter: indexToExcelColLetter(colMap.pppoeUsername),
+          headerName: String(headerRow[colMap.pppoeUsername] ?? '').trim() || `Col ${indexToExcelColLetter(colMap.pppoeUsername)}`,
+        }
+      : null;
+
   return {
     headerRowIndex: headerIdx + 1,
     totalDataRows: parsedRows.length,
     rows: parsedRows,
     detectedColumns,
+    pppoeColumnInfo,
   };
 }
 

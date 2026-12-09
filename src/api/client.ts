@@ -499,6 +499,9 @@ export const api = {
       unchanged: number;
       skipped: number;
       paymentsDetected?: number;
+      sheetsSaved?: boolean;
+      sheetsWarning?: string;
+      appsScriptSchemaVersion?: string | null;
       customers: Customer[];
     }>('/api/upload-sync', {
       method: 'POST',

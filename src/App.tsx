@@ -421,6 +421,8 @@ export default function App() {
         unchanged: res.unchanged ?? 0,
         skipped: res.skipped,
         paymentsDetected,
+        sheetsSaved: res.sheetsSaved,
+        sheetsWarning: res.sheetsWarning,
       };
     },
     [showToast]

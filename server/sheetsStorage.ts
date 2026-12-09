@@ -416,6 +416,7 @@ async function postAppsScriptJson<T>(
 export interface SheetsFetchResult {
   ok: boolean;
   empty?: boolean;
+  schemaVersion?: string;
   database?: PortalDatabase;
   error?: string;
 }
@@ -433,6 +434,7 @@ export async function fetchDatabaseFromSheets(overrideUrl?: string): Promise<She
     const res = await postAppsScriptJson<{
       ok?: boolean;
       empty?: boolean;
+      schemaVersion?: string;
       database?: PortalDatabase;
       error?: string;
     }>(
@@ -456,6 +458,7 @@ export async function fetchDatabaseFromSheets(overrideUrl?: string): Promise<She
     return {
       ok: true,
       empty: Boolean(data.empty),
+      schemaVersion: typeof data.schemaVersion === 'string' ? data.schemaVersion : undefined,
       database: data.database ? normalizeDatabaseDates(data.database) : undefined,
     };
   } catch (err) {
@@ -472,7 +475,7 @@ export async function fetchDatabaseFromSheets(overrideUrl?: string): Promise<She
 export async function pushDatabaseToSheets(
   database: PortalDatabase,
   overrideUrl?: string
-): Promise<{ ok: boolean; syncedAt?: string; error?: string }> {
+): Promise<{ ok: boolean; syncedAt?: string; schemaVersion?: string; error?: string }> {
   const url = getConfiguredAppsScriptUrl(overrideUrl);
   if (!url) {
     return { ok: false, error: 'Google Apps Script URL is not configured.' };
@@ -485,6 +488,7 @@ export async function pushDatabaseToSheets(
     const res = await postAppsScriptJson<{
       ok?: boolean;
       syncedAt?: string;
+      schemaVersion?: string;
       error?: string;
     }>(
       url,
@@ -504,7 +508,11 @@ export async function pushDatabaseToSheets(
     if (!data?.ok) {
       return { ok: false, error: data?.error || 'Google Sheets API rejected write request.' };
     }
-    return { ok: true, syncedAt: data.syncedAt };
+    return {
+      ok: true,
+      syncedAt: data.syncedAt,
+      schemaVersion: typeof data.schemaVersion === 'string' ? data.schemaVersion : undefined,
+    };
   } catch (err) {
     return {
       ok: false,

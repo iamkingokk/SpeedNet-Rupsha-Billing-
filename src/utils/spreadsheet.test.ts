@@ -364,3 +364,37 @@ test('re-uploading Excel with Username column backfills pppoeUsername on existin
   assert.equal(dbCopy[0].tjNumber, 'TJ-01');
   assert.equal(dbCopy[0].netBill, 500);
 });
+
+test('Column C maps cleanly to pppoeUsername even with punctuated, User ID, or blank Col C headers', () => {
+  // Case 1: Col B = Cust ID, Col C = User ID (previously conflicted with custId aliases)
+  const matrixUserId: unknown[][] = [
+    ['', '', '', '', '', '', '', ''],
+    ['SN', 'Cust ID', 'User ID', 'Name', 'Package', 'Balance', 'Exp Date', 'Mobile', 'Net Bill'],
+    ['1', '15003', 'tarik15003@sp', 'Tarik Molla', '30Mbps', '0', '2026-12-25', '01571400801', '400'],
+  ];
+  const res1 = parseSpreadsheetMatrix(matrixUserId, [], '2026-12-10');
+  assert.equal(res1.error, undefined);
+  assert.equal(res1.pppoeColumnInfo?.colLetter, 'C');
+  assert.equal(res1.rows[0].custId, '15003');
+  assert.equal(res1.rows[0].pppoeUsername, 'tarik15003@sp');
+
+  // Case 2: Col C has punctuated header "User.Name (PPPoE):"
+  const matrixPunct: unknown[][] = [
+    ['SN', 'Cust ID', 'User.Name (PPPoE):', 'Name', 'Package', 'Balance', 'Exp Date', 'Mobile', 'Net Bill'],
+    ['1', '15004', 'rohim15004@sp', 'Rohim', '30Mbps', '0', '2026-12-25', '01911266585', '400'],
+  ];
+  const res2 = parseSpreadsheetMatrix(matrixPunct, [], '2026-12-10');
+  assert.equal(res2.error, undefined);
+  assert.equal(res2.pppoeColumnInfo?.colLetter, 'C');
+  assert.equal(res2.rows[0].pppoeUsername, 'rohim15004@sp');
+
+  // Case 3: Col C header is blank or unrecognized between Col B (Cust ID) and Col D (Name)
+  const matrixBlankC: unknown[][] = [
+    ['SN', 'Cust ID', '', 'Name', 'Package', 'Balance', 'Exp Date', 'Mobile', 'Net Bill'],
+    ['1', '15005', 'helal15005@sp', 'Helal', '50Mbps', '0', '2026-12-25', '01964956817', '525'],
+  ];
+  const res3 = parseSpreadsheetMatrix(matrixBlankC, [], '2026-12-10');
+  assert.equal(res3.error, undefined);
+  assert.equal(res3.pppoeColumnInfo?.colLetter, 'C');
+  assert.equal(res3.rows[0].pppoeUsername, 'helal15005@sp');
+});
