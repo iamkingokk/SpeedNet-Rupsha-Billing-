@@ -274,6 +274,7 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
     mikrotikSessions: Array.isArray(database.mikrotikSessions) ? database.mikrotikSessions : [],
     pushSubscriptions,
     broadcastNotifications,
+    ...(database.autoPushConfig ? { autoPushConfig: database.autoPushConfig } : {}),
   };
 
   return {
@@ -314,6 +315,7 @@ export function buildSanitizedPortableDatabase(
       : {}),
     ...(includePushRuntime ? { pushSubscriptions: normalized.pushSubscriptions || [] } : {}),
     broadcastNotifications: normalized.broadcastNotifications || [],
+    ...(normalized.autoPushConfig ? { autoPushConfig: normalized.autoPushConfig } : {}),
   };
 }
 

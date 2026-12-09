@@ -1,4 +1,5 @@
 import type {
+  AutoPushConfig,
   Customer,
   EmployeeRole,
   MikrotikSession,
@@ -61,6 +62,7 @@ export interface PortalDatabase {
   pushVapidKeys?: StoredVapidKeys;
   pushSubscriptions?: StoredPushSubscription[];
   broadcastNotifications?: StoredBroadcastNotification[];
+  autoPushConfig?: AutoPushConfig;
 }
 
 export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, SectionPermissions> = {

@@ -289,6 +289,15 @@ export interface PushDevicePublic {
   lastUsedAt: string;
 }
 
+export interface AutoPushConfig {
+  enabled: boolean;
+  notifyConnectionDown: boolean;
+  notifyConnectionOnline: boolean;
+  notifyHighDb: boolean;
+  includeWeakDb: boolean;
+  highLossThresholdDbm: number;
+}
+
 export interface AdminBroadcastRecord {
   id: string;
   title: string;

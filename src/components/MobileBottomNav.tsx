@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   BadgeCheck,
+  BellRing,
   LayoutDashboard,
   Menu,
 } from 'lucide-react';
@@ -10,7 +11,9 @@ interface MobileBottomNavProps {
   activeSection: NavSection;
   employee: EmployeePublic;
   alertCount: number;
+  notifBadgeCount?: number;
   onSelectSection: (section: NavSection) => void;
+  onOpenAlerts: () => void;
   onOpenDrawer: () => void;
 }
 
@@ -18,7 +21,9 @@ export function MobileBottomNav({
   activeSection,
   employee,
   alertCount,
+  notifBadgeCount = 0,
   onSelectSection,
+  onOpenAlerts,
   onOpenDrawer,
 }: MobileBottomNavProps) {
   const isDrawerSection =
@@ -39,7 +44,7 @@ export function MobileBottomNav({
         aria-label="Mobile app navigation"
         className="glass-bottom-nav pointer-events-auto rounded-2xl px-1.5 py-1.5 max-w-md mx-auto"
       >
-        <div className="grid grid-cols-4 items-center">
+        <div className="grid grid-cols-5 items-center">
           {employee.permissions.dashboard ? (
             <button
               type="button"
@@ -100,6 +105,25 @@ export function MobileBottomNav({
           ) : (
             <div />
           )}
+
+          <button
+            type="button"
+            onClick={onOpenAlerts}
+            aria-label="Open Alerts and Push Notifications"
+            className="relative flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl text-indigo-700 dark:text-indigo-300 font-semibold transition-all active:scale-95 touch-manipulation"
+          >
+            <div className="relative">
+              <BellRing className="h-5 w-5" />
+              {notifBadgeCount > 0 && (
+                <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-indigo-600 text-white font-mono-num text-[9px] font-bold flex items-center justify-center shadow-xs">
+                  {notifBadgeCount > 99 ? '99+' : notifBadgeCount}
+                </span>
+              )}
+            </div>
+            <span className="text-[10px] leading-tight">
+              {employee.role === 'Admin' ? 'Push' : 'Alerts'}
+            </span>
+          </button>
 
           <button
             type="button"

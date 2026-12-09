@@ -23,6 +23,7 @@ import { NAV_ITEMS, Sidebar } from './components/Sidebar';
 import { WhatsAppModal, type WhatsAppModalPayload } from './components/WhatsAppModal';
 import type {
   AdminBroadcastRecord,
+  AutoPushConfig,
   Customer,
   EmployeePublic,
   ExpiryCategory,
@@ -119,6 +120,15 @@ export default function App() {
   const [registeredDevicesCount, setRegisteredDevicesCount] = useState(0);
   const [pushVapidKey, setPushVapidKey] = useState<string | null>(null);
   const [pushDeviceRegistered, setPushDeviceRegistered] = useState(false);
+  const [notifDrawerOpen, setNotifDrawerOpen] = useState(false);
+  const [autoPushConfig, setAutoPushConfig] = useState<AutoPushConfig>({
+    enabled: true,
+    notifyConnectionDown: true,
+    notifyConnectionOnline: true,
+    notifyHighDb: true,
+    includeWeakDb: false,
+    highLossThresholdDbm: -28,
+  });
 
   const seenBroadcastIdsRef = useRef<Set<string>>(
     (() => {
@@ -723,6 +733,9 @@ export default function App() {
         setPushDevices(cfg.devices);
         setRegisteredDevicesCount(cfg.registeredDevicesCount);
         setPushDeviceRegistered(cfg.isCurrentEmployeeRegistered);
+        if (cfg.autoPushConfig) {
+          setAutoPushConfig(cfg.autoPushConfig);
+        }
         ingestIncomingBroadcasts(cfg.broadcasts || [], false);
 
         // Automatically bind this saved phone/PC to Web Push whenever notification permission is already granted
@@ -970,6 +983,12 @@ export default function App() {
               employees={employees}
               prefs={notifPrefs}
               onUpdatePrefs={handleUpdateNotifPrefs}
+              autoPushConfig={autoPushConfig}
+              onUpdateAutoPushConfig={async (patch) => {
+                const res = await api.updateAutoPushConfig(patch);
+                setAutoPushConfig(res.autoPushConfig);
+                showToast('অটো Push সেটিংস সেভ হয়েছে।');
+              }}
               events={notifEvents}
               unreadCount={unreadNotifIds.length}
               onMarkAllRead={() => setUnreadNotifIds([])}
@@ -1023,6 +1042,8 @@ export default function App() {
                   ? () => selectSection('oltDashboard')
                   : undefined
               }
+              externalOpen={notifDrawerOpen}
+              onExternalOpenChange={setNotifDrawerOpen}
             />
           }
           onToggleTheme={() => setDarkMode((d) => !d)}
@@ -1283,7 +1304,9 @@ export default function App() {
         activeSection={activeSection}
         employee={employee}
         alertCount={alertCount}
+        notifBadgeCount={unreadNotifIds.length}
         onSelectSection={selectSection}
+        onOpenAlerts={() => setNotifDrawerOpen(true)}
         onOpenDrawer={() => setMobileNavOpen(true)}
       />
 

@@ -78,6 +78,7 @@ import {
 } from './webPush.js';
 import type {
   AdminBroadcastRecord,
+  AutoPushConfig,
   Customer,
   EmployeePublic,
   EmployeeRole,
@@ -599,6 +600,7 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
         Array.isArray(remote.broadcastNotifications) && remote.broadcastNotifications.length > 0
           ? remote.broadcastNotifications
           : db.broadcastNotifications || [],
+      autoPushConfig: remote.autoPushConfig || db.autoPushConfig,
     };
     const { database: cleanMerged, report } = sanitizeAndNormalizeDatabase(mergedDb);
     db = cleanMerged;
@@ -812,8 +814,158 @@ const VALID_ROLES: EmployeeRole[] = ['Admin', 'Accounts', 'Collector', 'Support'
 
 let discordScheduleInFlight = false;
 let networkSyncInFlight = false;
+const DEFAULT_AUTO_PUSH_CONFIG: AutoPushConfig = {
+  enabled: true,
+  notifyConnectionDown: true,
+  notifyConnectionOnline: true,
+  notifyHighDb: true,
+  includeWeakDb: false,
+  highLossThresholdDbm: -28,
+};
+
+function getResolvedAutoPushConfig(): AutoPushConfig {
+  const saved = db.autoPushConfig;
+  if (!saved) return { ...DEFAULT_AUTO_PUSH_CONFIG };
+  return {
+    enabled: typeof saved.enabled === 'boolean' ? saved.enabled : DEFAULT_AUTO_PUSH_CONFIG.enabled,
+    notifyConnectionDown:
+      typeof saved.notifyConnectionDown === 'boolean'
+        ? saved.notifyConnectionDown
+        : DEFAULT_AUTO_PUSH_CONFIG.notifyConnectionDown,
+    notifyConnectionOnline:
+      typeof saved.notifyConnectionOnline === 'boolean'
+        ? saved.notifyConnectionOnline
+        : DEFAULT_AUTO_PUSH_CONFIG.notifyConnectionOnline,
+    notifyHighDb:
+      typeof saved.notifyHighDb === 'boolean'
+        ? saved.notifyHighDb
+        : DEFAULT_AUTO_PUSH_CONFIG.notifyHighDb,
+    includeWeakDb:
+      typeof saved.includeWeakDb === 'boolean'
+        ? saved.includeWeakDb
+        : DEFAULT_AUTO_PUSH_CONFIG.includeWeakDb,
+    highLossThresholdDbm:
+      typeof saved.highLossThresholdDbm === 'number' &&
+      saved.highLossThresholdDbm <= -20 &&
+      saved.highLossThresholdDbm >= -35
+        ? saved.highLossThresholdDbm
+        : DEFAULT_AUTO_PUSH_CONFIG.highLossThresholdDbm,
+  };
+}
+
 let lastScheduledNetworkSyncAt = 0;
 let recentNetworkEvents: NetworkNotificationEvent[] = [];
+
+async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEvent[]): Promise<void> {
+  const autoCfg = getResolvedAutoPushConfig();
+  if (!autoCfg.enabled) return;
+
+  const eligible = freshEvents.filter((ev) => {
+    if (ev.type === 'connection_down') return autoCfg.notifyConnectionDown;
+    if (ev.type === 'connection_online') return autoCfg.notifyConnectionOnline;
+    if (ev.type === 'db_high') {
+      if (!autoCfg.notifyHighDb) return false;
+      if (ev.severity === 'warning' && !autoCfg.includeWeakDb) return false;
+      return true;
+    }
+    return false;
+  });
+  if (eligible.length === 0) return;
+
+  const subs = Array.isArray(db.pushSubscriptions) ? db.pushSubscriptions : [];
+  const { keys: vapid, created } = resolveVapidKeys(db.pushVapidKeys);
+  if (created || !db.pushVapidKeys) {
+    db.pushVapidKeys = vapid;
+  }
+
+  const nowIso = new Date().toISOString();
+  const pushesToSend: Array<{
+    id: string;
+    title: string;
+    body: string;
+    priority: BroadcastPriority;
+    severity: 'critical' | 'warning' | 'success';
+  }> = [];
+
+  if (eligible.length >= 5) {
+    const downCount = eligible.filter((e) => e.type === 'connection_down').length;
+    const dbCount = eligible.filter((e) => e.type === 'db_high').length;
+    const onlineCount = eligible.filter((e) => e.type === 'connection_online').length;
+    const parts = [
+      downCount > 0 ? `${downCount} Down` : null,
+      dbCount > 0 ? `${dbCount} High dB` : null,
+      onlineCount > 0 ? `${onlineCount} Online` : null,
+    ].filter(Boolean);
+    const sampleNames = eligible
+      .slice(0, 4)
+      .map((e) => e.customerName)
+      .join(', ');
+    pushesToSend.push({
+      id: `auto-batch-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
+      title: `🚨 ${eligible.length} Network Alerts (${parts.join(' · ')})`,
+      body: `${sampleNames}${eligible.length > 4 ? ` +${eligible.length - 4} more` : ''} — OLT Dashboard চেক করুন।`,
+      priority: downCount > 0 || dbCount > 0 ? 'urgent' : 'info',
+      severity: downCount > 0 || dbCount > 0 ? 'critical' : 'success',
+    });
+  } else {
+    for (const ev of eligible) {
+      pushesToSend.push({
+        id: `auto-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
+        title: ev.title,
+        body: ev.body,
+        priority: ev.severity === 'critical' ? 'urgent' : ev.severity === 'warning' ? 'warning' : 'info',
+        severity: ev.severity,
+      });
+    }
+  }
+
+  const expiredIds = new Set<string>();
+  const newRecords: StoredBroadcastNotification[] = [];
+
+  for (const item of pushesToSend) {
+    const payload: WebPushPayload = {
+      title: item.title,
+      body: item.body,
+      tag: `broadcast-${item.id}`,
+      severity: item.severity,
+      priority: item.priority,
+      url: '/#oltDashboard',
+      broadcastId: item.id,
+      sentByName: 'Auto Network Alert',
+      timestamp: nowIso,
+    };
+
+    const stats =
+      subs.length > 0
+        ? await broadcastWebPush(subs, payload, vapid)
+        : { targeted: 0, pushDelivered: 0, pushFailed: 0, expiredIds: [] };
+    for (const eid of stats.expiredIds) expiredIds.add(eid);
+
+    newRecords.push({
+      id: item.id,
+      title: item.title,
+      body: item.body,
+      priority: item.priority,
+      targetMode: 'all',
+      sentById: 'system-auto',
+      sentByName: 'Auto Network Alert',
+      createdAt: nowIso,
+      delivery: {
+        targeted: stats.targeted,
+        pushDelivered: stats.pushDelivered,
+        pushFailed: stats.pushFailed,
+        prunedExpired: stats.expiredIds.length,
+      },
+    });
+  }
+
+  if (expiredIds.size > 0) {
+    db.pushSubscriptions = subs.filter((s) => !expiredIds.has(s.id));
+  }
+  const prevBroadcasts = Array.isArray(db.broadcastNotifications) ? db.broadcastNotifications : [];
+  db.broadcastNotifications = [...newRecords, ...prevBroadcasts].slice(0, 60);
+  await persistDatabase(db).catch(() => {});
+}
 
 function recordServerNetworkTransitions(params: {
   prevOnus?: typeof db.oltOnus;
@@ -821,6 +973,7 @@ function recordServerNetworkTransitions(params: {
   prevSessions?: typeof db.mikrotikSessions;
   nextSessions?: typeof db.mikrotikSessions;
 }): void {
+  const autoCfg = getResolvedAutoPushConfig();
   const detected = detectNetworkTransitionEvents({
     prevOnus: params.prevOnus || [],
     nextOnus: params.nextOnus || [],
@@ -833,7 +986,7 @@ function recordServerNetworkTransitions(params: {
       notifyConnectionOnline: true,
       notifyHighDb: true,
       includeWeakDb: true,
-      highLossThresholdDbm: -28,
+      highLossThresholdDbm: autoCfg.highLossThresholdDbm,
       soundEnabled: true,
     },
   });
@@ -842,6 +995,11 @@ function recordServerNetworkTransitions(params: {
   const fresh = detected.filter((e) => !existingIds.has(e.id));
   if (fresh.length === 0) return;
   recentNetworkEvents = [...fresh, ...recentNetworkEvents].slice(0, 100);
+
+  // Automatically trigger Web Push to ALL registered employee phones & PCs
+  void dispatchAutoNetworkPushEvents(fresh).catch((err) => {
+    console.warn('[Auto Network Push] Warning:', err instanceof Error ? err.message : String(err));
+  });
 }
 
 export async function runScheduledNetworkSync(force = false): Promise<{
@@ -4052,7 +4210,46 @@ export function createApiApp(): express.Express {
         ownDevicesCount: ownSubs.length,
         devices: (emp.role === 'Admin' ? subs : ownSubs).map(toPublicPushDevice),
         broadcasts: getVisibleBroadcastsForEmployee(emp),
+        autoPushConfig: getResolvedAutoPushConfig(),
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/notifications/auto-push-config', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const emp = req.employee!;
+      if (emp.role !== 'Admin') {
+        res.status(403).json({ error: 'Only Admin can update auto-push alert settings.' });
+        return;
+      }
+      const cur = getResolvedAutoPushConfig();
+      const body = req.body || {};
+      const nextCfg: AutoPushConfig = {
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : cur.enabled,
+        notifyConnectionDown:
+          typeof body.notifyConnectionDown === 'boolean'
+            ? body.notifyConnectionDown
+            : cur.notifyConnectionDown,
+        notifyConnectionOnline:
+          typeof body.notifyConnectionOnline === 'boolean'
+            ? body.notifyConnectionOnline
+            : cur.notifyConnectionOnline,
+        notifyHighDb:
+          typeof body.notifyHighDb === 'boolean' ? body.notifyHighDb : cur.notifyHighDb,
+        includeWeakDb:
+          typeof body.includeWeakDb === 'boolean' ? body.includeWeakDb : cur.includeWeakDb,
+        highLossThresholdDbm:
+          typeof body.highLossThresholdDbm === 'number' &&
+          body.highLossThresholdDbm <= -20 &&
+          body.highLossThresholdDbm >= -35
+            ? body.highLossThresholdDbm
+            : cur.highLossThresholdDbm,
+      };
+      db.autoPushConfig = nextCfg;
+      await persistDatabase(db);
+      res.json({ ok: true, autoPushConfig: nextCfg });
     } catch (err) {
       next(err);
     }

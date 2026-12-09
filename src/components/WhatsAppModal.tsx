@@ -174,14 +174,14 @@ export function WhatsAppModal({ payload, onClose }: WhatsAppModalProps) {
       role="dialog"
       aria-modal="true"
       aria-labelledby="whatsapp-modal-title"
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/55 backdrop-blur-sm p-4"
+      className="fixed inset-0 z-[80] flex items-end sm:items-center justify-center bg-slate-950/55 backdrop-blur-sm p-2 sm:p-4"
       onClick={onClose}
     >
       <div
-        className="glass-panel w-full max-w-xl rounded-2xl overflow-hidden shadow-2xl"
+        className="glass-panel w-full max-w-xl max-h-[90dvh] rounded-2xl overflow-hidden shadow-2xl flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between gap-4 px-5 py-4 border-b border-slate-200/80 dark:border-slate-700/70">
+        <div className="flex items-center justify-between gap-4 px-4 sm:px-5 py-3.5 sm:py-4 border-b border-slate-200/80 dark:border-slate-700/70 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
               <MessageCircle className="h-5 w-5" />
@@ -210,7 +210,7 @@ export function WhatsAppModal({ payload, onClose }: WhatsAppModalProps) {
           </button>
         </div>
 
-        <div className="p-5 space-y-4">
+        <div className="p-4 sm:p-5 pb-[max(1rem,env(safe-area-inset-bottom))] space-y-4 overflow-y-auto overscroll-contain flex-1 min-h-0">
           <div className="rounded-xl bg-slate-900/[0.04] dark:bg-slate-950/60 border border-slate-200/80 dark:border-slate-800 p-4 max-h-72 overflow-y-auto">
             <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-slate-800 dark:text-slate-100 select-all">
               {payload.message}

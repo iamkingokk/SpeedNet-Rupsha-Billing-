@@ -1,5 +1,6 @@
 import type {
   AdminBroadcastRecord,
+  AutoPushConfig,
   BroadcastPriority,
   BroadcastTargetMode,
   Customer,
@@ -709,7 +710,14 @@ export const api = {
       ownDevicesCount: number;
       devices: PushDevicePublic[];
       broadcasts: AdminBroadcastRecord[];
+      autoPushConfig: AutoPushConfig;
     }>('/api/notifications/push-config'),
+
+  updateAutoPushConfig: (payload: Partial<AutoPushConfig>) =>
+    apiFetch<{ ok: boolean; autoPushConfig: AutoPushConfig }>('/api/notifications/auto-push-config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
 
   subscribePushDevice: (payload: {
     endpoint: string;

@@ -408,6 +408,7 @@ function readAllData() {
   var metaVapidKeys = undefined;
   var metaPushSubs = [];
   var metaBroadcasts = [];
+  var metaAutoPushConfig = undefined;
   if (metaSheet.getLastRow() > 1) {
     var mRows = metaSheet.getRange(2, 1, metaSheet.getLastRow() - 1, 2).getValues();
     for (var m = 0; m < mRows.length; m++) {
@@ -441,6 +442,10 @@ function readAllData() {
           var parsedBc = JSON.parse(mVal);
           if (Array.isArray(parsedBc)) metaBroadcasts = parsedBc;
         } catch (err) {}
+      } else if (mKey === 'autoPushConfigJson' && mVal) {
+        try {
+          metaAutoPushConfig = JSON.parse(mVal);
+        } catch (err) {}
       }
     }
   }
@@ -465,6 +470,7 @@ function readAllData() {
       pushVapidKeys: metaVapidKeys,
       pushSubscriptions: metaPushSubs,
       broadcastNotifications: metaBroadcasts,
+      autoPushConfig: metaAutoPushConfig,
     },
   };
 }
@@ -643,6 +649,9 @@ function writeAllData(db) {
     if (subsStr.length <= 45000) metaRows.push(['pushSubscriptionsJson', subsStr]);
     var bcStr = JSON.stringify((db.broadcastNotifications || []).slice(0, 50));
     if (bcStr.length <= 45000) metaRows.push(['broadcastNotificationsJson', bcStr]);
+    if (db.autoPushConfig) {
+      metaRows.push(['autoPushConfigJson', JSON.stringify(db.autoPushConfig)]);
+    }
 
     replaceSheetRows(metaSheet, META_HEADERS, metaRows);
 
