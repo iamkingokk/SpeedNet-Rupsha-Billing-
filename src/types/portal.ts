@@ -4,6 +4,7 @@ export type NavSection =
   | 'accounts'
   | 'paidCustomers'
   | 'customers'
+  | 'pon'
   | 'dataUpload'
   | 'appsScript'
   | 'discord'
@@ -15,10 +16,25 @@ export interface SectionPermissions {
   accounts: boolean;
   paidCustomers: boolean;
   customers: boolean;
+  pon: boolean;
   dataUpload: boolean;
   appsScript: boolean;
   discord: boolean;
   employees: boolean;
+}
+
+export interface PonGroup {
+  id: string;
+  name: string;
+  description?: string;
+  createdAt: string;
+}
+
+export interface PonArea {
+  id: string;
+  ponId: string;
+  name: string;
+  createdAt: string;
 }
 
 export type EmployeeRole = 'Admin' | 'Accounts' | 'Collector' | 'Support' | 'Custom';
@@ -47,7 +63,9 @@ export interface Customer {
   /** ISO YYYY-MM-DD expiry date */
   expDate: string;
   status: CustomerStatus;
+  ponId?: string;
   area?: string;
+  tjNumber?: string;
   lastPaymentDate?: string;
   lastInvoiceNo?: string;
   /** ISO YYYY-MM-DD expiry of automatic 30-day "নিউ কানেকশন" tag */
@@ -99,7 +117,9 @@ export interface UploadPreviewRow {
   balance: number;
   expDate: string;
   status: CustomerStatus;
+  ponId?: string;
   area?: string;
+  tjNumber?: string;
   lastPaymentDate?: string;
   paymentDetected?: boolean;
   action: 'new' | 'update' | 'unchanged' | 'invalid';
@@ -111,5 +131,7 @@ export interface PortalDataSnapshot {
   customers: Customer[];
   receipts: PaymentReceipt[];
   employees: EmployeePublic[];
+  pons: PonGroup[];
+  areas: PonArea[];
   referenceDate: string;
 }

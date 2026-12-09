@@ -19,6 +19,7 @@ const SECTION_META: Record<NavSection, { title: string; mobileTitle?: string; su
   accounts: { title: 'Paid Customers', subtitle: 'পেইড গ্রাহক ও ইনভয়েস' },
   paidCustomers: { title: 'Paid Customers', subtitle: 'পেইড গ্রাহক ও ইনভয়েস' },
   customers: { title: 'Customers', subtitle: 'সকল ইন্টারনেট গ্রাহক' },
+  pon: { title: 'PON & Area', mobileTitle: 'PON', subtitle: 'পন ও এরিয়া গ্রুপ ব্যবস্থাপনা' },
   dataUpload: { title: 'Data Upload', subtitle: '২৯ কলাম এক্সেল ও সিএসভি' },
   appsScript: { title: 'Apps Script', subtitle: 'গুগল শিট ডাটাবেজ API' },
   discord: { title: 'Discord Webhook', mobileTitle: 'Discord', subtitle: 'অটো রিমাইন্ডার ও ওয়েবহুক' },

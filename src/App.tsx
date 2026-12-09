@@ -13,6 +13,7 @@ import { LoginPage } from './components/LoginPage';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PaidCustomersView } from './components/PaidCustomersView';
+import { PonView } from './components/PonView';
 import { NAV_ITEMS, Sidebar } from './components/Sidebar';
 import { WhatsAppModal, type WhatsAppModalPayload } from './components/WhatsAppModal';
 import type {
@@ -21,6 +22,8 @@ import type {
   ExpiryCategory,
   NavSection,
   PaymentReceipt,
+  PonArea,
+  PonGroup,
   UploadPreviewRow,
 } from './types/portal';
 import { getDaysUntilExpiry, getLocalISODate } from './utils/billing';
@@ -42,6 +45,8 @@ export default function App() {
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [receipts, setReceipts] = useState<PaymentReceipt[]>([]);
   const [employees, setEmployees] = useState<EmployeePublic[]>([]);
+  const [pons, setPons] = useState<PonGroup[]>([]);
+  const [areas, setAreas] = useState<PonArea[]>([]);
   const [referenceDate, setReferenceDate] = useState<string>(getLocalISODate());
   const [refreshing, setRefreshing] = useState(false);
 
@@ -84,6 +89,8 @@ export default function App() {
         setCustomers(data.customers);
         setReceipts(data.receipts);
         setEmployees(data.employees);
+        setPons(data.pons || []);
+        setAreas(data.areas || []);
         setReferenceDate(data.referenceDate || getLocalISODate());
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to refresh portal data');
@@ -151,6 +158,8 @@ export default function App() {
       setCustomers([]);
       setReceipts([]);
       setEmployees([]);
+      setPons([]);
+      setAreas([]);
       void loadAuthStatus();
     });
     return () => setOnUnauthorized(null);
@@ -167,6 +176,8 @@ export default function App() {
     setCustomers([]);
     setReceipts([]);
     setEmployees([]);
+    setPons([]);
+    setAreas([]);
     try {
       if (window.location.hash) {
         window.history.replaceState(null, '', window.location.pathname + window.location.search);
@@ -265,6 +276,81 @@ export default function App() {
     [showToast]
   );
 
+  // PON & Area handlers
+  const handleCreatePon = useCallback(
+    async (payload: { name: string; description?: string }) => {
+      const res = await api.createPon(payload);
+      setPons((prev) => [...prev, res.pon]);
+      showToast(`PON "${res.pon.name}" created.`);
+    },
+    [showToast]
+  );
+
+  const handleUpdatePon = useCallback(
+    async (id: string, payload: { name: string; description?: string }) => {
+      const res = await api.updatePon(id, payload);
+      setPons((prev) => prev.map((p) => (p.id === res.pon.id ? res.pon : p)));
+      showToast(`PON "${res.pon.name}" updated.`);
+    },
+    [showToast]
+  );
+
+  const handleDeletePon = useCallback(
+    async (id: string) => {
+      const res = await api.deletePon(id);
+      setPons((prev) => prev.filter((p) => p.id !== id));
+      setAreas(res.areas);
+      setCustomers(res.customers);
+      showToast('PON deleted.');
+    },
+    [showToast]
+  );
+
+  const handleCreateArea = useCallback(
+    async (payload: { ponId: string; name: string }) => {
+      const res = await api.createArea(payload);
+      setAreas((prev) => [...prev, res.area]);
+      showToast(`Area "${res.area.name}" created.`);
+    },
+    [showToast]
+  );
+
+  const handleUpdateArea = useCallback(
+    async (id: string, payload: { ponId: string; name: string }) => {
+      const res = await api.updateArea(id, payload);
+      setAreas((prev) => prev.map((a) => (a.id === res.area.id ? res.area : a)));
+      if (res.customers) {
+        setCustomers(res.customers);
+      }
+      showToast(`Area "${res.area.name}" updated.`);
+    },
+    [showToast]
+  );
+
+  const handleDeleteArea = useCallback(
+    async (id: string) => {
+      const res = await api.deleteArea(id);
+      setAreas((prev) => prev.filter((a) => a.id !== id));
+      setCustomers(res.customers);
+      showToast('Area removed.');
+    },
+    [showToast]
+  );
+
+  const handleAssignCustomersToPon = useCallback(
+    async (payload: {
+      customerIds: string[];
+      ponId: string;
+      area?: string;
+      tjNumber?: string;
+    }) => {
+      const res = await api.assignCustomersToPon(payload);
+      setCustomers(res.customers);
+      showToast(`Updated PON/Area/TJ tag for ${res.updatedCount} customer(s).`);
+    },
+    [showToast]
+  );
+
   if (authLoading) {
     return (
       <div className="portal-canvas min-h-screen flex items-center justify-center p-6">
@@ -331,6 +417,8 @@ export default function App() {
                 <DashboardView
                   customers={customers}
                   receipts={receipts}
+                  pons={pons}
+                  areas={areas}
                   referenceDate={referenceDate}
                   onOpenWhatsApp={setWhatsAppPayload}
                   onNavigateDueBucket={(bucket) => {
@@ -346,6 +434,8 @@ export default function App() {
                 <DueAlertView
                   key={dueBucketFilter}
                   customers={customers}
+                  pons={pons}
+                  areas={areas}
                   referenceDate={referenceDate}
                   initialBucket={dueBucketFilter}
                   onOpenWhatsApp={setWhatsAppPayload}
@@ -361,6 +451,8 @@ export default function App() {
                 <PaidCustomersView
                   customers={customers}
                   receipts={receipts}
+                  pons={pons}
+                  areas={areas}
                   referenceDate={referenceDate}
                   onRefresh={() => void loadPortalData(true)}
                   onOpenInvoice={setActiveInvoice}
@@ -371,10 +463,30 @@ export default function App() {
               {activeSection === 'customers' && (
                 <CustomersView
                   customers={customers}
+                  pons={pons}
+                  areas={areas}
                   referenceDate={referenceDate}
                   onCreateCustomer={handleCreateCustomer}
                   onUpdateCustomer={handleUpdateCustomer}
                   onDeleteCustomer={handleDeleteCustomer}
+                  onOpenWhatsApp={setWhatsAppPayload}
+                />
+              )}
+
+              {activeSection === 'pon' && (
+                <PonView
+                  pons={pons}
+                  areas={areas}
+                  customers={customers}
+                  referenceDate={referenceDate}
+                  loading={refreshing}
+                  onCreatePon={handleCreatePon}
+                  onUpdatePon={handleUpdatePon}
+                  onDeletePon={handleDeletePon}
+                  onCreateArea={handleCreateArea}
+                  onUpdateArea={handleUpdateArea}
+                  onDeleteArea={handleDeleteArea}
+                  onAssignCustomers={handleAssignCustomersToPon}
                   onOpenWhatsApp={setWhatsAppPayload}
                 />
               )}

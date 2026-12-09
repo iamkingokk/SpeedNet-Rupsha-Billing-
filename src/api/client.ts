@@ -4,6 +4,8 @@ import type {
   EmployeeRole,
   PaymentMethod,
   PaymentReceipt,
+  PonArea,
+  PonGroup,
   PortalDataSnapshot,
   SectionPermissions,
   UploadPreviewRow,
@@ -276,7 +278,9 @@ export const api = {
     balance: number;
     expDate: string;
     status: string;
+    ponId?: string;
     area?: string;
+    tjNumber?: string;
     lastPaymentDate?: string;
     isNewConnection?: boolean;
   }) =>
@@ -296,7 +300,9 @@ export const api = {
       balance: number;
       expDate: string;
       status: string;
+      ponId?: string;
       area?: string;
+      tjNumber?: string;
       lastPaymentDate?: string;
       isNewConnection?: boolean;
     }
@@ -309,6 +315,55 @@ export const api = {
   deleteCustomer: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/customers/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+    }),
+
+  createPon: (payload: { name: string; description?: string }) =>
+    apiFetch<{ pon: PonGroup }>('/api/pons', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updatePon: (id: string, payload: { name: string; description?: string }) =>
+    apiFetch<{ pon: PonGroup }>(`/api/pons/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  deletePon: (id: string) =>
+    apiFetch<{ ok: boolean; areas: PonArea[]; customers: Customer[] }>(
+      `/api/pons/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+
+  createArea: (payload: { ponId: string; name: string }) =>
+    apiFetch<{ area: PonArea }>('/api/areas', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateArea: (id: string, payload: { ponId: string; name: string }) =>
+    apiFetch<{ area: PonArea; customers?: Customer[] }>(
+      `/api/areas/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  deleteArea: (id: string) =>
+    apiFetch<{ ok: boolean; customers: Customer[] }>(`/api/areas/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  assignCustomersToPon: (payload: {
+    customerIds: string[];
+    ponId: string;
+    area?: string;
+    tjNumber?: string;
+  }) =>
+    apiFetch<{ updatedCount: number; customers: Customer[] }>('/api/pon/assign-customers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   receivePayment: (payload: {

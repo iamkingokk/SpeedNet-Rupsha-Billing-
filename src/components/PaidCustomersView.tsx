@@ -10,7 +10,7 @@ import {
   Users,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import type { Customer, PaymentReceipt } from '../types/portal';
+import type { Customer, PaymentReceipt, PonArea, PonGroup } from '../types/portal';
 import {
   buildPaymentConfirmationMessage,
   calculatePaidMetrics,
@@ -30,11 +30,14 @@ import {
   sortCustomersByExpiryAsc,
   toBengaliDigits,
 } from '../utils/billing';
+import { getCustomerLocationTagParts } from '../utils/pon';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
 interface PaidCustomersViewProps {
   customers: Customer[];
   receipts: PaymentReceipt[];
+  pons?: PonGroup[];
+  areas?: PonArea[];
   referenceDate: string;
   onRefresh: () => void;
   onOpenInvoice: (receipt: PaymentReceipt) => void;
@@ -46,6 +49,8 @@ type PaidViewTab = 'paid' | 'runningMonth' | 'history';
 export function PaidCustomersView({
   customers,
   receipts,
+  pons = [],
+  areas = [],
   referenceDate,
   onRefresh,
   onOpenInvoice,
@@ -99,15 +104,20 @@ export function PaidCustomersView({
       .filter((c) => {
         if (!q) return true;
         const inv = c.lastInvoiceNo || `SPNET-${c.custId}`;
+        const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
         return (
           c.custId.toLowerCase().includes(q) ||
           c.name.toLowerCase().includes(q) ||
           c.mobile.toLowerCase().includes(q) ||
-          inv.toLowerCase().includes(q)
+          inv.toLowerCase().includes(q) ||
+          (ponName || '').toLowerCase().includes(q) ||
+          (areaName || '').toLowerCase().includes(q) ||
+          (c.tjNumber || '').toLowerCase().includes(q) ||
+          (tjLabel || '').toLowerCase().includes(q)
         );
       });
     return sortCustomersByExpiryAsc(matched);
-  }, [customers, referenceDate, search]);
+  }, [areas, customers, pons, referenceDate, search]);
 
   const runningMonthCustomers = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -116,15 +126,20 @@ export function PaidCustomersView({
       .filter((c) => {
         if (!q) return true;
         const inv = c.lastInvoiceNo || `SPNET-${c.custId}`;
+        const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
         return (
           c.custId.toLowerCase().includes(q) ||
           c.name.toLowerCase().includes(q) ||
           c.mobile.toLowerCase().includes(q) ||
-          inv.toLowerCase().includes(q)
+          inv.toLowerCase().includes(q) ||
+          (ponName || '').toLowerCase().includes(q) ||
+          (areaName || '').toLowerCase().includes(q) ||
+          (c.tjNumber || '').toLowerCase().includes(q) ||
+          (tjLabel || '').toLowerCase().includes(q)
         );
       });
     return sortCustomersByExpiryAsc(matched);
-  }, [customers, runningMonthBreakdown.paidCustKeys, search]);
+  }, [areas, customers, pons, runningMonthBreakdown.paidCustKeys, search]);
 
   const filteredReceipts = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -445,6 +460,7 @@ export function PaidCustomersView({
                 const rowAmount = getRowPaidAmount(c, isRunningTab);
                 const paymentAgo = getCustomerPaymentAgoLabel(c, referenceDate, receipts);
                 const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
+                const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
                 return (
                   <div key={c.id} className="p-4 space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
@@ -465,6 +481,23 @@ export function PaidCustomersView({
                         <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 truncate">
                           ID: {c.custId} · {c.mobile} · {c.packageName}
                         </p>
+                        {(ponName || areaName || tjLabel) && (
+                          <p className="text-[11px] text-slate-600 dark:text-slate-400 truncate mt-0.5">
+                            {ponName && (
+                              <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                {ponName}
+                              </span>
+                            )}
+                            {ponName && areaName ? ' · ' : ''}
+                            {areaName}
+                            {(ponName || areaName) && tjLabel ? ' · ' : ''}
+                            {tjLabel && (
+                              <span className="font-mono-num font-bold text-sky-700 dark:text-sky-400">
+                                {tjLabel}
+                              </span>
+                            )}
+                          </p>
+                        )}
                       </div>
                       <p className="font-mono-num text-sm font-extrabold text-emerald-700 dark:text-emerald-400 shrink-0 whitespace-nowrap">
                         {formatTaka(rowAmount)}/-
@@ -616,6 +649,11 @@ export function PaidCustomersView({
                     const invNo = rowReceipt.invoiceNo;
                     const rowAmount = getRowPaidAmount(c, isRunningTab);
                     const paymentAgo = getCustomerPaymentAgoLabel(c, referenceDate, receipts);
+                    const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(
+                      c,
+                      pons,
+                      areas
+                    );
                     return (
                       <tr
                         key={c.id}
@@ -639,6 +677,23 @@ export function PaidCustomersView({
                           <p className="font-mono-num text-xs font-semibold text-emerald-700 dark:text-emerald-400">
                             ID: {c.custId}
                           </p>
+                          {(ponName || areaName || tjLabel) && (
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                              {ponName && (
+                                <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                  {ponName}
+                                </span>
+                              )}
+                              {ponName && areaName ? ' · ' : ''}
+                              {areaName}
+                              {(ponName || areaName) && tjLabel ? ' · ' : ''}
+                              {tjLabel && (
+                                <span className="font-mono-num font-bold text-sky-700 dark:text-sky-400">
+                                  {tjLabel}
+                                </span>
+                              )}
+                            </p>
+                          )}
                         </td>
                         <td className="py-3.5 px-4 font-mono-num text-slate-700 dark:text-slate-300">
                           {c.mobile}

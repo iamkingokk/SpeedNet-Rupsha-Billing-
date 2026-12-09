@@ -69,6 +69,7 @@ const HEADER_ALIASES: Record<string, string[]> = {
   expDate: ['expdate', 'expirydate', 'expiredate', 'expiry', 'validtill'],
   status: ['status', 'state'],
   area: ['area', 'zone', 'location'],
+  tjNumber: ['tj', 'tjno', 'tjnumber', 'tjbox', 'tjboxno', 'tjtag'],
   paymentDate: [
     'paymentdate',
     'paiddate',
@@ -239,6 +240,9 @@ export function parseSpreadsheetMatrix(
 
     const rawArea = 'area' in colMap ? String(rawRow[colMap.area] ?? '').trim() : '';
     const area = rawArea || existing?.area || '';
+    const rawTjNumber =
+      'tjNumber' in colMap ? String(rawRow[colMap.tjNumber] ?? '').trim().slice(0, 40) : '';
+    const tjNumber = rawTjNumber || existing?.tjNumber || '';
 
     const rawStatus = 'status' in colMap ? rawRow[colMap.status] : '';
     const status = normalizeStatus(rawStatus, expDate, referenceDate, existing?.status);
@@ -259,6 +263,7 @@ export function parseSpreadsheetMatrix(
         expDate,
         status,
         area,
+        ...(tjNumber ? { tjNumber } : {}),
         action: 'invalid',
         error: !custId ? 'Missing Cust ID' : 'Missing Customer Name',
       });
@@ -299,6 +304,9 @@ export function parseSpreadsheetMatrix(
       if (rawArea && (existing.area || '') !== rawArea) {
         changes.push(`Area: ${existing.area || '—'} → ${rawArea}`);
       }
+      if (rawTjNumber && (existing.tjNumber || '') !== rawTjNumber) {
+        changes.push(`TJ: ${existing.tjNumber || '—'} → ${rawTjNumber}`);
+      }
 
       if (paymentDetected) {
         lastPaymentDate = inferPaymentDateFromUpload({
@@ -333,6 +341,7 @@ export function parseSpreadsheetMatrix(
       expDate,
       status,
       area,
+      ...(tjNumber ? { tjNumber } : {}),
       lastPaymentDate,
       paymentDetected,
       action,

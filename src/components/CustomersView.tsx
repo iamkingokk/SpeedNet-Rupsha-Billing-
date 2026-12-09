@@ -8,7 +8,7 @@ import {
   X,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import type { Customer, CustomerStatus } from '../types/portal';
+import type { Customer, CustomerStatus, PonArea, PonGroup } from '../types/portal';
 import {
   addDaysToISO,
   buildCustomerReminderMessage,
@@ -28,10 +28,13 @@ import {
   sortCustomersByExpiryAsc,
   toBengaliDigits,
 } from '../utils/billing';
+import { formatTjLabel, getAreasForPon, getCustomerLocationTagParts, resolveCustomerPonId } from '../utils/pon';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
 interface CustomersViewProps {
   customers: Customer[];
+  pons?: PonGroup[];
+  areas?: PonArea[];
   referenceDate: string;
   onCreateCustomer: (payload: {
     custId: string;
@@ -42,7 +45,9 @@ interface CustomersViewProps {
     balance: number;
     expDate: string;
     status: CustomerStatus;
+    ponId?: string;
     area?: string;
+    tjNumber?: string;
     lastPaymentDate?: string;
     isNewConnection?: boolean;
   }) => Promise<void>;
@@ -57,7 +62,9 @@ interface CustomersViewProps {
       balance: number;
       expDate: string;
       status: CustomerStatus;
+      ponId?: string;
       area?: string;
+      tjNumber?: string;
       lastPaymentDate?: string;
       isNewConnection?: boolean;
     }
@@ -70,6 +77,8 @@ type StatusFilter = 'all' | 'New Connection' | 'Active' | 'Expiring Soon' | 'Exp
 
 export function CustomersView({
   customers,
+  pons = [],
+  areas = [],
   referenceDate,
   onCreateCustomer,
   onUpdateCustomer,
@@ -78,6 +87,7 @@ export function CustomersView({
 }: CustomersViewProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [ponFilter, setPonFilter] = useState<string>('all');
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Customer | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -91,11 +101,19 @@ export function CustomersView({
   const [balance, setBalance] = useState('-525');
   const [expDate, setExpDate] = useState(referenceDate);
   const [status, setStatus] = useState<CustomerStatus>('Active');
+  const [ponId, setPonId] = useState('');
   const [area, setArea] = useState('');
+  const [tjNumber, setTjNumber] = useState('');
+  const [customAreaMode, setCustomAreaMode] = useState(false);
   const [lastPaymentDate, setLastPaymentDate] = useState('');
   const [isNewConnection, setIsNewConnection] = useState(true);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  const modalPonAreas = useMemo(
+    () => (ponId ? getAreasForPon(areas, ponId) : []),
+    [areas, ponId]
+  );
 
   const newConnectionCount = useMemo(
     () => customers.filter((c) => isNewConnectionCustomer(c, referenceDate)).length,
@@ -118,17 +136,29 @@ export function CustomersView({
       ) {
         return false;
       }
+      if (ponFilter !== 'all') {
+        const resolvedPon = resolveCustomerPonId(c, pons, areas);
+        if (ponFilter === 'unassigned') {
+          if (resolvedPon !== null) return false;
+        } else if (resolvedPon !== ponFilter) {
+          return false;
+        }
+      }
       if (!q) return true;
+      const { ponName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
       return (
         c.custId.toLowerCase().includes(q) ||
         c.name.toLowerCase().includes(q) ||
         c.mobile.toLowerCase().includes(q) ||
         c.packageName.toLowerCase().includes(q) ||
-        (c.area || '').toLowerCase().includes(q)
+        (c.area || '').toLowerCase().includes(q) ||
+        (ponName || '').toLowerCase().includes(q) ||
+        (c.tjNumber || '').toLowerCase().includes(q) ||
+        (tjLabel || '').toLowerCase().includes(q)
       );
     });
     return sortCustomersByExpiryAsc(matched);
-  }, [customers, referenceDate, search, statusFilter]);
+  }, [areas, customers, ponFilter, pons, referenceDate, search, statusFilter]);
 
   function openAddModal() {
     setEditing(null);
@@ -140,7 +170,10 @@ export function CustomersView({
     setBalance('-525');
     setExpDate(referenceDate);
     setStatus('Active');
+    setPonId('');
     setArea('');
+    setTjNumber('');
+    setCustomAreaMode(false);
     setLastPaymentDate('');
     setIsNewConnection(true);
     setFormError(null);
@@ -148,6 +181,13 @@ export function CustomersView({
   }
 
   function openEditModal(c: Customer) {
+    const resolvedPon = resolveCustomerPonId(c, pons, areas) || '';
+    const ponAreas = resolvedPon ? getAreasForPon(areas, resolvedPon) : [];
+    const curArea = c.area || '';
+    const matchesDefinedArea =
+      !curArea ||
+      ponAreas.some((a) => a.name.trim().toLowerCase() === curArea.trim().toLowerCase());
+
     setEditing(c);
     setCustId(c.custId);
     setName(c.name);
@@ -157,7 +197,10 @@ export function CustomersView({
     setBalance(String(c.balance));
     setExpDate(c.expDate);
     setStatus(c.status);
-    setArea(c.area || '');
+    setPonId(resolvedPon);
+    setArea(curArea);
+    setTjNumber(c.tjNumber || '');
+    setCustomAreaMode(Boolean(curArea) && !matchesDefinedArea);
     setLastPaymentDate(c.lastPaymentDate || '');
     setIsNewConnection(isNewConnectionCustomer(c, referenceDate));
     setFormError(null);
@@ -178,7 +221,9 @@ export function CustomersView({
         balance: Number(balance) || 0,
         expDate,
         status,
+        ponId: ponId.trim(),
         area: area.trim(),
+        tjNumber: tjNumber.trim(),
         ...(lastPaymentDate.trim() ? { lastPaymentDate: lastPaymentDate.trim() } : {}),
         isNewConnection,
       };
@@ -217,10 +262,27 @@ export function CustomersView({
               aria-label="Search customers"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search by Cust ID, Customer Name, Mobile, Package..."
+              placeholder="Search ID, Name, Mobile, Area, TJ..."
               className="glass-input w-full rounded-xl pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-white"
             />
           </div>
+
+          {pons.length > 0 && (
+            <select
+              aria-label="Filter by PON group"
+              value={ponFilter}
+              onChange={(e) => setPonFilter(e.target.value)}
+              className="glass-input rounded-xl px-3 py-2.5 text-xs font-bold text-slate-800 dark:text-slate-200 shrink-0"
+            >
+              <option value="all">All PONs</option>
+              {pons.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+              <option value="unassigned">Unassigned PON</option>
+            </select>
+          )}
 
           <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar sm:flex-wrap pb-0.5 sm:pb-0">
             {(['all', 'New Connection', 'Active', 'Expiring Soon', 'Expired', 'Due'] as StatusFilter[]).map(
@@ -273,6 +335,7 @@ export function CustomersView({
               const paid = isCustomerPaid(c, referenceDate);
               const paymentAgo = paid ? getCustomerPaymentAgoLabel(c, referenceDate) : null;
               const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
+              const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
               return (
                 <div key={c.id} className="p-4 space-y-2.5">
                   <div className="flex items-start justify-between gap-2">
@@ -293,6 +356,23 @@ export function CustomersView({
                       <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 truncate">
                         ID: {c.custId} · {c.mobile} · {c.packageName}
                       </p>
+                      {(ponName || areaName || tjLabel) && (
+                        <p className="text-[11px] text-slate-600 dark:text-slate-400 truncate mt-0.5">
+                          {ponName && (
+                            <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                              {ponName}
+                            </span>
+                          )}
+                          {ponName && areaName ? ' · ' : ''}
+                          {areaName}
+                          {(ponName || areaName) && tjLabel ? ' · ' : ''}
+                          {tjLabel && (
+                            <span className="font-mono-num font-bold text-sky-700 dark:text-sky-400">
+                              {tjLabel}
+                            </span>
+                          )}
+                        </p>
+                      )}
                     </div>
                     <div className="text-right shrink-0">
                       <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white whitespace-nowrap">
@@ -405,6 +485,7 @@ export function CustomersView({
                     ? getCustomerPaymentAgoLabel(c, referenceDate)
                     : null;
                   const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
+                  const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
                   return (
                     <tr
                       key={c.id}
@@ -425,8 +506,22 @@ export function CustomersView({
                             </span>
                           )}
                         </div>
-                        {c.area && (
-                          <p className="text-xs text-slate-500 dark:text-slate-400">{c.area}</p>
+                        {(ponName || areaName || tjLabel) && (
+                          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                            {ponName && (
+                              <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                {ponName}
+                              </span>
+                            )}
+                            {ponName && areaName ? ' · ' : ''}
+                            {areaName}
+                            {(ponName || areaName) && tjLabel ? ' · ' : ''}
+                            {tjLabel && (
+                              <span className="font-mono-num font-bold text-sky-700 dark:text-sky-400">
+                                {tjLabel}
+                              </span>
+                            )}
+                          </p>
                         )}
                       </td>
                       <td className="py-3.5 px-4 font-mono-num text-slate-700 dark:text-slate-300 whitespace-nowrap">
@@ -708,6 +803,45 @@ export function CustomersView({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                {pons.length > 0 && (
+                  <div>
+                    <label
+                      htmlFor="cust-pon-select"
+                      className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      PON Group (Optional)
+                    </label>
+                    <select
+                      id="cust-pon-select"
+                      value={ponId}
+                      onChange={(e) => {
+                        const nextPon = e.target.value;
+                        setPonId(nextPon);
+                        setCustomAreaMode(false);
+                        if (nextPon) {
+                          const nextAreas = getAreasForPon(areas, nextPon);
+                          if (
+                            area &&
+                            !nextAreas.some(
+                              (a) => a.name.trim().toLowerCase() === area.trim().toLowerCase()
+                            )
+                          ) {
+                            setArea('');
+                          }
+                        }
+                      }}
+                      className="glass-input w-full rounded-xl px-3 py-2 text-sm"
+                    >
+                      <option value="">-- Select PON --</option>
+                      {pons.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
                 <div>
                   <label
                     htmlFor="cust-area-input"
@@ -715,15 +849,73 @@ export function CustomersView({
                   >
                     Area (Optional)
                   </label>
-                  <input
-                    id="cust-area-input"
-                    type="text"
-                    value={area}
-                    onChange={(e) => setArea(e.target.value)}
-                    placeholder="Rupsha East"
-                    className="glass-input w-full rounded-xl px-3 py-2 text-sm"
-                  />
+                  {modalPonAreas.length > 0 && !customAreaMode ? (
+                    <select
+                      id="cust-area-input"
+                      value={area}
+                      onChange={(e) => {
+                        if (e.target.value === '__custom__') {
+                          setCustomAreaMode(true);
+                          setArea('');
+                        } else {
+                          setArea(e.target.value);
+                        }
+                      }}
+                      className="glass-input w-full rounded-xl px-3 py-2 text-sm"
+                    >
+                      <option value="">-- Select Area --</option>
+                      {modalPonAreas.map((a) => (
+                        <option key={a.id} value={a.name}>
+                          {a.name}
+                        </option>
+                      ))}
+                      <option value="__custom__">+ Type Custom Area...</option>
+                    </select>
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        id="cust-area-input"
+                        type="text"
+                        value={area}
+                        onChange={(e) => setArea(e.target.value)}
+                        placeholder="Rupsha East"
+                        className="glass-input w-full rounded-xl px-3 py-2 text-sm"
+                      />
+                      {modalPonAreas.length > 0 && customAreaMode && (
+                        <button
+                          type="button"
+                          onClick={() => setCustomAreaMode(false)}
+                          className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap"
+                        >
+                          List
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
+
+                <div>
+                  <label
+                    htmlFor="cust-tj-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    TJ Number / Box (Optional)
+                  </label>
+                  <input
+                    id="cust-tj-input"
+                    type="text"
+                    value={tjNumber}
+                    onChange={(e) => setTjNumber(e.target.value)}
+                    placeholder="e.g. TJ-12 or 12"
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                  />
+                  {tjNumber.trim() && (
+                    <p className="text-[11px] font-semibold text-sky-700 dark:text-sky-400 mt-1 font-mono-num">
+                      Tag: {formatTjLabel(tjNumber)}
+                    </p>
+                  )}
+                </div>
+
                 <div>
                   <label
                     htmlFor="cust-lastpay-input"

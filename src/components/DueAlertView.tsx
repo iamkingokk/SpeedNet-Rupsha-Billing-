@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import type { Customer, ExpiryCategory } from '../types/portal';
+import type { Customer, ExpiryCategory, PonArea, PonGroup } from '../types/portal';
 import {
   buildCustomerReminderMessage,
   buildDueSummaryListMessage,
@@ -25,10 +25,13 @@ import {
   sanitizePhoneForTel,
   sortCustomersByExpiryAsc,
 } from '../utils/billing';
+import { getCustomerLocationTagParts } from '../utils/pon';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
 interface DueAlertViewProps {
   customers: Customer[];
+  pons?: PonGroup[];
+  areas?: PonArea[];
   referenceDate: string;
   initialBucket: ExpiryCategory | 'all';
   onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
@@ -52,6 +55,8 @@ const CATEGORY_TABS: Array<{
 
 export function DueAlertView({
   customers,
+  pons = [],
+  areas = [],
   referenceDate,
   initialBucket,
   onOpenWhatsApp,
@@ -357,6 +362,7 @@ export function DueAlertView({
               const rem = getExpiryRemainingLabel(c.expDate, referenceDate);
               const due = getCustomerDueAmount(c);
               const isExpired = cat === 'expired';
+              const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
               return (
                 <div
                   key={c.id}
@@ -378,6 +384,23 @@ export function DueAlertView({
                       <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
                         ID: {c.custId} · {c.mobile} · {c.packageName}
                       </p>
+                      {(ponName || areaName || tjLabel) && (
+                        <p className="text-[11px] text-slate-600 dark:text-slate-400 truncate mt-0.5">
+                          {ponName && (
+                            <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                              {ponName}
+                            </span>
+                          )}
+                          {ponName && areaName ? ' · ' : ''}
+                          {areaName}
+                          {(ponName || areaName) && tjLabel ? ' · ' : ''}
+                          {tjLabel && (
+                            <span className="font-mono-num font-bold text-sky-700 dark:text-sky-400">
+                              {tjLabel}
+                            </span>
+                          )}
+                        </p>
+                      )}
                     </div>
                     <div className="text-right shrink-0">
                       <p
@@ -463,6 +486,11 @@ export function DueAlertView({
                   const rem = getExpiryRemainingLabel(c.expDate, referenceDate);
                   const due = getCustomerDueAmount(c);
                   const isExpired = cat === 'expired';
+                  const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(
+                    c,
+                    pons,
+                    areas
+                  );
                   return (
                     <tr
                       key={c.id}
@@ -485,6 +513,23 @@ export function DueAlertView({
                         <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400">
                           ID: {c.custId}
                         </p>
+                        {(ponName || areaName || tjLabel) && (
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                            {ponName && (
+                              <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                {ponName}
+                              </span>
+                            )}
+                            {ponName && areaName ? ' · ' : ''}
+                            {areaName}
+                            {(ponName || areaName) && tjLabel ? ' · ' : ''}
+                            {tjLabel && (
+                              <span className="font-mono-num font-bold text-sky-700 dark:text-sky-400">
+                                {tjLabel}
+                              </span>
+                            )}
+                          </p>
+                        )}
                       </td>
 
                       <td className="py-3.5 px-4">

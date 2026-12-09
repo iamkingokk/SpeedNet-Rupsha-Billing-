@@ -156,7 +156,9 @@ export function mergeUploadedCustomers(
         : 0;
     const rawExp = String(row.expDate ?? '').trim();
     const expDate = /^\d{4}-\d{2}-\d{2}$/.test(rawExp) ? rawExp : existing?.expDate || today;
+    const ponId = String(row.ponId ?? '').trim().slice(0, 60);
     const area = String(row.area ?? '').trim().slice(0, 80);
+    const tjNumber = String(row.tjNumber ?? '').trim().slice(0, 40);
     const status = normalizeStatus(row.status, expDate, today, existing?.status);
     const rawLastPayment = String(row.lastPaymentDate ?? '').trim();
     const incomingPaymentDate = /^\d{4}-\d{2}-\d{2}$/.test(rawLastPayment)
@@ -198,8 +200,16 @@ export function mergeUploadedCustomers(
         existing.status = status;
         hasChanges = true;
       }
+      if (ponId && (existing.ponId || '') !== ponId) {
+        existing.ponId = ponId;
+        hasChanges = true;
+      }
       if (area && (existing.area || '') !== area) {
         existing.area = area;
+        hasChanges = true;
+      }
+      if (tjNumber && (existing.tjNumber || '') !== tjNumber) {
+        existing.tjNumber = tjNumber;
         hasChanges = true;
       }
 
@@ -237,7 +247,9 @@ export function mergeUploadedCustomers(
         balance,
         expDate,
         status,
+        ...(ponId ? { ponId } : {}),
         area,
+        ...(tjNumber ? { tjNumber } : {}),
         ...(incomingPaymentDate ? { lastPaymentDate: incomingPaymentDate } : {}),
         updatedAt: nowIso,
       };

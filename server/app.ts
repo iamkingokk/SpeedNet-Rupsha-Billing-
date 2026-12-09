@@ -55,6 +55,8 @@ import type {
   NavSection,
   PaymentMethod,
   PaymentReceipt,
+  PonArea,
+  PonGroup,
   SectionPermissions,
 } from '../src/types/portal';
 import {
@@ -66,6 +68,7 @@ import {
   normalizeBdMobile,
   parseFlexibleDate,
 } from '../src/utils/billing.js';
+import { createDefaultPonGroups } from '../src/utils/pon.js';
 import { inferPaymentDateFromUpload, mergeUploadedCustomers } from '../src/utils/uploadMerge.js';
 
 export const IS_SERVERLESS = Boolean(
@@ -146,11 +149,21 @@ function createInitialDatabase(): PortalDatabase {
     customers,
     receipts,
     employees: [adminEmployee],
+    pons: createDefaultPonGroups(),
+    areas: [],
   };
 }
 
 function syncEnvAdminOverrides(database: PortalDatabase): boolean {
   let changed = false;
+  if (!Array.isArray(database.pons)) {
+    database.pons = createDefaultPonGroups();
+    changed = true;
+  }
+  if (!Array.isArray(database.areas)) {
+    database.areas = [];
+    changed = true;
+  }
   for (const emp of database.employees) {
     if (typeof emp.permissions?.appsScript !== 'boolean') {
       emp.permissions = {
@@ -166,6 +179,13 @@ function syncEnvAdminOverrides(database: PortalDatabase): boolean {
       };
       changed = true;
     }
+    if (typeof emp.permissions?.pon !== 'boolean') {
+      emp.permissions = {
+        ...emp.permissions,
+        pon: emp.role === 'Admin' || Boolean(emp.permissions?.customers),
+      };
+      changed = true;
+    }
   }
   const envMobileRaw = (process.env.ADMIN_MOBILE || '').trim();
   const envPinRaw = normalizePin(process.env.ADMIN_PIN || '');
@@ -177,6 +197,10 @@ function syncEnvAdminOverrides(database: PortalDatabase): boolean {
     }
     if (!admin.permissions.discord) {
       admin.permissions.discord = true;
+      changed = true;
+    }
+    if (!admin.permissions.pon) {
+      admin.permissions.pon = true;
       changed = true;
     }
     if (envMobileRaw) {
@@ -342,6 +366,8 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
       customers: remote.customers,
       receipts: Array.isArray(remote.receipts) ? remote.receipts : [],
       employees: remote.employees,
+      pons: Array.isArray(remote.pons) ? remote.pons : db.pons || createDefaultPonGroups(),
+      areas: Array.isArray(remote.areas) ? remote.areas : db.areas || [],
     };
     syncEnvAdminOverrides(db);
     saveDatabase(db);
@@ -534,6 +560,7 @@ function sanitizePermissions(input: unknown): SectionPermissions {
     accounts: Boolean(obj.accounts),
     paidCustomers: Boolean(obj.paidCustomers),
     customers: Boolean(obj.customers),
+    pon: Boolean(obj.pon),
     dataUpload: Boolean(obj.dataUpload),
     appsScript: Boolean(obj.appsScript),
     discord: Boolean(obj.discord),
@@ -943,10 +970,12 @@ export function createApiApp(): express.Express {
       emp.permissions.accounts ||
       emp.permissions.paidCustomers ||
       emp.permissions.customers ||
+      emp.permissions.pon ||
       emp.permissions.dataUpload ||
       emp.permissions.discord;
     const canSeeReceipts =
       emp.permissions.dashboard || emp.permissions.accounts || emp.permissions.paidCustomers;
+    const canSeePon = canSeeCustomers || emp.permissions.pon;
 
     res.json({
       customers: canSeeCustomers ? db.customers : [],
@@ -954,6 +983,8 @@ export function createApiApp(): express.Express {
       employees: emp.permissions.employees
         ? db.employees.map(toPublicEmployee)
         : [toPublicEmployee(emp)],
+      pons: canSeePon ? db.pons || [] : [],
+      areas: canSeePon ? db.areas || [] : [],
       referenceDate: getLocalISODate(),
     });
   });
@@ -1674,7 +1705,11 @@ export function createApiApp(): express.Express {
       const balance = Math.round(Number(req.body?.balance ?? 0));
       const rawExpDate = String(req.body?.expDate ?? getLocalISODate()).trim();
       const expDate = parseFlexibleDate(rawExpDate) || rawExpDate;
+      const rawPonId = String(req.body?.ponId ?? '').trim().slice(0, 60);
+      const validPonId =
+        rawPonId && (db.pons || []).some((p) => p.id === rawPonId) ? rawPonId : undefined;
       const area = String(req.body?.area ?? '').trim().slice(0, 80);
+      const tjNumber = String(req.body?.tjNumber ?? '').trim().slice(0, 40);
 
       if (!custId || !name || mobile.length < 10) {
         res.status(400).json({ error: 'Cust ID, Name, and valid Mobile number are required.' });
@@ -1705,7 +1740,9 @@ export function createApiApp(): express.Express {
         balance,
         expDate,
         status,
+        ...(validPonId ? { ponId: validPonId } : {}),
         area,
+        ...(tjNumber ? { tjNumber } : {}),
         ...(lastPaymentDate ? { lastPaymentDate } : {}),
         ...(newConnectionUntil ? { newConnectionUntil } : {}),
         updatedAt: new Date().toISOString(),
@@ -1735,7 +1772,13 @@ export function createApiApp(): express.Express {
       const netBill = Math.max(0, Math.round(Number(req.body?.netBill ?? target.netBill)));
       const balance = Math.round(Number(req.body?.balance ?? target.balance));
       const expDate = String(req.body?.expDate ?? target.expDate).trim();
+      const hasPonField = req.body?.ponId !== undefined;
+      const rawPonId = hasPonField ? String(req.body.ponId ?? '').trim().slice(0, 60) : target.ponId || '';
+      const validPonId =
+        rawPonId && (db.pons || []).some((p) => p.id === rawPonId) ? rawPonId : undefined;
       const area = String(req.body?.area ?? target.area ?? '').trim().slice(0, 80);
+      const hasTjField = req.body?.tjNumber !== undefined;
+      const tjNumber = hasTjField ? String(req.body.tjNumber ?? '').trim().slice(0, 40) : target.tjNumber || '';
 
       if (!custId || !name || mobile.length < 10) {
         res.status(400).json({ error: 'Cust ID, Name, and valid Mobile number are required.' });
@@ -1763,7 +1806,17 @@ export function createApiApp(): express.Express {
       target.netBill = netBill;
       target.balance = balance;
       target.expDate = expDate;
+      if (validPonId) {
+        target.ponId = validPonId;
+      } else if (hasPonField) {
+        delete target.ponId;
+      }
       target.area = area;
+      if (tjNumber) {
+        target.tjNumber = tjNumber;
+      } else if (hasTjField) {
+        delete target.tjNumber;
+      }
       target.status = nextStatus;
 
       const rawLastPay = req.body?.lastPaymentDate;
@@ -1813,6 +1866,273 @@ export function createApiApp(): express.Express {
       db.customers.splice(idx, 1);
       await persistDatabase(db);
       res.json({ ok: true });
+    }
+  );
+
+  // PON & Area Group Management
+  app.post(
+    '/api/pons',
+    requireAuth,
+    requirePermission('pon'),
+    async (req: AuthedRequest, res) => {
+      const name = String(req.body?.name ?? '').trim().slice(0, 60);
+      const description = String(req.body?.description ?? '').trim().slice(0, 120);
+      if (!name) {
+        res.status(400).json({ error: 'PON name is required (e.g. PON-5).' });
+        return;
+      }
+      const pons = db.pons || (db.pons = []);
+      if (pons.some((p) => p.name.trim().toLowerCase() === name.toLowerCase())) {
+        res.status(409).json({ error: `PON "${name}" already exists.` });
+        return;
+      }
+      const pon: PonGroup = {
+        id: `pon-${crypto.randomUUID().slice(0, 8)}`,
+        name,
+        ...(description ? { description } : {}),
+        createdAt: new Date().toISOString(),
+      };
+      pons.push(pon);
+      await persistDatabase(db);
+      res.status(201).json({ pon });
+    }
+  );
+
+  app.put(
+    '/api/pons/:id',
+    requireAuth,
+    requirePermission('pon'),
+    async (req: AuthedRequest, res) => {
+      const pons = db.pons || (db.pons = []);
+      const target = pons.find((p) => p.id === req.params.id);
+      if (!target) {
+        res.status(404).json({ error: 'PON not found.' });
+        return;
+      }
+      const name = String(req.body?.name ?? target.name).trim().slice(0, 60);
+      const description =
+        req.body?.description !== undefined
+          ? String(req.body.description ?? '').trim().slice(0, 120)
+          : target.description || '';
+      if (!name) {
+        res.status(400).json({ error: 'PON name cannot be empty.' });
+        return;
+      }
+      if (
+        pons.some((p) => p.id !== target.id && p.name.trim().toLowerCase() === name.toLowerCase())
+      ) {
+        res.status(409).json({ error: `PON "${name}" already exists.` });
+        return;
+      }
+      target.name = name;
+      if (description) {
+        target.description = description;
+      } else {
+        delete target.description;
+      }
+      await persistDatabase(db);
+      res.json({ pon: target });
+    }
+  );
+
+  app.delete(
+    '/api/pons/:id',
+    requireAuth,
+    requirePermission('pon'),
+    async (req: AuthedRequest, res) => {
+      const pons = db.pons || (db.pons = []);
+      const idx = pons.findIndex((p) => p.id === req.params.id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'PON not found.' });
+        return;
+      }
+      const removedPon = pons[idx];
+      pons.splice(idx, 1);
+
+      // Remove areas under this PON and clear ponId on customers assigned to it
+      db.areas = (db.areas || []).filter((a) => a.ponId !== removedPon.id);
+      for (const c of db.customers) {
+        if (c.ponId === removedPon.id) {
+          delete c.ponId;
+        }
+      }
+      await persistDatabase(db);
+      res.json({ ok: true, areas: db.areas, customers: db.customers });
+    }
+  );
+
+  app.post(
+    '/api/areas',
+    requireAuth,
+    requirePermission('pon'),
+    async (req: AuthedRequest, res) => {
+      const ponId = String(req.body?.ponId ?? '').trim();
+      const name = String(req.body?.name ?? '').trim().slice(0, 80);
+      const pons = db.pons || [];
+      if (!ponId || !pons.some((p) => p.id === ponId)) {
+        res.status(400).json({ error: 'Please select a valid PON first.' });
+        return;
+      }
+      if (!name) {
+        res.status(400).json({ error: 'Area name is required.' });
+        return;
+      }
+      const areas = db.areas || (db.areas = []);
+      if (
+        areas.some(
+          (a) => a.ponId === ponId && a.name.trim().toLowerCase() === name.toLowerCase()
+        )
+      ) {
+        res.status(409).json({ error: `Area "${name}" already exists in this PON.` });
+        return;
+      }
+      const area: PonArea = {
+        id: `area-${crypto.randomUUID().slice(0, 8)}`,
+        ponId,
+        name,
+        createdAt: new Date().toISOString(),
+      };
+      areas.push(area);
+      await persistDatabase(db);
+      res.status(201).json({ area });
+    }
+  );
+
+  app.put(
+    '/api/areas/:id',
+    requireAuth,
+    requirePermission('pon'),
+    async (req: AuthedRequest, res) => {
+      const areas = db.areas || (db.areas = []);
+      const target = areas.find((a) => a.id === req.params.id);
+      if (!target) {
+        res.status(404).json({ error: 'Area not found.' });
+        return;
+      }
+      const ponId = String(req.body?.ponId ?? target.ponId).trim();
+      const name = String(req.body?.name ?? target.name).trim().slice(0, 80);
+      if (!ponId || !(db.pons || []).some((p) => p.id === ponId)) {
+        res.status(400).json({ error: 'Please select a valid PON.' });
+        return;
+      }
+      if (!name) {
+        res.status(400).json({ error: 'Area name cannot be empty.' });
+        return;
+      }
+      if (
+        areas.some(
+          (a) =>
+            a.id !== target.id &&
+            a.ponId === ponId &&
+            a.name.trim().toLowerCase() === name.toLowerCase()
+        )
+      ) {
+        res.status(409).json({ error: `Area "${name}" already exists in this PON.` });
+        return;
+      }
+
+      const oldPonId = target.ponId;
+      const oldNameLower = target.name.trim().toLowerCase();
+      target.ponId = ponId;
+      target.name = name;
+
+      let customersUpdated = false;
+      for (const c of db.customers) {
+        const cAreaLower = String(c.area || '').trim().toLowerCase();
+        if (cAreaLower === oldNameLower && (!c.ponId || c.ponId === oldPonId)) {
+          c.ponId = ponId;
+          c.area = name;
+          customersUpdated = true;
+        }
+      }
+
+      await persistDatabase(db);
+      res.json({ area: target, ...(customersUpdated ? { customers: db.customers } : {}) });
+    }
+  );
+
+  app.delete(
+    '/api/areas/:id',
+    requireAuth,
+    requirePermission('pon'),
+    async (req: AuthedRequest, res) => {
+      const areas = db.areas || (db.areas = []);
+      const idx = areas.findIndex((a) => a.id === req.params.id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Area not found.' });
+        return;
+      }
+      const removed = areas[idx];
+      areas.splice(idx, 1);
+
+      const removedNameLower = removed.name.trim().toLowerCase();
+      for (const c of db.customers) {
+        if (
+          c.ponId === removed.ponId &&
+          String(c.area || '').trim().toLowerCase() === removedNameLower
+        ) {
+          c.area = '';
+        }
+      }
+
+      await persistDatabase(db);
+      res.json({ ok: true, customers: db.customers });
+    }
+  );
+
+  app.post(
+    '/api/pon/assign-customers',
+    requireAuth,
+    requirePermission('pon'),
+    async (req: AuthedRequest, res) => {
+      const customerIds = Array.isArray(req.body?.customerIds)
+        ? req.body.customerIds.map((id: unknown) => String(id || '').trim()).filter(Boolean)
+        : [];
+      const ponId = String(req.body?.ponId ?? '').trim();
+      const hasArea = req.body?.area !== undefined;
+      const areaName = hasArea ? String(req.body.area ?? '').trim().slice(0, 80) : undefined;
+      const hasTj = req.body?.tjNumber !== undefined;
+      const tjNumber = hasTj ? String(req.body.tjNumber ?? '').trim().slice(0, 40) : undefined;
+
+      if (customerIds.length === 0) {
+        res.status(400).json({ error: 'Please select at least one customer to assign.' });
+        return;
+      }
+      if (ponId && !(db.pons || []).some((p) => p.id === ponId)) {
+        res.status(400).json({ error: 'Selected PON not found.' });
+        return;
+      }
+
+      const idSet = new Set(customerIds);
+      const nowIso = new Date().toISOString();
+      let updatedCount = 0;
+
+      for (const c of db.customers) {
+        if (!idSet.has(c.id)) continue;
+        if (ponId) {
+          c.ponId = ponId;
+        } else {
+          delete c.ponId;
+        }
+        if (hasArea) {
+          c.area = areaName || '';
+        }
+        if (hasTj) {
+          if (tjNumber) {
+            c.tjNumber = tjNumber;
+          } else {
+            delete c.tjNumber;
+          }
+        }
+        c.updatedAt = nowIso;
+        updatedCount += 1;
+      }
+
+      if (updatedCount > 0) {
+        await persistDatabase(db);
+      }
+
+      res.json({ updatedCount, customers: db.customers });
     }
   );
 

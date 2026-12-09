@@ -234,6 +234,8 @@ export async function pushDatabaseToSheets(
     customers: database.customers,
     receipts: database.receipts,
     employees: database.employees,
+    pons: Array.isArray(database.pons) ? database.pons : [],
+    areas: Array.isArray(database.areas) ? database.areas : [],
   };
 
   try {

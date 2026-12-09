@@ -16,6 +16,8 @@ import type {
   DashboardKpiFilter,
   ExpiryCategory,
   PaymentReceipt,
+  PonArea,
+  PonGroup,
 } from '../types/portal';
 import {
   buildCustomerReminderMessage,
@@ -37,11 +39,14 @@ import {
   sortCustomersByExpiryAsc,
   toBengaliDigits,
 } from '../utils/billing';
+import { getCustomerLocationTagParts } from '../utils/pon';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
 interface DashboardViewProps {
   customers: Customer[];
   receipts: PaymentReceipt[];
+  pons?: PonGroup[];
+  areas?: PonArea[];
   referenceDate: string;
   onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
   onNavigateDueBucket: (bucket: ExpiryCategory | 'all') => void;
@@ -50,6 +55,8 @@ interface DashboardViewProps {
 export function DashboardView({
   customers,
   receipts,
+  pons = [],
+  areas = [],
   referenceDate,
   onOpenWhatsApp,
   onNavigateDueBucket,
@@ -95,15 +102,21 @@ export function DashboardView({
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return [];
-    const matched = customers.filter(
-      (c) =>
+    const matched = customers.filter((c) => {
+      const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
+      return (
         c.custId.toLowerCase().includes(q) ||
         c.name.toLowerCase().includes(q) ||
         c.mobile.toLowerCase().includes(q) ||
-        c.packageName.toLowerCase().includes(q)
-    );
+        c.packageName.toLowerCase().includes(q) ||
+        (ponName || '').toLowerCase().includes(q) ||
+        (areaName || '').toLowerCase().includes(q) ||
+        (c.tjNumber || '').toLowerCase().includes(q) ||
+        (tjLabel || '').toLowerCase().includes(q)
+      );
+    });
     return sortCustomersByExpiryAsc(matched).slice(0, 10);
-  }, [customers, searchQuery]);
+  }, [areas, customers, pons, searchQuery]);
 
   // Hyperlink KPI filtered customer list (sorted serially by expDate ascending)
   const kpiFilteredCustomers = useMemo(() => {
@@ -294,6 +307,7 @@ export function DashboardView({
                   ? getCustomerPaymentAgoLabel(c, referenceDate, receipts)
                   : null;
                 const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
+                const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
                 return (
                   <div
                     key={c.id}
@@ -324,6 +338,23 @@ export function DashboardView({
                           {c.packageName}
                         </span>
                       </div>
+                      {(ponName || areaName || tjLabel) && (
+                        <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                          {ponName && (
+                            <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                              {ponName}
+                            </span>
+                          )}
+                          {ponName && areaName ? ' · ' : ''}
+                          {areaName}
+                          {(ponName || areaName) && tjLabel ? ' · ' : ''}
+                          {tjLabel && (
+                            <span className="font-mono-num font-bold text-sky-700 dark:text-sky-400">
+                              {tjLabel}
+                            </span>
+                          )}
+                        </p>
+                      )}
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                         Exp: <span className="font-medium">{formatLongDate(c.expDate)}</span> (
                         <span
@@ -567,6 +598,11 @@ export function DashboardView({
                           c.netBill
                         : c.netBill;
                     const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
+                    const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(
+                      c,
+                      pons,
+                      areas
+                    );
                     return (
                       <tr
                         key={c.id}
@@ -587,6 +623,23 @@ export function DashboardView({
                           <p className="font-mono-num text-xs text-emerald-700 dark:text-emerald-400">
                             ID: {c.custId}
                           </p>
+                          {(ponName || areaName || tjLabel) && (
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {ponName && (
+                                <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                  {ponName}
+                                </span>
+                              )}
+                              {ponName && areaName ? ' · ' : ''}
+                              {areaName}
+                              {(ponName || areaName) && tjLabel ? ' · ' : ''}
+                              {tjLabel && (
+                                <span className="font-mono-num font-bold text-sky-700 dark:text-sky-400">
+                                  {tjLabel}
+                                </span>
+                              )}
+                            </p>
+                          )}
                         </td>
                         <td className="py-3 px-4 font-mono-num text-slate-700 dark:text-slate-300">
                           {c.mobile}
@@ -718,6 +771,7 @@ export function DashboardView({
               const due = getCustomerDueAmount(c);
               const isExpired = cat === 'expired';
               const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
+              const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(c, pons, areas);
               return (
                 <div
                   key={c.id}
@@ -749,6 +803,23 @@ export function DashboardView({
                       <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
                         ID: {c.custId} · {c.mobile} · {c.packageName}
                       </p>
+                      {(ponName || areaName || tjLabel) && (
+                        <p className="text-[11px] text-slate-600 dark:text-slate-400 truncate mt-0.5">
+                          {ponName && (
+                            <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                              {ponName}
+                            </span>
+                          )}
+                          {ponName && areaName ? ' · ' : ''}
+                          {areaName}
+                          {(ponName || areaName) && tjLabel ? ' · ' : ''}
+                          {tjLabel && (
+                            <span className="font-mono-num font-bold text-sky-700 dark:text-sky-400">
+                              {tjLabel}
+                            </span>
+                          )}
+                        </p>
+                      )}
                     </div>
                     <div className="text-right shrink-0">
                       <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white whitespace-nowrap">
@@ -828,6 +899,11 @@ export function DashboardView({
                   const due = getCustomerDueAmount(c);
                   const isExpired = cat === 'expired';
                   const newConnDays = getNewConnectionRemainingDays(c, referenceDate);
+                  const { ponName, areaName, tjLabel } = getCustomerLocationTagParts(
+                    c,
+                    pons,
+                    areas
+                  );
                   return (
                     <tr
                       key={c.id}
@@ -860,6 +936,23 @@ export function DashboardView({
                         <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400">
                           ID: {c.custId}
                         </p>
+                        {(ponName || areaName || tjLabel) && (
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                            {ponName && (
+                              <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                {ponName}
+                              </span>
+                            )}
+                            {ponName && areaName ? ' · ' : ''}
+                            {areaName}
+                            {(ponName || areaName) && tjLabel ? ' · ' : ''}
+                            {tjLabel && (
+                              <span className="font-mono-num font-bold text-sky-700 dark:text-sky-400">
+                                {tjLabel}
+                              </span>
+                            )}
+                          </p>
+                        )}
                       </td>
                       <td className="py-3.5 px-4">
                         <p className="font-mono-num text-slate-800 dark:text-slate-200">

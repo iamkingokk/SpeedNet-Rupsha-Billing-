@@ -1,4 +1,11 @@
-import type { Customer, EmployeeRole, PaymentReceipt, SectionPermissions } from '../src/types/portal';
+import type {
+  Customer,
+  EmployeeRole,
+  PaymentReceipt,
+  PonArea,
+  PonGroup,
+  SectionPermissions,
+} from '../src/types/portal';
 
 export interface StoredEmployee {
   id: string;
@@ -35,6 +42,8 @@ export interface PortalDatabase {
   customers: Customer[];
   receipts: PaymentReceipt[];
   employees: StoredEmployee[];
+  pons?: PonGroup[];
+  areas?: PonArea[];
 }
 
 export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, SectionPermissions> = {
@@ -44,6 +53,7 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
     accounts: true,
     paidCustomers: true,
     customers: true,
+    pon: true,
     dataUpload: true,
     appsScript: true,
     discord: true,
@@ -55,6 +65,7 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
     accounts: true,
     paidCustomers: true,
     customers: true,
+    pon: true,
     dataUpload: false,
     appsScript: false,
     discord: false,
@@ -66,6 +77,7 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
     accounts: true,
     paidCustomers: false,
     customers: true,
+    pon: true,
     dataUpload: false,
     appsScript: false,
     discord: false,
@@ -77,6 +89,7 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
     accounts: false,
     paidCustomers: false,
     customers: true,
+    pon: true,
     dataUpload: false,
     appsScript: false,
     discord: false,

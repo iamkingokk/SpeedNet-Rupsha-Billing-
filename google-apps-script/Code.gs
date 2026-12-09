@@ -34,6 +34,8 @@ var CUSTOMER_HEADERS = [
   'Last Invoice No',
   'Updated At',
   'New Connection Until',
+  'PON ID',
+  'TJ Number',
 ];
 
 var RECEIPT_HEADERS = [
@@ -133,7 +135,8 @@ function readAllData() {
 
   var customers = [];
   if (custSheet.getLastRow() > 1) {
-    var cRows = custSheet.getRange(2, 1, custSheet.getLastRow() - 1, CUSTOMER_HEADERS.length).getValues();
+    var colCount = Math.min(CUSTOMER_HEADERS.length, Math.max(14, custSheet.getLastColumn()));
+    var cRows = custSheet.getRange(2, 1, custSheet.getLastRow() - 1, colCount).getValues();
     for (var i = 0; i < cRows.length; i++) {
       var r = cRows[i];
       if (!r[1] && !r[2]) continue;
@@ -152,6 +155,8 @@ function readAllData() {
         lastInvoiceNo: String(r[11] || '') || undefined,
         updatedAt: String(r[12] || new Date().toISOString()),
         newConnectionUntil: formatDateCell(r[13]) || undefined,
+        ponId: r.length > 14 ? String(r[14] || '') || undefined : undefined,
+        tjNumber: r.length > 15 ? String(r[15] || '') || undefined : undefined,
       });
     }
   }
@@ -209,11 +214,23 @@ function readAllData() {
   }
 
   var adminClaimed = false;
+  var pons = undefined;
+  var areas = undefined;
   if (metaSheet.getLastRow() > 1) {
     var mRows = metaSheet.getRange(2, 1, metaSheet.getLastRow() - 1, 2).getValues();
     for (var m = 0; m < mRows.length; m++) {
-      if (String(mRows[m][0]) === 'adminClaimed') {
-        adminClaimed = String(mRows[m][1]).toLowerCase() === 'true';
+      var mKey = String(mRows[m][0]);
+      var mVal = String(mRows[m][1] || '');
+      if (mKey === 'adminClaimed') {
+        adminClaimed = mVal.toLowerCase() === 'true';
+      } else if (mKey === 'ponsJson' && mVal) {
+        try {
+          pons = JSON.parse(mVal);
+        } catch (err) {}
+      } else if (mKey === 'areasJson' && mVal) {
+        try {
+          areas = JSON.parse(mVal);
+        } catch (err) {}
       }
     }
   }
@@ -226,6 +243,8 @@ function readAllData() {
       customers: customers,
       receipts: receipts,
       employees: employees,
+      pons: pons,
+      areas: areas,
     },
   };
 }
@@ -266,6 +285,8 @@ function writeAllData(db) {
         c.lastInvoiceNo || '',
         c.updatedAt || new Date().toISOString(),
         c.newConnectionUntil ? "'" + String(c.newConnectionUntil) : '',
+        c.ponId || '',
+        c.tjNumber || '',
       ];
     });
     replaceSheetRows(custSheet, CUSTOMER_HEADERS, custRows);
@@ -309,6 +330,8 @@ function writeAllData(db) {
     replaceSheetRows(metaSheet, META_HEADERS, [
       ['adminClaimed', String(Boolean(db.adminClaimed))],
       ['lastSyncedAt', new Date().toISOString()],
+      ['ponsJson', JSON.stringify(db.pons || [])],
+      ['areasJson', JSON.stringify(db.areas || [])],
     ]);
 
     return { ok: true, syncedAt: new Date().toISOString() };

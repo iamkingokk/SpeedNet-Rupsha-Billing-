@@ -23,6 +23,7 @@ export function MobileBottomNav({
 }: MobileBottomNavProps) {
   const isDrawerSection =
     activeSection === 'customers' ||
+    activeSection === 'pon' ||
     activeSection === 'dataUpload' ||
     activeSection === 'appsScript' ||
     activeSection === 'discord' ||
