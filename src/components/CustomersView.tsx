@@ -27,7 +27,6 @@ import {
   getCustomerPaymentAgoLabel,
   getDaysUntilExpiry,
   getNewConnectionRemainingDays,
-  getPaymentAgoLabel,
   isCustomerPaid,
   isNewConnectionCustomer,
   NEW_CONNECTION_TAG_LABEL,
@@ -135,26 +134,65 @@ export function CustomersView({
   const [ponId, setPonId] = useState('');
   const [area, setArea] = useState('');
   const [tjNumber, setTjNumber] = useState('');
-  const [oltToTjMeters, setOltToTjMeters] = useState('');
-  const [tjDistanceMeters, setTjDistanceMeters] = useState('');
   const [pppoeUsername, setPppoeUsername] = useState('');
-  const [onuMac, setOnuMac] = useState('');
-  const [customAreaMode, setCustomAreaMode] = useState(false);
-  const [customTjMode, setCustomTjMode] = useState(false);
-  const [lastPaymentDate, setLastPaymentDate] = useState('');
   const [isNewConnection, setIsNewConnection] = useState(true);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  const modalPonAreas = useMemo(
-    () => (ponId ? getAreasForPon(areas, ponId) : []),
-    [areas, ponId]
+  const selectedModalPon = useMemo(
+    () => pons.find((p) => p.id === ponId) || null,
+    [pons, ponId]
   );
+
+  const modalAreasByPon = useMemo(() => {
+    return pons.map((p) => {
+      const seen = new Map<string, string>();
+      for (const a of getAreasForPon(areas, p.id)) {
+        const clean = a.name.trim();
+        if (clean && !seen.has(clean.toLowerCase())) {
+          seen.set(clean.toLowerCase(), clean);
+        }
+      }
+      for (const t of getTjsForPon(tjBoxes, p.id)) {
+        const clean = String(t.area || '').trim();
+        if (clean && !seen.has(clean.toLowerCase())) {
+          seen.set(clean.toLowerCase(), clean);
+        }
+      }
+      return {
+        pon: p,
+        areas: Array.from(seen.values()).sort((a, b) => a.localeCompare(b)),
+      };
+    });
+  }, [areas, pons, tjBoxes]);
+
+  const modalPonAreaNames = useMemo(() => {
+    if (!ponId) return [];
+    return modalAreasByPon.find((g) => g.pon.id === ponId)?.areas || [];
+  }, [modalAreasByPon, ponId]);
 
   const modalPonTjs = useMemo(
     () => (ponId ? getTjsForPon(tjBoxes, ponId) : []),
     [tjBoxes, ponId]
   );
+
+  const modalTjsByPon = useMemo(() => {
+    return pons
+      .map((p) => ({
+        pon: p,
+        tjs: getTjsForPon(tjBoxes, p.id),
+      }))
+      .filter((g) => g.tjs.length > 0);
+  }, [pons, tjBoxes]);
+
+  const selectedModalTjObj = useMemo(() => {
+    const normTj = (formatTjLabel(tjNumber) || tjNumber).trim().toLowerCase();
+    if (!normTj) return null;
+    const pool = ponId ? modalPonTjs : tjBoxes;
+    return (
+      pool.find((t) => (formatTjLabel(t.name) || t.name).trim().toLowerCase() === normTj) || null
+    );
+  }, [modalPonTjs, ponId, tjBoxes, tjNumber]);
 
   const areaOptions = useMemo(
     () => collectUniqueAreaOptions({ areas, tjBoxes, customers, pons, ponId: ponFilter }),
@@ -254,13 +292,7 @@ export function CustomersView({
     setPonId('');
     setArea('');
     setTjNumber('');
-    setOltToTjMeters('');
-    setTjDistanceMeters('');
     setPppoeUsername('');
-    setOnuMac('');
-    setCustomAreaMode(false);
-    setCustomTjMode(false);
-    setLastPaymentDate('');
     setIsNewConnection(true);
     setFormError(null);
     setModalOpen(true);
@@ -268,16 +300,8 @@ export function CustomersView({
 
   function openEditModal(c: Customer) {
     const resolvedPon = resolveCustomerPonId(c, pons, areas, tjBoxes) || '';
-    const ponAreas = resolvedPon ? getAreasForPon(areas, resolvedPon) : [];
-    const ponTjs = resolvedPon ? getTjsForPon(tjBoxes, resolvedPon) : [];
     const curArea = c.area || '';
     const curTj = formatTjLabel(c.tjNumber) || c.tjNumber || '';
-    const matchesDefinedArea =
-      !curArea ||
-      ponAreas.some((a) => a.name.trim().toLowerCase() === curArea.trim().toLowerCase());
-    const matchesDefinedTj =
-      !curTj ||
-      ponTjs.some((t) => t.name.trim().toLowerCase() === curTj.trim().toLowerCase());
 
     setEditing(c);
     setCustId(c.custId);
@@ -291,19 +315,7 @@ export function CustomersView({
     setPonId(resolvedPon);
     setArea(curArea);
     setTjNumber(curTj);
-    setOltToTjMeters(
-      c.oltToTjMeters !== undefined && c.oltToTjMeters !== null ? String(c.oltToTjMeters) : ''
-    );
-    setTjDistanceMeters(
-      c.tjDistanceMeters !== undefined && c.tjDistanceMeters !== null
-        ? String(c.tjDistanceMeters)
-        : ''
-    );
     setPppoeUsername(c.pppoeUsername || '');
-    setOnuMac(c.onuMac || '');
-    setCustomAreaMode(Boolean(curArea) && !matchesDefinedArea);
-    setCustomTjMode(Boolean(curTj) && ponTjs.length > 0 && !matchesDefinedTj);
-    setLastPaymentDate(c.lastPaymentDate || '');
     setIsNewConnection(isNewConnectionCustomer(c, referenceDate));
     setFormError(null);
     setModalOpen(true);
@@ -314,29 +326,46 @@ export function CustomersView({
     setFormError(null);
     setSaving(true);
     try {
-      const payload = {
-        custId: custId.trim(),
-        name: name.trim(),
-        mobile: mobile.trim(),
-        packageName: packageName.trim(),
-        netBill: Number(netBill) || 0,
-        balance: Number(balance) || 0,
-        expDate,
-        status,
-        ponId: ponId.trim(),
-        area: area.trim(),
-        tjNumber: tjNumber.trim(),
-        ...(oltToTjMeters.trim() ? { oltToTjMeters: Number(oltToTjMeters) } : {}),
-        ...(tjDistanceMeters.trim() ? { tjDistanceMeters: Number(tjDistanceMeters) } : {}),
-        pppoeUsername: pppoeUsername.trim(),
-        onuMac: onuMac.trim(),
-        ...(lastPaymentDate.trim() ? { lastPaymentDate: lastPaymentDate.trim() } : {}),
-        isNewConnection,
-      };
+      const matchedTjOltDist =
+        selectedModalTjObj && selectedModalTjObj.oltToTjMeters !== undefined
+          ? selectedModalTjObj.oltToTjMeters
+          : undefined;
+
       if (editing) {
-        await onUpdateCustomer(editing.id, payload);
+        const editPayload = {
+          custId: custId.trim(),
+          name: name.trim(),
+          mobile: mobile.trim(),
+          packageName: packageName.trim(),
+          netBill: editing.netBill,
+          balance: editing.balance,
+          expDate: editing.expDate,
+          status: editing.status,
+          ponId: ponId.trim(),
+          area: area.trim(),
+          tjNumber: tjNumber.trim(),
+          ...(matchedTjOltDist !== undefined ? { oltToTjMeters: matchedTjOltDist } : {}),
+          isNewConnection,
+        };
+        await onUpdateCustomer(editing.id, editPayload);
       } else {
-        await onCreateCustomer(payload);
+        const createPayload = {
+          custId: custId.trim(),
+          name: name.trim(),
+          mobile: mobile.trim(),
+          packageName: packageName.trim(),
+          netBill: Number(netBill) || 0,
+          balance: Number(balance) || 0,
+          expDate,
+          status,
+          ponId: ponId.trim(),
+          area: area.trim(),
+          tjNumber: tjNumber.trim(),
+          ...(matchedTjOltDist !== undefined ? { oltToTjMeters: matchedTjOltDist } : {}),
+          ...(pppoeUsername.trim() ? { pppoeUsername: pppoeUsername.trim() } : {}),
+          isNewConnection,
+        };
+        await onCreateCustomer(createPayload);
       }
       setModalOpen(false);
     } catch (err) {
@@ -793,7 +822,7 @@ export function CustomersView({
           onClick={() => setModalOpen(false)}
         >
           <div
-            className="glass-panel w-full max-w-lg rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[90vh]"
+            className="glass-panel w-full max-w-xl rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[90vh]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200/80 dark:border-slate-800 shrink-0">
@@ -883,83 +912,145 @@ export function CustomersView({
                     className="glass-input w-full rounded-xl px-3 py-2 text-sm"
                   />
                 </div>
-                <div>
-                  <label
-                    htmlFor="cust-bill-input"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    Net Bill (৳)
-                  </label>
-                  <input
-                    id="cust-bill-input"
-                    type="number"
-                    min={0}
-                    value={netBill}
-                    onChange={(e) => setNetBill(e.target.value)}
-                    required
-                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="cust-bal-input"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    Balance (negative = due, e.g. -525)
-                  </label>
-                  <input
-                    id="cust-bal-input"
-                    type="number"
-                    value={balance}
-                    onChange={(e) => setBalance(e.target.value)}
-                    required
-                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="cust-exp-input"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    Exp Date
-                  </label>
-                  <input
-                    id="cust-exp-input"
-                    type="date"
-                    value={expDate}
-                    onChange={(e) => setExpDate(e.target.value)}
-                    required
-                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="cust-status-input"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    Status
-                  </label>
-                  <select
-                    id="cust-status-input"
-                    value={status}
-                    onChange={(e) => setStatus(e.target.value as CustomerStatus)}
-                    className="glass-input w-full rounded-xl px-3 py-2 text-sm"
-                  >
-                    <option value="Active">Active</option>
-                    <option value="Expired">Expired</option>
-                    <option value="Disabled">Disabled</option>
-                  </select>
-                </div>
+                {!editing && (
+                  <>
+                    <div>
+                      <label
+                        htmlFor="cust-bill-input"
+                        className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        Net Bill (৳)
+                      </label>
+                      <input
+                        id="cust-bill-input"
+                        type="number"
+                        min={0}
+                        value={netBill}
+                        onChange={(e) => setNetBill(e.target.value)}
+                        required
+                        className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="cust-bal-input"
+                        className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        Balance (negative = due, e.g. -525)
+                      </label>
+                      <input
+                        id="cust-bal-input"
+                        type="number"
+                        value={balance}
+                        onChange={(e) => setBalance(e.target.value)}
+                        required
+                        className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="cust-exp-input"
+                        className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        Exp Date
+                      </label>
+                      <input
+                        id="cust-exp-input"
+                        type="date"
+                        value={expDate}
+                        onChange={(e) => setExpDate(e.target.value)}
+                        required
+                        className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="cust-status-input"
+                        className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        Status
+                      </label>
+                      <select
+                        id="cust-status-input"
+                        value={status}
+                        onChange={(e) => setStatus(e.target.value as CustomerStatus)}
+                        className="glass-input w-full rounded-xl px-3 py-2 text-sm"
+                      >
+                        <option value="Active">Active</option>
+                        <option value="Expired">Expired</option>
+                        <option value="Disabled">Disabled</option>
+                      </select>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label
+                        htmlFor="cust-pppoe-input"
+                        className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        PPPoE Username (from Excel Username · Optional)
+                      </label>
+                      <input
+                        id="cust-pppoe-input"
+                        type="text"
+                        value={pppoeUsername}
+                        onChange={(e) => setPppoeUsername(e.target.value)}
+                        placeholder="e.g. bakkar15000@sp"
+                        className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                      />
+                    </div>
+                  </>
+                )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                {pons.length > 0 && (
+              {editing && (
+                <div className="rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-slate-50/80 dark:bg-slate-900/50 px-3.5 py-2.5 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-slate-700 dark:text-slate-300">
+                      PPPoE Username (Excel):
+                    </span>
+                    <span className="font-mono-num font-bold text-emerald-700 dark:text-emerald-400">
+                      {editing.pppoeUsername || 'এখনো নেই — Excel আপলোড করলে অটো আসবে'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono-num text-slate-600 dark:text-slate-400">
+                    <span>
+                      Bill: <strong className="text-slate-900 dark:text-white">{formatTaka(editing.netBill)}</strong>
+                    </span>
+                    <span>
+                      Balance:{' '}
+                      <strong
+                        className={
+                          editing.balance < 0
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-emerald-700 dark:text-emerald-400'
+                        }
+                      >
+                        {formatTaka(editing.balance)}
+                      </strong>
+                    </span>
+                    <span>
+                      Exp: <strong className="text-slate-800 dark:text-slate-200">{formatLongDate(editing.expDate)}</strong>
+                    </span>
+                    <span>
+                      Status: <strong className="text-slate-800 dark:text-slate-200">{editing.status}</strong>
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    বিল, মেয়াদ ও PPPoE Username আপনার Excel শিট (Username কলাম) থেকে অটো-আপডেট হয়।
+                  </p>
+                </div>
+              )}
+
+              <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.04] p-3.5 space-y-3">
+                <p className="text-xs font-extrabold text-slate-800 dark:text-slate-200">
+                  PON · Area · TJ Box Assignment
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label
                       htmlFor="cust-pon-select"
                       className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
                     >
-                      PON Group (Optional)
+                      PON Group
                     </label>
                     <select
                       id="cust-pon-select"
@@ -967,14 +1058,13 @@ export function CustomersView({
                       onChange={(e) => {
                         const nextPon = e.target.value;
                         setPonId(nextPon);
-                        setCustomAreaMode(false);
-                        setCustomTjMode(false);
                         if (nextPon) {
-                          const nextAreas = getAreasForPon(areas, nextPon);
+                          const nextAreas =
+                            modalAreasByPon.find((g) => g.pon.id === nextPon)?.areas || [];
                           if (
                             area &&
                             !nextAreas.some(
-                              (a) => a.name.trim().toLowerCase() === area.trim().toLowerCase()
+                              (a) => a.trim().toLowerCase() === area.trim().toLowerCase()
                             )
                           ) {
                             setArea('');
@@ -983,10 +1073,16 @@ export function CustomersView({
                           const normTj = (formatTjLabel(tjNumber) || tjNumber).trim().toLowerCase();
                           if (
                             normTj &&
-                            !nextTjs.some((t) => t.name.trim().toLowerCase() === normTj)
+                            !nextTjs.some(
+                              (t) =>
+                                (formatTjLabel(t.name) || t.name).trim().toLowerCase() === normTj
+                            )
                           ) {
                             setTjNumber('');
                           }
+                        } else {
+                          setArea('');
+                          setTjNumber('');
                         }
                       }}
                       className="glass-input w-full rounded-xl px-3 py-2 text-sm"
@@ -999,235 +1095,208 @@ export function CustomersView({
                       ))}
                     </select>
                   </div>
-                )}
 
-                <div>
-                  <label
-                    htmlFor="cust-area-input"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    Area (Optional)
-                  </label>
-                  {modalPonAreas.length > 0 && !customAreaMode ? (
-                    <select
-                      id="cust-area-input"
-                      value={area}
-                      onChange={(e) => {
-                        if (e.target.value === '__custom__') {
-                          setCustomAreaMode(true);
-                          setArea('');
-                        } else {
-                          setArea(e.target.value);
-                        }
-                      }}
-                      className="glass-input w-full rounded-xl px-3 py-2 text-sm"
+                  <div>
+                    <label
+                      htmlFor="cust-area-select"
+                      className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
                     >
-                      <option value="">-- Select Area --</option>
-                      {modalPonAreas.map((a) => (
-                        <option key={a.id} value={a.name}>
-                          {a.name}
-                        </option>
-                      ))}
-                      <option value="__custom__">+ Type Custom Area...</option>
-                    </select>
-                  ) : (
-                    <div className="flex items-center gap-1.5">
-                      <input
-                        id="cust-area-input"
-                        type="text"
+                      Area (inside PON)
+                    </label>
+                    {ponId ? (
+                      <select
+                        id="cust-area-select"
                         value={area}
-                        onChange={(e) => setArea(e.target.value)}
-                        placeholder="Rupsha East"
+                        onChange={(e) => {
+                          const nextArea = e.target.value;
+                          setArea(nextArea);
+                          if (nextArea && selectedModalTjObj?.area) {
+                            if (
+                              selectedModalTjObj.area.trim().toLowerCase() !==
+                              nextArea.trim().toLowerCase()
+                            ) {
+                              setTjNumber('');
+                            }
+                          }
+                        }}
                         className="glass-input w-full rounded-xl px-3 py-2 text-sm"
-                      />
-                      {modalPonAreas.length > 0 && customAreaMode && (
-                        <button
-                          type="button"
-                          onClick={() => setCustomAreaMode(false)}
-                          className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap"
-                        >
-                          List
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
+                      >
+                        <option value="">
+                          {modalPonAreaNames.length > 0
+                            ? `-- Select Area (${selectedModalPon?.name || 'PON'}) --`
+                            : `-- No Area in ${selectedModalPon?.name || 'PON'} yet --`}
+                        </option>
+                        {modalPonAreaNames.map((aName) => (
+                          <option key={aName} value={aName}>
+                            {aName}
+                          </option>
+                        ))}
+                        {area &&
+                          !modalPonAreaNames.some(
+                            (aName) => aName.trim().toLowerCase() === area.trim().toLowerCase()
+                          ) && (
+                            <option value={area}>{area} (Saved)</option>
+                          )}
+                      </select>
+                    ) : (
+                      <select
+                        id="cust-area-select"
+                        value={area ? `__saved__:::${area}` : ''}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (!val) {
+                            setArea('');
+                            return;
+                          }
+                          const sepIdx = val.indexOf(':::');
+                          if (sepIdx !== -1) {
+                            const pickedPon = val.slice(0, sepIdx);
+                            const pickedArea = val.slice(sepIdx + 3);
+                            if (pickedPon !== '__saved__') {
+                              setPonId(pickedPon);
+                            }
+                            setArea(pickedArea);
+                            setTjNumber('');
+                          }
+                        }}
+                        className="glass-input w-full rounded-xl px-3 py-2 text-sm"
+                      >
+                        <option value="">
+                          {modalAreasByPon.some((g) => g.areas.length > 0)
+                            ? '-- Select PON or Area --'
+                            : '-- প্রথমে PON পেজে Area যোগ করুন --'}
+                        </option>
+                        {modalAreasByPon
+                          .filter((g) => g.areas.length > 0)
+                          .map((g) => (
+                            <optgroup key={g.pon.id} label={g.pon.name}>
+                              {g.areas.map((aName) => (
+                                <option key={`${g.pon.id}-${aName}`} value={`${g.pon.id}:::${aName}`}>
+                                  {aName} ({g.pon.name})
+                                </option>
+                              ))}
+                            </optgroup>
+                          ))}
+                        {area && (
+                          <option value={`__saved__:::${area}`}>{area} (Saved)</option>
+                        )}
+                      </select>
+                    )}
+                  </div>
 
-                <div>
-                  <label
-                    htmlFor="cust-tj-input"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    TJ Box (inside PON · Optional)
-                  </label>
-                  {modalPonTjs.length > 0 && !customTjMode ? (
+                  <div className="sm:col-span-2">
+                    <label
+                      htmlFor="cust-tj-select"
+                      className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      TJ Box (inside PON)
+                    </label>
                     <select
-                      id="cust-tj-input"
-                      value={tjNumber}
+                      id="cust-tj-select"
+                      value={
+                        selectedModalTjObj
+                          ? selectedModalTjObj.id
+                          : tjNumber.trim()
+                            ? `__legacy__:${tjNumber.trim()}`
+                            : ''
+                      }
                       onChange={(e) => {
                         const val = e.target.value;
-                        if (val === '__custom__') {
-                          setCustomTjMode(true);
+                        if (!val) {
                           setTjNumber('');
-                        } else {
-                          setTjNumber(val);
-                          const chosen = modalPonTjs.find((t) => t.name === val);
-                          if (chosen) {
-                            if (chosen.area) setArea(chosen.area);
-                            if (chosen.oltToTjMeters !== undefined) {
-                              setOltToTjMeters(String(chosen.oltToTjMeters));
-                            }
+                          return;
+                        }
+                        if (val.startsWith('__legacy__:')) {
+                          setTjNumber(val.slice('__legacy__:'.length));
+                          return;
+                        }
+                        const chosen = tjBoxes.find((t) => t.id === val);
+                        if (chosen) {
+                          setPonId(chosen.ponId);
+                          setTjNumber(chosen.name);
+                          if (chosen.area) {
+                            setArea(chosen.area);
                           }
                         }
                       }}
                       className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
                     >
-                      <option value="">-- Select TJ in PON --</option>
-                      {modalPonTjs.map((t) => (
-                        <option key={t.id} value={t.name}>
-                          {t.name}
-                          {t.area ? ` · ${t.area}` : ''}
-                          {t.oltToTjMeters !== undefined ? ` (${t.oltToTjMeters} m)` : ''}
+                      <option value="">
+                        {ponId
+                          ? modalPonTjs.length > 0
+                            ? `-- Select TJ (${selectedModalPon?.name || 'PON'}) --`
+                            : `-- No TJ in ${selectedModalPon?.name || 'PON'} yet --`
+                          : modalTjsByPon.length > 0
+                            ? '-- Select TJ (by PON) --'
+                            : '-- প্রথমে PON পেজে TJ যোগ করুন --'}
+                      </option>
+
+                      {ponId
+                        ? (() => {
+                            const areaNorm = area.trim().toLowerCase();
+                            const matchingAreaTjs = areaNorm
+                              ? modalPonTjs.filter(
+                                  (t) => String(t.area || '').trim().toLowerCase() === areaNorm
+                                )
+                              : [];
+                            const otherPonTjs = areaNorm
+                              ? modalPonTjs.filter(
+                                  (t) => String(t.area || '').trim().toLowerCase() !== areaNorm
+                                )
+                              : modalPonTjs;
+
+                            if (matchingAreaTjs.length > 0 && otherPonTjs.length > 0) {
+                              return (
+                                <>
+                                  <optgroup label={`TJs in ${area}`}>
+                                    {matchingAreaTjs.map((t) => (
+                                      <option key={t.id} value={t.id}>
+                                        {t.name}
+                                        {t.splitterRatio ? ` (${t.splitterRatio})` : ''}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                  <optgroup label={`Other TJs in ${selectedModalPon?.name || 'PON'}`}>
+                                    {otherPonTjs.map((t) => (
+                                      <option key={t.id} value={t.id}>
+                                        {t.name}
+                                        {t.area ? ` · ${t.area}` : ''}
+                                        {t.splitterRatio ? ` (${t.splitterRatio})` : ''}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                </>
+                              );
+                            }
+
+                            const list = matchingAreaTjs.length > 0 ? matchingAreaTjs : modalPonTjs;
+                            return list.map((t) => (
+                              <option key={t.id} value={t.id}>
+                                {t.name}
+                                {t.area ? ` · ${t.area}` : ''}
+                                {t.splitterRatio ? ` (${t.splitterRatio})` : ''}
+                              </option>
+                            ));
+                          })()
+                        : modalTjsByPon.map((g) => (
+                            <optgroup key={g.pon.id} label={g.pon.name}>
+                              {g.tjs.map((t) => (
+                                <option key={t.id} value={t.id}>
+                                  {t.name}
+                                  {t.area ? ` · ${t.area}` : ''}
+                                  {t.splitterRatio ? ` (${t.splitterRatio})` : ''}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ))}
+
+                      {!selectedModalTjObj && tjNumber.trim() && (
+                        <option value={`__legacy__:${tjNumber.trim()}`}>
+                          {formatTjLabel(tjNumber) || tjNumber} (Saved)
                         </option>
-                      ))}
-                      <option value="__custom__">+ Type Custom TJ...</option>
-                    </select>
-                  ) : (
-                    <div className="flex items-center gap-1.5">
-                      <input
-                        id="cust-tj-input"
-                        type="text"
-                        value={tjNumber}
-                        onChange={(e) => setTjNumber(e.target.value)}
-                        placeholder="e.g. TJ-12 or 12"
-                        className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
-                      />
-                      {modalPonTjs.length > 0 && customTjMode && (
-                        <button
-                          type="button"
-                          onClick={() => setCustomTjMode(false)}
-                          className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap"
-                        >
-                          List
-                        </button>
                       )}
-                    </div>
-                  )}
-                  {tjNumber.trim() && (
-                    <p className="text-[11px] font-semibold text-sky-700 dark:text-sky-400 mt-1 font-mono-num">
-                      Tag: {formatTjLabel(tjNumber)}
-                    </p>
-                  )}
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="cust-olttjdist-input"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    OLT → TJ Distance (m · Optional)
-                  </label>
-                  <input
-                    id="cust-olttjdist-input"
-                    type="number"
-                    min={0}
-                    value={oltToTjMeters}
-                    onChange={(e) => setOltToTjMeters(e.target.value)}
-                    placeholder="e.g. 365"
-                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="cust-tjdist-input"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    TJ → User Drop (m · Optional)
-                  </label>
-                  <input
-                    id="cust-tjdist-input"
-                    type="number"
-                    min={0}
-                    value={tjDistanceMeters}
-                    onChange={(e) => setTjDistanceMeters(e.target.value)}
-                    placeholder="e.g. 55"
-                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
-                  />
-                  {(oltToTjMeters.trim() || tjDistanceMeters.trim()) && (() => {
-                    const trunk = oltToTjMeters.trim() ? Number(oltToTjMeters.trim()) : 0;
-                    const drop = tjDistanceMeters.trim() ? Number(tjDistanceMeters.trim()) : 0;
-                    if (
-                      Number.isFinite(trunk) &&
-                      Number.isFinite(drop) &&
-                      trunk > 0
-                    ) {
-                      return (
-                        <p className="text-[11px] font-bold text-sky-700 dark:text-sky-300 mt-1 font-mono-num">
-                          Total from OLT to User: {Math.round(trunk + drop).toLocaleString('en-US')} m
-                        </p>
-                      );
-                    }
-                    return null;
-                  })()}
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="cust-lastpay-input"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    Last Payment Date (Optional)
-                  </label>
-                  <input
-                    id="cust-lastpay-input"
-                    type="date"
-                    value={lastPaymentDate}
-                    onChange={(e) => setLastPaymentDate(e.target.value)}
-                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
-                  />
-                  {lastPaymentDate && (() => {
-                    const ago = getPaymentAgoLabel(lastPaymentDate, referenceDate);
-                    return ago ? (
-                      <p className="text-[11px] font-semibold text-teal-700 dark:text-teal-400 mt-1">
-                        {ago.bengali}
-                      </p>
-                    ) : null;
-                  })()}
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="cust-pppoe-input"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    PPPoE Username (MikroTik · Optional)
-                  </label>
-                  <input
-                    id="cust-pppoe-input"
-                    type="text"
-                    value={pppoeUsername}
-                    onChange={(e) => setPppoeUsername(e.target.value)}
-                    placeholder="e.g. bakkar15000@sp"
-                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="cust-onumac-input"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    ONU MAC / SN (VSOL OLT · Optional)
-                  </label>
-                  <input
-                    id="cust-onumac-input"
-                    type="text"
-                    value={onuMac}
-                    onChange={(e) => setOnuMac(e.target.value)}
-                    placeholder="A4:2B:B0:15:01:01"
-                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
-                  />
+                    </select>
+                  </div>
                 </div>
               </div>
 

@@ -316,3 +316,51 @@ test('Username maps to PPPoE ID and bill-only re-upload preserves existing syste
   assert.equal(newParsed.rows[0].pppoeUsername, 'jakir_15011');
   assert.equal(newParsed.rows[0].lastLogout, '2026-11-28 08:15');
 });
+
+test('re-uploading Excel with Username column backfills pppoeUsername on existing customers without changing bill or PON/TJ', () => {
+  const existingWithoutPppoe: Customer[] = [
+    {
+      id: 'c-pop',
+      custId: 'PoP',
+      name: 'SpeedNet Main PoP',
+      mobile: '01986068012',
+      packageName: '50 Mbps (500 TK)',
+      netBill: 500,
+      balance: 0,
+      expDate: '2026-11-07',
+      status: 'Expired',
+      ponId: 'pon-1',
+      area: 'Rupsha East',
+      tjNumber: 'TJ-01',
+      updatedAt: '2026-12-01T00:00:00Z',
+    },
+  ];
+
+  const matrix: unknown[][] = [
+    new Array(TEMPLATE_29_COLUMNS.length).fill(''),
+    [...TEMPLATE_29_COLUMNS],
+    [
+      '1', 'PoP', 'mainpop@sp', 'SpeedNet Main PoP', '50 Mbps (500 TK)', '0', '2026-11-07', '',
+      '01986068012', '', 'Expired', '', '', '', '', '', '', '', '500', '', '', '', '', '', '', '', '', '', '',
+    ],
+  ];
+
+  const parsed = parseSpreadsheetMatrix(matrix, existingWithoutPppoe, '2026-12-10');
+  assert.equal(parsed.error, undefined);
+  assert.equal(parsed.rows.length, 1);
+  assert.equal(parsed.rows[0].action, 'update');
+  assert.equal(parsed.rows[0].pppoeUsername, 'mainpop@sp');
+
+  const dbCopy: Customer[] = [{ ...existingWithoutPppoe[0] }];
+  const res = mergeUploadedCustomers(dbCopy, parsed.rows, {
+    today: '2026-12-10',
+    nowIso: '2026-12-10T01:00:00Z',
+    createId: () => 'unused',
+  });
+  assert.equal(res.updated, 1);
+  assert.equal(dbCopy[0].pppoeUsername, 'mainpop@sp');
+  assert.equal(dbCopy[0].ponId, 'pon-1');
+  assert.equal(dbCopy[0].area, 'Rupsha East');
+  assert.equal(dbCopy[0].tjNumber, 'TJ-01');
+  assert.equal(dbCopy[0].netBill, 500);
+});
