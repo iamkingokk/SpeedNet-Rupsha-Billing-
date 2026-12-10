@@ -102,6 +102,7 @@ export function OltView({ onOnusChange, onNetworkUpdated, onOpenOltDashboard }: 
 
   // Action states
   const [saving, setSaving] = useState(false);
+  const [testingForm, setTestingForm] = useState(false);
   const [syncingAll, setSyncingAll] = useState(false);
   const [busyDeviceId, setBusyDeviceId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -211,7 +212,7 @@ ${oltLine}    "onus": [
       name: device.name,
       ipHost: device.ipHost,
       vendor: device.vendor,
-      snmpCommunity: '',
+      snmpCommunity: device.snmpCommunity || 'public',
       snmpPort: String(device.snmpPort || 161),
       snmpProfile: device.snmpProfile || 'v2c',
       webTelnetUser: device.webTelnetUser || '',
@@ -251,6 +252,55 @@ ${oltLine}    "onus": [
     }
   }
 
+  async function recoverIfStaleOltError(err: unknown): Promise<boolean> {
+    const msg = err instanceof Error ? err.message : '';
+    if (!msg.includes('খুঁজে পাওয়া যায়নি') && !msg.includes('এই আইডি নেই')) {
+      return false;
+    }
+    try {
+      const fresh = await api.getOltStatus();
+      applySnapshot(fresh);
+      setEditingId(null);
+      setConfirmDeleteId(null);
+      if (fresh.olts.length === 0) {
+        setShowForm(true);
+      }
+    } catch {
+      // ignore refresh error
+    }
+    return true;
+  }
+
+  async function handleTestFormConnection() {
+    setFeedback(null);
+    setTestingForm(true);
+    try {
+      const res = await api.testOltConnection({
+        deviceId: editingDevice?.id,
+        clientOwner: form.clientOwner.trim(),
+        name: form.name.trim() || 'OLT Device',
+        ipHost: form.ipHost.trim(),
+        vendor: form.vendor,
+        snmpCommunity: form.snmpCommunity.trim() || 'public',
+        snmpPort: Number(form.snmpPort) || 161,
+        snmpProfile: form.snmpProfile.trim() || 'v2c',
+        webTelnetUser: form.webTelnetUser.trim(),
+        webPassword: form.webPassword.trim() || undefined,
+        httpPort: Number(form.httpPort) || 80,
+        mode: form.mode,
+        opticalEndpointPath: form.opticalEndpointPath.trim() || '/api/olt/onus',
+      });
+      setFeedback({ type: 'success', text: res.message });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'OLT connection test failed.',
+      });
+    } finally {
+      setTestingForm(false);
+    }
+  }
+
   async function handleSaveOlt(e: React.FormEvent) {
     e.preventDefault();
     setFeedback(null);
@@ -258,13 +308,16 @@ ${oltLine}    "onus": [
     try {
       const snmpPortNum = Number(form.snmpPort) || 161;
       const httpPortNum = Number(form.httpPort) || 80;
-      if (editingId) {
-        const res = await api.updateOltDevice(editingId, {
+      let savedDeviceId = editingDevice?.id;
+      let baseMessage = '';
+
+      if (editingDevice) {
+        const res = await api.updateOltDevice(editingDevice.id, {
           clientOwner: form.clientOwner.trim(),
           name: form.name.trim(),
           ipHost: form.ipHost.trim(),
           vendor: form.vendor,
-          ...(form.snmpCommunity.trim() ? { snmpCommunity: form.snmpCommunity.trim() } : {}),
+          snmpCommunity: form.snmpCommunity.trim() || 'public',
           snmpPort: snmpPortNum,
           snmpProfile: form.snmpProfile.trim() || 'v2c',
           webTelnetUser: form.webTelnetUser.trim(),
@@ -275,9 +328,8 @@ ${oltLine}    "onus": [
           opticalEndpointPath: form.opticalEndpointPath.trim() || '/api/olt/onus',
         });
         applySnapshot(res.snapshot);
-        setShowForm(false);
-        setEditingId(null);
-        setFeedback({ type: 'success', text: res.message });
+        savedDeviceId = res.deviceId || editingDevice.id;
+        baseMessage = res.message;
       } else {
         const res = await api.createOltDevice({
           clientOwner: form.clientOwner.trim(),
@@ -295,12 +347,43 @@ ${oltLine}    "onus": [
           opticalEndpointPath: form.opticalEndpointPath.trim() || '/api/olt/onus',
         });
         applySnapshot(res.snapshot);
-        setShowForm(false);
+        savedDeviceId = res.deviceId || res.snapshot.olts[res.snapshot.olts.length - 1]?.id;
+        baseMessage = res.message;
         setForm(DEFAULT_FORM);
-        setFeedback({ type: 'success', text: res.message });
       }
+
+      setEditingId(null);
+      setShowForm(false);
+
+      // Immediately attempt live OLT connect + ONU sync if enabled and not push-only
+      if (form.enabled && form.mode !== 'push' && savedDeviceId) {
+        try {
+          const syncRes = await api.syncOltDevice(savedDeviceId);
+          applySnapshot(syncRes.snapshot);
+          onNetworkUpdated?.();
+          setFeedback({ type: 'success', text: `${baseMessage} ${syncRes.message}` });
+          return;
+        } catch (syncErr) {
+          onNetworkUpdated?.();
+          try {
+            const refreshed = await api.getOltStatus();
+            applySnapshot(refreshed);
+          } catch {
+            // keep current snapshot
+          }
+          const syncMsg = syncErr instanceof Error ? syncErr.message : 'SNMP/API connect failed.';
+          setFeedback({
+            type: 'error',
+            text: `${baseMessage} কিন্তু লাইভ কানেক্ট ব্যর্থ হয়েছে: ${syncMsg}`,
+          });
+          return;
+        }
+      }
+
+      setFeedback({ type: 'success', text: baseMessage });
       onNetworkUpdated?.();
     } catch (err) {
+      await recoverIfStaleOltError(err);
       setFeedback({
         type: 'error',
         text: err instanceof Error ? err.message : 'Failed to save OLT configuration.',
@@ -319,6 +402,7 @@ ${oltLine}    "onus": [
       onNetworkUpdated?.();
       setFeedback({ type: 'success', text: res.message });
     } catch (err) {
+      await recoverIfStaleOltError(err);
       setFeedback({
         type: 'error',
         text: err instanceof Error ? err.message : 'Failed to toggle OLT enable state.',
@@ -336,6 +420,7 @@ ${oltLine}    "onus": [
       applySnapshot(res.snapshot);
       setFeedback({ type: 'success', text: res.message });
     } catch (err) {
+      await recoverIfStaleOltError(err);
       setFeedback({
         type: 'error',
         text: err instanceof Error ? err.message : 'SNMP test failed.',
@@ -354,6 +439,7 @@ ${oltLine}    "onus": [
       onNetworkUpdated?.();
       setFeedback({ type: 'success', text: res.message });
     } catch (err) {
+      await recoverIfStaleOltError(err);
       setFeedback({
         type: 'error',
         text: err instanceof Error ? err.message : 'OLT sync failed.',
@@ -377,6 +463,7 @@ ${oltLine}    "onus": [
       onNetworkUpdated?.();
       setFeedback({ type: 'success', text: res.message });
     } catch (err) {
+      await recoverIfStaleOltError(err);
       setFeedback({
         type: 'error',
         text: err instanceof Error ? err.message : 'Failed to delete OLT.',
@@ -727,14 +814,10 @@ ${oltLine}    "onus": [
                 </label>
                 <input
                   id="olt-snmp-community"
-                  type="password"
+                  type="text"
                   value={form.snmpCommunity}
                   onChange={(e) => setForm((p) => ({ ...p, snmpCommunity: e.target.value }))}
-                  placeholder={
-                    editingDevice?.hasSnmpCommunity
-                      ? `Saved (${editingDevice.snmpCommunityPreview}) — leave blank to keep`
-                      : 'public'
-                  }
+                  placeholder="public"
                   className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono-num"
                 />
               </div>
@@ -948,13 +1031,28 @@ ${oltLine}    "onus": [
                   Cancel
                 </button>
               )}
+              {form.mode !== 'push' && (
+                <button
+                  type="button"
+                  disabled={saving || testingForm || !form.ipHost.trim()}
+                  onClick={() => void handleTestFormConnection()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/70 bg-sky-50/80 dark:bg-sky-950/40 dark:border-sky-700 hover:bg-sky-100 disabled:opacity-50 px-4 py-2 text-xs sm:text-sm font-bold text-sky-800 dark:text-sky-200"
+                >
+                  <Activity className={`h-4 w-4 ${testingForm ? 'animate-pulse' : ''}`} />
+                  {testingForm ? 'Testing...' : 'Test Connection'}
+                </button>
+              )}
               <button
                 type="submit"
-                disabled={saving}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-5 py-2 text-xs sm:text-sm font-bold text-white"
+                disabled={saving || testingForm}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-5 py-2 text-xs sm:text-sm font-bold text-white shadow-sm"
               >
                 <Save className="h-4 w-4" />
-                {saving ? 'Saving...' : editingDevice ? 'Update OLT' : 'Save OLT'}
+                {saving
+                  ? 'Saving & Connecting...'
+                  : editingDevice
+                    ? 'Update & Connect OLT'
+                    : 'Save & Connect OLT'}
               </button>
             </div>
           </form>
@@ -1057,7 +1155,7 @@ ${oltLine}    "onus": [
                       </td>
                       <td className="py-3 px-3 font-mono-num whitespace-nowrap">
                         <p className="font-semibold text-slate-800 dark:text-slate-200">
-                          {device.snmpCommunityPreview || '••••'} · :{device.snmpPort || 161}
+                          {device.snmpCommunity || 'public'} · :{device.snmpPort || 161}
                         </p>
                         <p className="text-[11px] text-slate-500 dark:text-slate-400">
                           {device.snmpProfile || 'v2c'}

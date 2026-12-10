@@ -310,6 +310,10 @@ test('POST /api/mikrotik/webhook validates token and processes instant PPPoE on-
     } else {
       process.env.MIKROTIK_INGEST_SECRET = prevSecret;
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {
+      // Ignore transient Windows temp directory lock on cleanup
+    }
   }
 });

@@ -61,6 +61,7 @@ import {
   mergeIncomingVsolOnus,
   pollStoredOltDevice,
   pullMikrotikSessionsByConfig,
+  pullVsolOltOnus,
   reconcileMikrotikSessionHistory,
   resolveStoredOlts,
   syncCustomerStatusesFromMikrotik,
@@ -84,6 +85,11 @@ import {
   testOltSnmpConnection,
   validateOltHostTarget,
 } from './oltSnmp.js';
+import {
+  pollOltViaTelnetFallback,
+  pollOltViaWebHttpFallback,
+  probeTcpPort,
+} from './oltWebTelnet.js';
 import {
   createTransportHandshake,
   decryptTransportPayload,
@@ -4670,9 +4676,219 @@ export function createApiApp(): express.Express {
     return n;
   };
 
+  const testStoredOrDraftOlt = async (device: {
+    id: string;
+    name: string;
+    clientOwner?: string;
+    ipHost: string;
+    vendor: ReturnType<typeof normalizeOltVendor>;
+    snmpCommunity: string;
+    snmpPort: number;
+    snmpProfile: string;
+    webTelnetUser: string;
+    webPassword: string;
+    httpPort: number;
+    mode: 'snmp' | 'api' | 'push';
+    opticalEndpointPath?: string;
+  }): Promise<
+    | { ok: true; sysName: string; sysDescr: string; transport: 'snmp' | 'api' | 'telnet' }
+    | { ok: false; error: string }
+  > => {
+    if (device.mode === 'push') {
+      return {
+        ok: false,
+        error: `${device.name} Push মোডে আছে — Collector Script বা JSON/HTML Import ব্যবহার করুন।`,
+      };
+    }
+    if (!device.ipHost) {
+      return { ok: false, error: `${device.name}-এর IP/Host সেট করা নেই।` };
+    }
+
+    if (device.mode === 'api') {
+      const scheme = device.httpPort === 443 ? 'https' : 'http';
+      const portSuffix =
+        (scheme === 'http' && device.httpPort !== 80) ||
+        (scheme === 'https' && device.httpPort !== 443)
+          ? `:${device.httpPort}`
+          : '';
+      const baseUrl = `${scheme}://${device.ipHost}${portSuffix}`;
+      const apiRes = await pullVsolOltOnus({
+        apiUrl: baseUrl,
+        opticalEndpointPath: device.opticalEndpointPath || '/api/olt/onus',
+        username: device.webTelnetUser || '',
+        password: device.webPassword || '',
+        allowPrivateLan: ALLOW_PRIVATE_LAN,
+      });
+      if (apiRes.ok) {
+        return {
+          ok: true,
+          sysName: device.name,
+          sysDescr: `${device.vendor} HTTP API (${apiRes.onus.length} ONUs)`,
+          transport: 'api',
+        };
+      }
+      const webRes = await pollOltViaWebHttpFallback({
+        host: device.ipHost,
+        httpPort: Number(device.httpPort) || 80,
+        vendor: device.vendor,
+        username: device.webTelnetUser || '',
+        password: device.webPassword || '',
+        customPath: device.opticalEndpointPath,
+      });
+      if (webRes.ok) {
+        return {
+          ok: true,
+          sysName: device.name,
+          sysDescr: `${device.vendor} Web HTTP (${webRes.matchedUrl} · ${webRes.onus.length} ONUs)`,
+          transport: 'api',
+        };
+      }
+      return { ok: false, error: `${apiRes.error} | ${webRes.error}` };
+    }
+
+    const snmpRes = await testOltSnmpConnection(
+      {
+        id: device.id,
+        name: device.name,
+        clientOwner: device.clientOwner,
+        ipHost: device.ipHost,
+        vendor: device.vendor,
+        snmpCommunity: device.snmpCommunity || 'public',
+        snmpPort: Number(device.snmpPort) || 161,
+        snmpProfile: device.snmpProfile || 'v2c',
+      },
+      { allowPrivateLan: ALLOW_PRIVATE_LAN }
+    );
+    if (snmpRes.ok) {
+      return { ok: true, sysName: snmpRes.sysName, sysDescr: snmpRes.sysDescr, transport: 'snmp' };
+    }
+
+    // Automatic HTTP Web & Telnet fallback check when SNMP times out
+    const httpFallback = await pollOltViaWebHttpFallback({
+      host: device.ipHost,
+      httpPort: Number(device.httpPort) || 80,
+      vendor: device.vendor,
+      username: device.webTelnetUser || '',
+      password: device.webPassword || '',
+      customPath: device.opticalEndpointPath,
+    });
+    if (httpFallback.ok) {
+      return {
+        ok: true,
+        sysName: device.name,
+        sysDescr: `${device.vendor} Web Fallback (${httpFallback.matchedUrl} · ${httpFallback.onus.length} ONUs)`,
+        transport: 'api',
+      };
+    }
+
+    if (device.webTelnetUser?.trim()) {
+      const telnetFallback = await pollOltViaTelnetFallback({
+        host: device.ipHost,
+        port: 23,
+        vendor: device.vendor,
+        username: device.webTelnetUser || '',
+        password: device.webPassword || '',
+      });
+      if (telnetFallback.ok) {
+        return {
+          ok: true,
+          sysName: device.name,
+          sysDescr: `${device.vendor} Telnet Fallback (${telnetFallback.onus.length} ONUs)`,
+          transport: 'telnet',
+        };
+      }
+    }
+
+    const [httpReachable, telnetReachable] = await Promise.all([
+      probeTcpPort(device.ipHost, Number(device.httpPort) || 80),
+      probeTcpPort(device.ipHost, 23),
+    ]);
+    if (httpReachable || telnetReachable) {
+      const openParts = [
+        httpReachable ? `HTTP :${Number(device.httpPort) || 80} Open` : null,
+        telnetReachable ? 'Telnet :23 Open' : null,
+      ].filter(Boolean);
+      return {
+        ok: false,
+        error: `${snmpRes.error} — তবে ${openParts.join(' / ')} পাওয়া গেছে! OLT ওয়েব প্যানেলে SNMP v2c/v1 Enable ও Community ("${device.snmpCommunity || 'public'}") যাচাই করুন।`,
+      };
+    }
+
+    return {
+      ok: false,
+      error: `${snmpRes.error} — OLT (${device.ipHost}) এই পিসি থেকে নেটওয়ার্কে রিচেবল নয় (একই LAN/VLAN, Ping বা Gateway চেক করুন)।`,
+    };
+  };
+
   app.get('/api/olt/status', requireAuth, requirePermission('olt'), (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json(buildCurrentOltSnapshot());
+  });
+
+  app.post('/api/olt/test', requireAuth, requirePermission('olt'), async (req, res) => {
+    const rawHost = String(req.body?.ipHost ?? '').trim().slice(0, 255);
+    const name = String(req.body?.name ?? 'OLT Device').trim().slice(0, 80) || 'OLT Device';
+    const vendor = normalizeOltVendor(req.body?.vendor);
+    const snmpPort = parseOltPort(req.body?.snmpPort, 161);
+    const httpPort = parseOltPort(req.body?.httpPort, 80);
+    if (snmpPort === null || httpPort === null) {
+      res.status(400).json({ error: 'SNMP Port ও HTTP Port অবশ্যই 1 থেকে 65535 এর মধ্যে হতে হবে।' });
+      return;
+    }
+    const rawMode = String(req.body?.mode ?? 'snmp').trim().toLowerCase();
+    const mode = rawMode === 'push' ? 'push' : rawMode === 'api' ? 'api' : 'snmp';
+
+    const existingId = String(req.body?.deviceId ?? '').trim();
+    const existingDevice = existingId
+      ? ensureOltsInitialized().find((d) => d.id === existingId)
+      : undefined;
+
+    const hostCheck = await validateOltHostTarget(rawHost, {
+      allowPrivateLan: ALLOW_PRIVATE_LAN,
+    });
+    if (!hostCheck.ok) {
+      res.status(400).json({ error: hostCheck.error });
+      return;
+    }
+
+    const snmpCommunity =
+      String(req.body?.snmpCommunity ?? '').trim().slice(0, 80) ||
+      existingDevice?.snmpCommunity ||
+      'public';
+    const webPassword =
+      req.body?.webPassword !== undefined && String(req.body.webPassword).trim() !== ''
+        ? String(req.body.webPassword).slice(0, 120)
+        : existingDevice?.webPassword || '';
+
+    const testRes = await testStoredOrDraftOlt({
+      id: existingDevice?.id || 'olt-draft',
+      name,
+      clientOwner: String(req.body?.clientOwner ?? existingDevice?.clientOwner ?? '').trim(),
+      ipHost: hostCheck.host,
+      vendor,
+      snmpCommunity,
+      snmpPort,
+      snmpProfile: String(req.body?.snmpProfile ?? existingDevice?.snmpProfile ?? 'v2c').trim() || 'v2c',
+      webTelnetUser: String(req.body?.webTelnetUser ?? existingDevice?.webTelnetUser ?? '').trim(),
+      webPassword,
+      httpPort,
+      mode,
+      opticalEndpointPath:
+        String(req.body?.opticalEndpointPath ?? existingDevice?.opticalEndpointPath ?? '/api/olt/onus').trim() ||
+        '/api/olt/onus',
+    });
+
+    if (!testRes.ok) {
+      res.status(502).json({ error: testRes.error });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      sysName: testRes.sysName,
+      sysDescr: testRes.sysDescr,
+      message: `${testRes.transport.toUpperCase()} কানেকশন সফল (${testRes.sysName} — ${testRes.sysDescr}).`,
+    });
   });
 
   app.post('/api/olt/devices', requireAuth, requirePermission('olt'), async (req, res) => {
@@ -4739,10 +4955,11 @@ export function createApiApp(): express.Express {
     const list = ensureOltsInitialized();
     list.push(device);
     syncLegacyOltConfigFromList();
-    saveDatabase(db);
+    await persistDatabase(db);
 
     res.status(201).json({
       ok: true,
+      deviceId: device.id,
       message: `${device.vendor} OLT "${device.name}" যুক্ত হয়েছে।`,
       snapshot: buildCurrentOltSnapshot(),
     });
@@ -4752,7 +4969,11 @@ export function createApiApp(): express.Express {
     const list = ensureOltsInitialized();
     const device = list.find((d) => d.id === req.params.id);
     if (!device) {
-      res.status(404).json({ error: 'OLT ডিভাইস খুঁজে পাওয়া যায়নি।' });
+      res.status(404).json({
+        error: 'OLT ডিভাইস খুঁজে পাওয়া যায়নি (সার্ভারে এই আইডি নেই)। তালিকা রিফ্রেশ করে নতুন করে Save করুন।',
+        staleOlt: true,
+        snapshot: buildCurrentOltSnapshot(),
+      });
       return;
     }
 
@@ -4828,10 +5049,11 @@ export function createApiApp(): express.Express {
     device.updatedAt = new Date().toISOString();
 
     syncLegacyOltConfigFromList();
-    saveDatabase(db);
+    await persistDatabase(db);
 
     res.json({
       ok: true,
+      deviceId: device.id,
       message: `${device.vendor} OLT "${device.name}" আপডেট হয়েছে।`,
       snapshot: buildCurrentOltSnapshot(),
     });
@@ -4866,7 +5088,11 @@ export function createApiApp(): express.Express {
     const list = ensureOltsInitialized();
     const device = list.find((d) => d.id === req.params.id);
     if (!device) {
-      res.status(404).json({ error: 'OLT ডিভাইস খুঁজে পাওয়া যায়নি।' });
+      res.status(404).json({
+        error: 'OLT ডিভাইস খুঁজে পাওয়া যায়নি। তালিকা রিফ্রেশ করে আবার চেষ্টা করুন।',
+        staleOlt: true,
+        snapshot: buildCurrentOltSnapshot(),
+      });
       return;
     }
     if (!device.ipHost) {
@@ -4874,24 +5100,26 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const testRes = await testOltSnmpConnection(
-      {
-        id: device.id,
-        name: device.name,
-        clientOwner: device.clientOwner,
-        ipHost: device.ipHost,
-        vendor: device.vendor,
-        snmpCommunity: device.snmpCommunity || 'public',
-        snmpPort: Number(device.snmpPort) || 161,
-        snmpProfile: device.snmpProfile || 'v2c',
-      },
-      { allowPrivateLan: ALLOW_PRIVATE_LAN }
-    );
+    const testRes = await testStoredOrDraftOlt({
+      id: device.id,
+      name: device.name,
+      clientOwner: device.clientOwner,
+      ipHost: device.ipHost,
+      vendor: device.vendor,
+      snmpCommunity: device.snmpCommunity || 'public',
+      snmpPort: Number(device.snmpPort) || 161,
+      snmpProfile: device.snmpProfile || 'v2c',
+      webTelnetUser: device.webTelnetUser || '',
+      webPassword: device.webPassword || '',
+      httpPort: Number(device.httpPort) || 80,
+      mode: device.mode,
+      opticalEndpointPath: device.opticalEndpointPath,
+    });
 
     if (!testRes.ok) {
       device.lastError = testRes.error;
       syncLegacyOltConfigFromList();
-      saveDatabase(db);
+      await persistDatabase(db);
       res.status(502).json({
         error: testRes.error,
         snapshot: buildCurrentOltSnapshot(),
@@ -4904,13 +5132,13 @@ export function createApiApp(): express.Express {
     device.lastError = undefined;
     device.updatedAt = new Date().toISOString();
     syncLegacyOltConfigFromList();
-    saveDatabase(db);
+    await persistDatabase(db);
 
     res.json({
       ok: true,
       sysName: testRes.sysName,
       sysDescr: testRes.sysDescr,
-      message: `SNMP কানেকশন সফল (${testRes.sysName} — ${testRes.sysDescr}).`,
+      message: `${testRes.transport.toUpperCase()} কানেকশন সফল (${testRes.sysName} — ${testRes.sysDescr}).`,
       snapshot: buildCurrentOltSnapshot(),
     });
   });
@@ -4919,7 +5147,11 @@ export function createApiApp(): express.Express {
     const list = ensureOltsInitialized();
     const device = list.find((d) => d.id === req.params.id);
     if (!device) {
-      res.status(404).json({ error: 'OLT ডিভাইস খুঁজে পাওয়া যায়নি।' });
+      res.status(404).json({
+        error: 'OLT ডিভাইস খুঁজে পাওয়া যায়নি। তালিকা রিফ্রেশ করে আবার চেষ্টা করুন।',
+        staleOlt: true,
+        snapshot: buildCurrentOltSnapshot(),
+      });
       return;
     }
 

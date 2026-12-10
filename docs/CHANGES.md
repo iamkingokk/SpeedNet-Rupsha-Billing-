@@ -1,5 +1,56 @@
 # Project Change Log
 
+## 2026-12-10 17:16 +06:00 — Branch: `main`
+
+### Summary
+Added automatic SNMP `v2c` → `v1` timeout fallback and multi-vendor HTTP Web / Telnet CLI ONU extraction fallback (`oltWebTelnet.ts`) so OLT ONUs populate even when OLT SNMP times out or uses SNMP v1.
+
+### Why
+- Real BDCOM / VSOL / C-Data / HSGQ OLTs frequently time out on UDP SNMP v2c when configured for SNMP v1, or when SNMP is firewalled while Web HTTP (`httpPort`) or Telnet (`23`) access is open.
+
+### Added & Modified Files
+- **Added [server/oltWebTelnet.ts](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/server/oltWebTelnet.ts):** Added SSRF-safe same-host HTTP Web panel crawler (`pollOltViaWebHttpFallback`), Telnet CLI ONU table parser (`parseTelnetOnuOutput` / `pollOltViaTelnetFallback`), and TCP port reachability probe (`probeTcpPort`).
+- **Modified [server/oltSnmp.ts](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/server/oltSnmp.ts):** Added automatic `Version2c` → `Version1` retry on SNMP timeouts (`connectSnmpSessionWithFallback`) in `testOltSnmpConnection` and `pollOltViaSnmp`.
+- **Modified [server/networkApi.ts](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/server/networkApi.ts) & [server/app.ts](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/server/app.ts):** Automatically triggers HTTP Web fallback and Telnet CLI fallback inside `pollStoredOltDevice` and `testStoredOrDraftOlt` whenever SNMP times out or returns 0 vendor MIB ONUs, reporting port reachability diagnostics if all transports fail.
+- **Modified [server/oltSnmp.test.ts](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/server/oltSnmp.test.ts):** Added unit/integration tests for `parseTelnetOnuOutput` (BDCOM/VSOL CLI MAC, LOS, DyingGasp, dBm, km/m distance) and `pollOltViaWebHttpFallback`.
+
+### Verification Notes
+- Verified with `npx.cmd tsx --test server\*.test.ts src\utils\*.test.ts` (91/91 passing), `npm.cmd run lint` (`tsc --noEmit`), and `npm.cmd run build` (`vite build`).
+
+## 2026-12-10 17:12 +06:00 — Branch: `main`
+
+### Summary
+Removed hidden/masked privacy formatting on the `SNMP Community` field so it displays and edits in plain text while keeping Web passwords and collector secrets masked.
+
+### Why
+- Operators wanted to see and edit the exact `SNMP Community` string directly in plain text in both the OLT configuration form and Configured OLTs table rather than masked `pu••••ic` or password dots.
+
+### Modified Files
+- **Modified [src/types/portal.ts](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/src/types/portal.ts) & [server/networkApi.ts](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/server/networkApi.ts):** Exposed `snmpCommunity` directly on `OltDevicePublic` via `buildOltDevicePublic` (default `'public'`) instead of masking it via `maskSecretPreview`.
+- **Modified [src/components/OltView.tsx](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/src/components/OltView.tsx):** Changed `#olt-snmp-community` input from `type="password"` to `type="text"`, prefilled `device.snmpCommunity` when editing an OLT, and rendered `device.snmpCommunity` in plain text in the OLT table.
+- **Modified [server/networkApi.test.ts](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/server/networkApi.test.ts):** Updated `buildVsolOltPublicSnapshot` assertions to expect unmasked `snmpCommunity` while preserving `webPassword` masking.
+
+### Verification Notes
+- Verified with `npx.cmd tsx --test server\*.test.ts src\utils\*.test.ts` (89/89 passing), `npm.cmd run lint` (`tsc --noEmit`), and `npm.cmd run build` (`vite build`).
+
+## 2026-12-10 17:05 +06:00 — Branch: `main`
+
+### Summary
+Fixed OLT connection workflows when adding or testing an OLT ("OLT ডিভাইস খুঁজে পাওয়া যায়নি"), added direct form `Test Connection` and `Save & Connect OLT`, added HTTP port reachability hints on SNMP failure, and added automatic stale-ID state recovery in `OltView.tsx`.
+
+### Why
+- `handleSaveOlt` checked `editingId` instead of resolved `editingDevice`, and OLT actions returning `404 OLT ডিভাইস খুঁজে পাওয়া যায়নি` left stale UI IDs cached instead of refreshing `/api/olt/status`.
+- The Add OLT form only offered `Save OLT` without testing/connecting or probing HTTP API endpoints (`mode === 'api'`), and `POST /api/olt/devices/:id/test` previously ignored HTTP API mode.
+
+### Modified Files
+- **Modified [server/app.ts](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/server/app.ts):** Added `POST /api/olt/test` (`testStoredOrDraftOlt` supporting SNMP & HTTP API + TCP HTTP reachability diagnostics on SNMP failures), updated `POST /api/olt/devices/:id/test` to use `testStoredOrDraftOlt`, added `deviceId` in create/update responses, marked stale ID 404 responses with `staleOlt: true`, and switched OLT device write/test/sync handlers to `await persistDatabase(db)`.
+- **Modified [src/api/client.ts](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/src/api/client.ts):** Added `testOltConnection` calling `POST /api/olt/test` and typed `deviceId` on create/update OLT responses.
+- **Modified [src/components/OltView.tsx](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/src/components/OltView.tsx) & [src/components/OltDashboardView.tsx](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/src/components/OltDashboardView.tsx):** Added `Test Connection` button inside the form, changed submit to `Save & Connect OLT` (saves OLT first and immediately attempts live sync), added `recoverIfStaleOltError` auto-refresh on 404 errors, checked `editingDevice` before sending `PUT`, and highlighted `+ Connect OLT` in Dashboard when no OLT is configured.
+- **Modified [server/mikrotikClient.test.ts](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/server/mikrotikClient.test.ts):** Added Windows `maxRetries` cleanup tolerance around temp webhook directory removal.
+
+### Verification Notes
+- Verified with `npx.cmd tsx --test server\*.test.ts src\utils\*.test.ts` (89/89 passing), `npm.cmd run lint` (`tsc --noEmit`), and `npm.cmd run build` (`vite build`).
+
 ## 2026-12-10 16:29 +06:00 — Branch: `main`
 
 ### Summary

@@ -324,10 +324,9 @@ test('multi-OLT snapshot & mergeIncomingVsolOnus isolate per-OLT ONUs and mask w
   assert.equal(snap.olts.length, 1);
   assert.equal(snap.olts[0].hasWebPassword, true);
   assert.equal(snap.olts[0].hasSnmpCommunity, true);
-  assert.ok(snap.olts[0].snmpCommunityPreview.includes('••••'));
+  assert.equal(snap.olts[0].snmpCommunity, 'public');
   assert.equal(snap.olts[0].onuCount, 1);
   assert.equal((snap.olts[0] as unknown as Record<string, unknown>).webPassword, undefined);
-  assert.equal((snap.olts[0] as unknown as Record<string, unknown>).snmpCommunity, undefined);
 });
 
 test('Customer ID (15000) or PPPoE (bakkar15000@sp) matches MikroTik, carries MAC to OLT ONU ledger, and updates full telemetry', () => {

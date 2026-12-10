@@ -658,10 +658,14 @@ export function OltDashboardView({
             <button
               type="button"
               onClick={onOpenOltApi}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-700 px-3 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap"
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold whitespace-nowrap ${
+                networkSummary?.oltConfigured
+                  ? 'border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200'
+                  : 'bg-sky-600 hover:bg-sky-700 text-white shadow-sm'
+              }`}
             >
               <Settings className="h-3.5 w-3.5" />
-              OLT API
+              {networkSummary?.oltConfigured ? 'OLT API' : 'Connect OLT'}
             </button>
           )}
 

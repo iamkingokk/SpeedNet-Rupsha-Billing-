@@ -38,7 +38,12 @@ import {
   normalizeOltVendor,
   pollOltViaSnmp,
   sanitizeOltHostInput,
+  validateOltHostTarget,
 } from './oltSnmp.js';
+import {
+  pollOltViaTelnetFallback,
+  pollOltViaWebHttpFallback,
+} from './oltWebTelnet.js';
 
 export const DEFAULT_SYSLOG_TOPICS: MikrotikSyslogTopic[] = [
   'info',
@@ -405,7 +410,7 @@ export function buildOltDevicePublic(
     name: device.name,
     ipHost: device.ipHost,
     vendor: device.vendor,
-    snmpCommunityPreview: maskSecretPreview(device.snmpCommunity || 'public'),
+    snmpCommunity: device.snmpCommunity || 'public',
     hasSnmpCommunity: Boolean(device.snmpCommunity),
     snmpPort: device.snmpPort || 161,
     snmpProfile: device.snmpProfile || 'v2c',
@@ -1495,6 +1500,8 @@ export async function pollStoredOltDevice(
   }
 
   if (device.mode === 'api') {
+    const hostCheck = await validateOltHostTarget(device.ipHost, options);
+    if (!hostCheck.ok) return hostCheck;
     const baseUrl = buildOltHttpBaseUrl(device);
     if (!baseUrl) {
       return { ok: false, error: `${device.name}-এর IP/Host সেট করা নেই।` };
@@ -1506,11 +1513,29 @@ export async function pollStoredOltDevice(
       password: device.webPassword || '',
       allowPrivateLan: options?.allowPrivateLan,
     });
-    if (!res.ok) return res;
-    return { ok: true, onus: stampOnus(res.onus) };
+    if (res.ok && res.onus.length > 0) {
+      return { ok: true, onus: stampOnus(res.onus) };
+    }
+    const webRes = await pollOltViaWebHttpFallback({
+      host: hostCheck.host,
+      httpPort: Number(device.httpPort) || 80,
+      vendor: device.vendor,
+      username: device.webTelnetUser || '',
+      password: device.webPassword || '',
+      customPath: device.opticalEndpointPath,
+    });
+    if (webRes.ok) {
+      return {
+        ok: true,
+        sysName: device.name,
+        sysDescr: `${device.vendor} Web HTTP (${webRes.matchedUrl})`,
+        onus: stampOnus(webRes.onus),
+      };
+    }
+    return res.ok ? { ok: true, onus: stampOnus(res.onus) } : { ok: false, error: `${res.error} | ${webRes.error}` };
   }
 
-  // Primary SNMP mode (v2c / v1 / vendor OID profile)
+  // Primary SNMP mode (tries SNMP v2c + automatic v1 fallback)
   const snmpRes = await pollOltViaSnmp(
     {
       id: device.id,
@@ -1524,7 +1549,7 @@ export async function pollStoredOltDevice(
     },
     options
   );
-  if (snmpRes.ok) {
+  if (snmpRes.ok && snmpRes.onus.length > 0) {
     return {
       ok: true,
       sysName: snmpRes.sysName,
@@ -1533,21 +1558,58 @@ export async function pollStoredOltDevice(
     };
   }
 
-  // Optional HTTP fallback if opticalEndpointPath was explicitly customized alongside SNMP
-  if (device.opticalEndpointPath && device.opticalEndpointPath !== '/api/olt/onus' && device.ipHost) {
-    const baseUrl = buildOltHttpBaseUrl(device);
-    if (baseUrl) {
-      const httpRes = await pullVsolOltOnus({
-        apiUrl: baseUrl,
-        opticalEndpointPath: device.opticalEndpointPath,
-        username: device.webTelnetUser || '',
-        password: device.webPassword || '',
-        allowPrivateLan: options?.allowPrivateLan,
-      });
-      if (httpRes.ok) {
-        return { ok: true, onus: stampOnus(httpRes.onus) };
-      }
+  // When SNMP timed out OR returned 0 vendor-OID ONUs, automatically try HTTP Web Panel & Telnet CLI
+  const hostCheck = await validateOltHostTarget(device.ipHost, options);
+  if (hostCheck.ok) {
+    const httpRes = await pollOltViaWebHttpFallback({
+      host: hostCheck.host,
+      httpPort: Number(device.httpPort) || 80,
+      vendor: device.vendor,
+      username: device.webTelnetUser || '',
+      password: device.webPassword || '',
+      customPath: device.opticalEndpointPath,
+    });
+    if (httpRes.ok) {
+      return {
+        ok: true,
+        sysName: snmpRes.ok ? snmpRes.sysName : device.name,
+        sysDescr: `${device.vendor} Web HTTP Fallback (${httpRes.matchedUrl})`,
+        onus: stampOnus(httpRes.onus),
+      };
     }
+
+    const telnetRes = device.webTelnetUser?.trim()
+      ? await pollOltViaTelnetFallback({
+          host: hostCheck.host,
+          port: 23,
+          vendor: device.vendor,
+          username: device.webTelnetUser || '',
+          password: device.webPassword || '',
+        })
+      : null;
+    if (telnetRes?.ok) {
+      return {
+        ok: true,
+        sysName: snmpRes.ok ? snmpRes.sysName : device.name,
+        sysDescr: `${device.vendor} Telnet CLI Fallback`,
+        onus: stampOnus(telnetRes.onus),
+      };
+    }
+
+    if (snmpRes.ok) {
+      return {
+        ok: true,
+        sysName: snmpRes.sysName,
+        sysDescr: snmpRes.sysDescr,
+        onus: stampOnus(snmpRes.onus),
+      };
+    }
+
+    const extraNotes = [httpRes.error, telnetRes?.error].filter(Boolean).join(' · ');
+    return {
+      ok: false,
+      error: `${snmpRes.error}${extraNotes ? ` | ${extraNotes}` : ''}`,
+    };
   }
 
   return snmpRes;

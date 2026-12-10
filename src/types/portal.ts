@@ -202,7 +202,8 @@ export interface OltDevicePublic {
   name: string;
   ipHost: string;
   vendor: OltVendor;
-  snmpCommunityPreview: string;
+  snmpCommunity: string;
+  snmpCommunityPreview?: string;
   hasSnmpCommunity: boolean;
   snmpPort: number;
   snmpProfile: string;

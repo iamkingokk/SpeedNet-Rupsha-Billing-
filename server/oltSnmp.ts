@@ -638,14 +638,64 @@ export function buildOnusFromSnmpWalk(params: {
   return result;
 }
 
-function createSnmpSession(target: OltSnmpPollTarget): snmp.Session {
-  const isV1 = /\bv1\b/i.test(target.snmpProfile);
+function createSnmpSession(
+  target: OltSnmpPollTarget,
+  options?: { version?: number; timeoutMs?: number }
+): snmp.Session {
+  const isV1 = options?.version !== undefined
+    ? options.version === snmp.Version1
+    : /\bv1\b/i.test(target.snmpProfile);
   return snmp.createSession(target.ipHost, target.snmpCommunity || 'public', {
     port: target.snmpPort || 161,
     version: isV1 ? snmp.Version1 : snmp.Version2c,
-    timeout: 4000,
+    timeout: options?.timeoutMs ?? 3500,
     retries: 1,
   });
+}
+
+function isSnmpTimeoutLikeError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /timed?\s*out|timeout/i.test(msg);
+}
+
+async function connectSnmpSessionWithFallback(target: OltSnmpPollTarget): Promise<{
+  session: snmp.Session;
+  sysName: string;
+  sysDescr: string;
+}> {
+  const explicitV1 = /\bv1\b/i.test(target.snmpProfile);
+  const versionsToTry = explicitV1 ? [snmp.Version1] : [snmp.Version2c, snmp.Version1];
+  let lastErr: unknown = null;
+
+  for (let i = 0; i < versionsToTry.length; i += 1) {
+    const version = versionsToTry[i];
+    const session = createSnmpSession(target, {
+      version,
+      timeoutMs: i === 0 ? 3500 : 2500,
+    });
+    try {
+      const sysInfo = await snmpGetAsync(session, [
+        '1.3.6.1.2.1.1.5.0',
+        '1.3.6.1.2.1.1.1.0',
+        '1.3.6.1.2.1.1.3.0',
+      ]);
+      const sysName = normalizeSnmpText(sysInfo['1.3.6.1.2.1.1.5.0']) || target.name;
+      const sysDescr = normalizeSnmpText(sysInfo['1.3.6.1.2.1.1.1.0']) || `${target.vendor} OLT`;
+      return { session, sysName, sysDescr };
+    } catch (err) {
+      lastErr = err;
+      try {
+        session.close();
+      } catch {
+        // ignore close errors
+      }
+      if (!isSnmpTimeoutLikeError(err)) {
+        break;
+      }
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error('SNMP request timed out');
 }
 
 function snmpGetAsync(session: snmp.Session, oids: string[]): Promise<Record<string, unknown>> {
@@ -713,25 +763,26 @@ export async function testOltSnmpConnection(
   const hostCheck = await validateOltHostTarget(target.ipHost, options);
   if (!hostCheck.ok) return hostCheck;
 
-  const session = createSnmpSession({ ...target, ipHost: hostCheck.host });
+  let session: snmp.Session | null = null;
   try {
-    const sysInfo = await snmpGetAsync(session, ['1.3.6.1.2.1.1.5.0', '1.3.6.1.2.1.1.1.0']);
-    const sysName = normalizeSnmpText(sysInfo['1.3.6.1.2.1.1.5.0']) || target.name;
-    const sysDescr = normalizeSnmpText(sysInfo['1.3.6.1.2.1.1.1.0']) || `${target.vendor} OLT`;
-    return { ok: true, sysName, sysDescr };
+    const conn = await connectSnmpSessionWithFallback({ ...target, ipHost: hostCheck.host });
+    session = conn.session;
+    return { ok: true, sysName: conn.sysName, sysDescr: conn.sysDescr };
   } catch (err) {
     return {
       ok: false,
       error:
         err instanceof Error
-          ? `${target.name} (${target.vendor}) SNMP কানেকশন ব্যর্থ: ${err.message}`
+          ? `${target.name} (${target.vendor}) SNMP (v2c/v1 :${Number(target.snmpPort) || 161}) কানেকশন ব্যর্থ: ${err.message}`
           : `${target.name} SNMP কানেকশন ব্যর্থ হয়েছে।`,
     };
   } finally {
-    try {
-      session.close();
-    } catch {
-      // ignore close errors
+    if (session) {
+      try {
+        session.close();
+      } catch {
+        // ignore close errors
+      }
     }
   }
 }
@@ -747,12 +798,11 @@ export async function pollOltViaSnmp(
   if (!hostCheck.ok) return hostCheck;
 
   const cleanTarget: OltSnmpPollTarget = { ...target, ipHost: hostCheck.host };
-  const session = createSnmpSession(cleanTarget);
+  let session: snmp.Session | null = null;
 
   try {
-    const sysInfo = await snmpGetAsync(session, ['1.3.6.1.2.1.1.5.0', '1.3.6.1.2.1.1.1.0']);
-    const sysName = normalizeSnmpText(sysInfo['1.3.6.1.2.1.1.5.0']) || target.name;
-    const sysDescr = normalizeSnmpText(sysInfo['1.3.6.1.2.1.1.1.0']) || `${target.vendor} OLT`;
+    const conn = await connectSnmpSessionWithFallback(cleanTarget);
+    session = conn.session;
 
     const branches = getVendorWalkBranches(target.vendor);
     const allEntries: SnmpWalkEntry[] = [];
@@ -762,20 +812,22 @@ export async function pollOltViaSnmp(
     }
 
     const onus = buildOnusFromSnmpWalk({ target: cleanTarget, entries: allEntries });
-    return { ok: true, sysName, sysDescr, onus };
+    return { ok: true, sysName: conn.sysName, sysDescr: conn.sysDescr, onus };
   } catch (err) {
     return {
       ok: false,
       error:
         err instanceof Error
-          ? `${target.name} (${target.vendor}) SNMP পোলিং ব্যর্থ: ${err.message}`
+          ? `${target.name} (${target.vendor}) SNMP (v2c/v1 :${Number(target.snmpPort) || 161}) পোলিং ব্যর্থ: ${err.message}`
           : `${target.name} থেকে SNMP ডাটা আনা যায়নি।`,
     };
   } finally {
-    try {
-      session.close();
-    } catch {
-      // ignore close errors
+    if (session) {
+      try {
+        session.close();
+      } catch {
+        // ignore close errors
+      }
     }
   }
 }

@@ -849,7 +849,35 @@ export const api = {
     mode?: OltConnectionMode;
     opticalEndpointPath?: string;
   }) =>
-    apiFetch<{ ok: boolean; message: string; snapshot: VsolOltStatusSnapshot }>('/api/olt/devices', {
+    apiFetch<{ ok: boolean; deviceId?: string; message: string; snapshot: VsolOltStatusSnapshot }>(
+      '/api/olt/devices',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  testOltConnection: (payload: {
+    deviceId?: string;
+    clientOwner?: string;
+    name?: string;
+    ipHost: string;
+    vendor: OltVendor;
+    snmpCommunity?: string;
+    snmpPort?: number;
+    snmpProfile?: string;
+    webTelnetUser?: string;
+    webPassword?: string;
+    httpPort?: number;
+    mode?: OltConnectionMode;
+    opticalEndpointPath?: string;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      sysName?: string;
+      sysDescr?: string;
+      message: string;
+    }>('/api/olt/test', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -872,7 +900,7 @@ export const api = {
       opticalEndpointPath?: string;
     }
   ) =>
-    apiFetch<{ ok: boolean; message: string; snapshot: VsolOltStatusSnapshot }>(
+    apiFetch<{ ok: boolean; deviceId?: string; message: string; snapshot: VsolOltStatusSnapshot }>(
       `/api/olt/devices/${encodeURIComponent(id)}`,
       {
         method: 'PUT',

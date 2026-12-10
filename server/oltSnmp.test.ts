@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import {
   buildOnusFromSnmpWalk,
   decodeOpticalDbmValue,
@@ -7,7 +9,8 @@ import {
   normalizeOltVendor,
   sanitizeOltHostInput,
   validateOltHostTarget,
-} from './oltSnmp';
+} from './oltSnmp.js';
+import { parseTelnetOnuOutput, pollOltViaWebHttpFallback } from './oltWebTelnet.js';
 
 test('normalizeOltVendor normalizes C-Data, HSGQ, VSOL, and BDCOM', () => {
   assert.equal(normalizeOltVendor('c-data'), 'C-Data');
@@ -155,4 +158,64 @@ test('buildOnusFromSnmpWalk parses C-Data, VSOL GPON, and HSGQ SNMP tables', () 
   assert.equal(hsgq[0].macOrSn, 'AA:BB:CC:DD:EE:FF');
   assert.equal(hsgq[0].onuRxDbm, -18.9);
   assert.equal(hsgq[0].distanceMeters, 510);
+});
+
+test('parseTelnetOnuOutput parses BDCOM/VSOL CLI ONU tables with MAC, status, dBm, and distance', () => {
+  const cliText = `
+    EPON0/1:1   e067.b311.2233   online   -19.45 dBm   420m
+    EPON0/1:2   b4a5.ac44.5566   los      -32.10 dBm   1.2km
+    EPON0/2:3   4c:5e:0c:77:88:99   dying-gasp   -26.00 dBm   310m
+  `;
+  const onus = parseTelnetOnuOutput(cliText, 'BDCOM');
+  assert.equal(onus.length, 3);
+  assert.equal(onus[0].ponPort, 'EPON0/1');
+  assert.equal(onus[0].onuId, '1');
+  assert.equal(onus[0].macOrSn, 'E0:67:B3:11:22:33');
+  assert.equal(onus[0].status, 'Online');
+  assert.equal(onus[0].onuRxDbm, -19.45);
+  assert.equal(onus[0].distanceMeters, 420);
+
+  assert.equal(onus[1].status, 'LOS');
+  assert.equal(onus[1].distanceMeters, 1200);
+  assert.equal(onus[2].status, 'DyingGasp');
+});
+
+test('pollOltViaWebHttpFallback extracts vendor HTML/JSON ONUs when SNMP times out', async () => {
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/action/onuinfo.html') {
+      res.setHeader('Content-Type', 'text/html');
+      res.end(`
+        <table>
+          <tr><th>Port</th><th>ONU</th><th>MAC</th><th>Status</th><th>Rx Power</th><th>Dist</th></tr>
+          <tr><td>EPON0/1</td><td>4</td><td>AA:BB:CC:11:22:33</td><td>Online</td><td>-20.15 dBm</td><td>550 m</td></tr>
+        </table>
+      `);
+      return;
+    }
+    res.statusCode = 404;
+    res.end('Not found');
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.address() as AddressInfo;
+
+  try {
+    const res = await pollOltViaWebHttpFallback({
+      host: '127.0.0.1',
+      httpPort: port,
+      vendor: 'VSOL',
+      username: 'admin',
+      password: 'pw',
+    });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.matchedUrl, '/action/onuinfo.html');
+      assert.equal(res.onus.length, 1);
+      assert.equal(res.onus[0].macOrSn, 'AA:BB:CC:11:22:33');
+      assert.equal(res.onus[0].onuRxDbm, -20.15);
+      assert.equal(res.onus[0].distanceMeters, 550);
+    }
+  } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
 });
