@@ -71,6 +71,7 @@ interface OltFormState {
   enabled: boolean;
   mode: OltConnectionMode;
   opticalEndpointPath: string;
+  ponPortCount: string;
 }
 
 const DEFAULT_FORM: OltFormState = {
@@ -87,6 +88,7 @@ const DEFAULT_FORM: OltFormState = {
   enabled: true,
   mode: 'snmp',
   opticalEndpointPath: '/api/olt/onus',
+  ponPortCount: '',
 };
 
 export function OltView({ onOnusChange, onNetworkUpdated, onOpenOltDashboard }: OltViewProps) {
@@ -221,6 +223,7 @@ ${oltLine}    "onus": [
       enabled: Boolean(device.enabled),
       mode: device.mode || 'snmp',
       opticalEndpointPath: device.opticalEndpointPath || '/api/olt/onus',
+      ponPortCount: device.ponPortCount ? String(device.ponPortCount) : '',
     });
     setShowPassword(false);
     setShowAdvancedMode(device.mode !== 'snmp');
@@ -326,6 +329,7 @@ ${oltLine}    "onus": [
           enabled: form.enabled,
           mode: form.mode,
           opticalEndpointPath: form.opticalEndpointPath.trim() || '/api/olt/onus',
+          ponPortCount: form.ponPortCount ? Number(form.ponPortCount) : null,
         });
         applySnapshot(res.snapshot);
         savedDeviceId = res.deviceId || editingDevice.id;
@@ -345,6 +349,7 @@ ${oltLine}    "onus": [
           enabled: form.enabled,
           mode: form.mode,
           opticalEndpointPath: form.opticalEndpointPath.trim() || '/api/olt/onus',
+          ...(form.ponPortCount ? { ponPortCount: Number(form.ponPortCount) } : {}),
         });
         applySnapshot(res.snapshot);
         savedDeviceId = res.deviceId || res.snapshot.olts[res.snapshot.olts.length - 1]?.id;
@@ -934,8 +939,31 @@ ${oltLine}    "onus": [
                 />
               </div>
 
-              {/* 11. Enable Toggle + Advanced mode link */}
-              <div className="md:col-span-2 flex flex-wrap items-center justify-between gap-3 pt-4">
+              {/* 11. OLT PON Port Count */}
+              <div>
+                <label
+                  htmlFor="olt-pon-port-count"
+                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  OLT PON Ports
+                </label>
+                <select
+                  id="olt-pon-port-count"
+                  value={form.ponPortCount}
+                  onChange={(e) => setForm((p) => ({ ...p, ponPortCount: e.target.value }))}
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm font-semibold"
+                >
+                  <option value="">Auto (Detect via SNMP)</option>
+                  <option value="2">2 PON Ports</option>
+                  <option value="4">4 PON Ports</option>
+                  <option value="8">8 PON Ports</option>
+                  <option value="16">16 PON Ports</option>
+                  <option value="32">32 PON Ports</option>
+                </select>
+              </div>
+
+              {/* 12. Enable Toggle + Advanced mode link */}
+              <div className="md:col-span-2 xl:col-span-1 flex flex-wrap items-center justify-between gap-3 pt-4">
                 <label className="inline-flex items-center gap-2.5 cursor-pointer text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-200">
                   <input
                     id="olt-enabled-toggle"
@@ -1170,9 +1198,16 @@ ${oltLine}    "onus": [
                         </p>
                       </td>
                       <td className="py-3 px-3">
-                        <p className="font-mono-num font-bold text-sky-700 dark:text-sky-300">
-                          {device.onuCount} ONUs
-                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="font-mono-num font-bold text-sky-700 dark:text-sky-300">
+                            {device.onuCount} ONUs
+                          </p>
+                          {(device.ponPortCount || (device.ponPorts && device.ponPorts.length > 0)) && (
+                            <span className="rounded-md bg-emerald-500/12 border border-emerald-500/30 px-1.5 py-0.5 text-[10px] font-extrabold text-emerald-700 dark:text-emerald-300">
+                              {device.ponPortCount || device.ponPorts?.length} PON
+                            </span>
+                          )}
+                        </div>
                         {device.lastError ? (
                           <p
                             title={device.lastError}

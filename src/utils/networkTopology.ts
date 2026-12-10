@@ -230,8 +230,8 @@ interface InternalTreeNode {
 }
 
 const NODE_DIMENSIONS: Record<TopologyNodeKind, { width: number; height: number }> = {
-  olt: { width: 178, height: 68 },
-  pon: { width: 206, height: 64 },
+  olt: { width: 204, height: 72 },
+  pon: { width: 248, height: 74 },
   tj: { width: 196, height: 66 },
   onu: { width: 222, height: 66 },
   more: { width: 138, height: 34 },
@@ -709,7 +709,120 @@ export function buildNetworkTopologyGraph(
     return true;
   }
 
+  // Reconcile full OLT PON port list (SNMP-discovered + configured oltPonPortCount) so all physical OLT ports render
+  const hardwarePorts: string[] = [];
+  const seenHwPorts = new Set<string>();
+  const addHwPort = (rawPort: string) => {
+    const clean = String(rawPort || '').trim().toUpperCase();
+    if (!clean || seenHwPorts.has(clean)) return;
+    seenHwPorts.add(clean);
+    hardwarePorts.push(clean);
+  };
+
+  for (const p of networkSummary?.oltPonPorts || []) {
+    addHwPort(p);
+  }
+  const targetOltPortCount = Number(networkSummary?.oltPonPortCount || 0);
+  if (targetOltPortCount > hardwarePorts.length) {
+    const samplePort =
+      hardwarePorts[0] ||
+      summary.ponBreakdown[0]?.ponPort ||
+      branchBuckets.find((b) => b.ponPort)?.ponPort ||
+      '';
+    const slotPrefixMatch = /^([a-z]+\d+(?:\/\d+)*\/)\d+$/i.exec(samplePort.trim());
+    const prefix = slotPrefixMatch
+      ? slotPrefixMatch[1].toUpperCase()
+      : /gpon/i.test(String(networkSummary?.oltModel || ''))
+        ? 'GPON0/'
+        : 'EPON0/';
+    const coveredIndices = new Set<number>();
+    for (const p of hardwarePorts) {
+      const m = /(\d+)$/.exec(p);
+      if (m) coveredIndices.add(Number(m[1]));
+    }
+    for (let idx = 1; idx <= targetOltPortCount; idx += 1) {
+      if (!coveredIndices.has(idx)) {
+        addHwPort(`${prefix}${idx}`);
+      }
+    }
+  }
+
+  if (hardwarePorts.length > 0) {
+    const extractIdx = (val: string | null | undefined): number | null => {
+      if (!val) return null;
+      const m = /(\d+)$/.exec(val.trim());
+      return m ? Number(m[1]) : null;
+    };
+
+    for (const hwPort of hardwarePorts) {
+      const existingByPort = branchBuckets.find(
+        (b) => b.ponPort && b.ponPort.toUpperCase() === hwPort
+      );
+      if (existingByPort) continue;
+
+      const hwSlotIdx = extractIdx(hwPort);
+      const matchPortalBucket =
+        hwSlotIdx !== null
+          ? branchBuckets.find(
+              (b) =>
+                b.branchId !== 'pon::unassigned' &&
+                !b.ponPort &&
+                b.portalPonId &&
+                (extractIdx(b.ponName) === hwSlotIdx || extractIdx(b.portalPonId) === hwSlotIdx)
+            )
+          : undefined;
+
+      if (matchPortalBucket) {
+        matchPortalBucket.ponPort = hwPort;
+        branchByPonPort.set(hwPort, matchPortalBucket);
+      } else {
+        const created: PonBranchBucket = {
+          branchId: `pon::port::${hwPort}`,
+          portalPonId: null,
+          ponPort: hwPort,
+          ponName: hwPort,
+          description: networkSummary?.oltName ? `${networkSummary.oltName} Port` : 'OLT Port',
+          tjBoxes: [],
+          leafItems: [],
+        };
+        branchBuckets.push(created);
+        branchByPonPort.set(hwPort, created);
+      }
+    }
+
+    branchBuckets.sort((a, b) => {
+      if (a.branchId === 'pon::unassigned') return 1;
+      if (b.branchId === 'pon::unassigned') return -1;
+      const keyA = a.ponPort || a.ponName;
+      const keyB = b.ponPort || b.ponName;
+      return keyA.localeCompare(keyB, undefined, { numeric: true });
+    });
+
+    ponOptions.splice(
+      0,
+      ponOptions.length,
+      ...branchBuckets
+        .filter((b) => b.branchId !== 'pon::unassigned')
+        .map((b) => ({
+          id: b.branchId,
+          label:
+            b.ponPort && b.portalPonId && b.ponPort !== b.ponName
+              ? `${b.ponPort} · ${b.ponName}`
+              : b.ponName,
+          ponPort: b.ponPort,
+          portalPonId: b.portalPonId,
+        }))
+    );
+  }
+
   // Build OLT Root InternalTreeNode
+  const realPonBuckets = branchBuckets.filter((b) => b.branchId !== 'pon::unassigned');
+  const activePonPortCount = realPonBuckets.filter((b) => {
+    const total = b.ponBreakdown?.total ?? b.leafItems.length;
+    const online =
+      b.ponBreakdown?.online ?? b.leafItems.filter((l) => l.onuStatus === 'Online').length;
+    return online > 0 || total > 0;
+  }).length;
   const oltModel = networkSummary?.oltModel || 'VSOL EPON';
   const oltRootId = 'olt::root';
   const oltNode: InternalTreeNode = {
@@ -718,9 +831,9 @@ export function buildNetworkTopologyGraph(
     parentId: null,
     ancestorIds: [],
     ...NODE_DIMENSIONS.olt,
-    title: 'OLT-01',
-    subtitle: oltModel,
-    meta: `${summary.totals.onlineOnus}/${summary.totals.totalOnus} Online`,
+    title: networkSummary?.oltName || 'OLT-01',
+    subtitle: `${oltModel} · ${realPonBuckets.length} PON`,
+    meta: `${activePonPortCount}/${realPonBuckets.length} Active · ${summary.totals.onlineOnus}/${summary.totals.totalOnus} ONUs`,
     status:
       summary.totals.totalOnus === 0
         ? networkSummary?.oltConfigured
@@ -732,15 +845,15 @@ export function buildNetworkTopologyGraph(
             ? 'warning'
             : 'online',
     hasCollapsibleChildren: false,
-    matchesSearch: buildTextMatchesQuery(['OLT-01', oltModel], qLower),
+    matchesSearch: buildTextMatchesQuery(['OLT-01', networkSummary?.oltName, oltModel], qLower),
     oltData: {
-      label: 'OLT-01',
+      label: networkSummary?.oltName || 'OLT-01',
       model: oltModel,
       totalOnus: summary.totals.totalOnus,
       onlineOnus: summary.totals.onlineOnus,
       offlineOrLos: summary.totals.offlineOrLosTotal,
       alerts: summary.totals.activeAlerts,
-      ponCount: branchBuckets.length,
+      ponCount: realPonBuckets.length,
       tjCount: Math.max(summary.totals.tjCount, tjBoxes.length),
       avgDistanceMeters: summary.totals.avgDistanceMeters,
     },
@@ -1195,7 +1308,7 @@ export function buildNetworkTopologyGraph(
     }
 
     const keepEmptyPon =
-      ponFilter === 'all' &&
+      (ponFilter === 'all' || ponFilter === bucket.branchId || (bucket.ponPort && ponFilter === bucket.ponPort)) &&
       areaFilter === 'all' &&
       statusFilter === 'all' &&
       ponChildNodes.length === 0 &&
@@ -1242,14 +1355,28 @@ export function buildNetworkTopologyGraph(
         ? `${bucket.ponPort} · ${bucket.ponName}`
         : bucket.ponName;
     const areaList = Array.from(ponAreaSet).sort((a, b) => a.localeCompare(b));
-    const ponSubtitleParts = [
-      `${onlineInBucket}/${totalInBucket} ONUs`,
-      pb?.avgOnuRxDbm !== null && pb?.avgOnuRxDbm !== undefined
-        ? formatDbm(pb.avgOnuRxDbm)
+    const connectedLabel =
+      totalInBucket > 0
+        ? `${totalInBucket} ONU${totalInBucket === 1 ? '' : 's'} Connected (${onlineInBucket} Online)`
+        : '0 ONUs Connected';
+    const ponMetaParts = [
+      pb?.avgOnuRxDbm !== null && pb?.avgOnuRxDbm !== undefined ? formatDbm(pb.avgOnuRxDbm) : '',
+      pb && pb.offlineOrLos > 0
+        ? `LOS/Off: ${pb.offlineOrLos}`
         : areaList.length > 0
           ? areaList.slice(0, 2).join(', ')
-          : bucket.description || 'PON Port',
-    ];
+          : totalInBucket > 0
+            ? `${tjGroupsByKey.size} TJs`
+            : bucket.description || 'Port Idle · Ready',
+    ].filter(Boolean);
+
+    const ponBadge = isPonCollapsed
+      ? 'Collapsed'
+      : onlineInBucket > 0
+        ? `ACTIVE · ${onlineInBucket}`
+        : totalInBucket > 0
+          ? `${totalInBucket} DOWN`
+          : 'IDLE';
 
     const ponPayload: TopologyPonPayload = {
       branchId: bucket.branchId,
@@ -1276,9 +1403,9 @@ export function buildNetworkTopologyGraph(
       ancestorIds: [oltRootId],
       ...NODE_DIMENSIONS.pon,
       title: ponDisplayTitle,
-      subtitle: ponSubtitleParts.filter(Boolean).join(' · '),
-      meta: pb ? `LOS/Off: ${pb.offlineOrLos}` : `${tjGroupsByKey.size} TJs`,
-      badge: isPonCollapsed ? `Collapsed` : undefined,
+      subtitle: connectedLabel,
+      meta: ponMetaParts.join(' · '),
+      badge: ponBadge,
       status: ponStatus,
       hasCollapsibleChildren: ponChildNodes.length > 0 || isPonCollapsed || bucket.leafItems.length > 0 || topLevelTjs.length > 0,
       isCollapsed: isPonCollapsed,

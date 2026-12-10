@@ -757,8 +757,13 @@ export function NetworkDiagramView({
               {graph.stats.totalNodes} nodes
             </span>
             <span className="hidden sm:inline-flex items-center gap-1 rounded-full bg-white/75 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-700/70 px-2.5 py-0.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-              {graph.stats.ponCount} PON · {graph.stats.tjCount} TJ/Splitters · {graph.stats.onuCount}{' '}
-              ONUs
+              {
+                graph.nodes.filter(
+                  (n) => n.kind === 'pon' && ((n.ponData?.onlineOnus ?? 0) > 0 || (n.ponData?.totalOnus ?? 0) > 0)
+                ).length
+              }
+              /{graph.stats.ponCount} Active PON · {graph.stats.tjCount} TJ/Splitters ·{' '}
+              {graph.stats.onuCount} ONUs
             </span>
           </div>
 
@@ -998,6 +1003,74 @@ export function NetworkDiagramView({
             )}
           </div>
         )}
+
+        {/* OLT PON Ports Live Signal Overview Strip */}
+        {(() => {
+          const ponPortNodes = graph.nodes.filter((n) => n.kind === 'pon' && n.ponData);
+          if (ponPortNodes.length === 0) return null;
+          const activeCount = ponPortNodes.filter(
+            (n) => (n.ponData?.onlineOnus ?? 0) > 0 || (n.ponData?.totalOnus ?? 0) > 0
+          ).length;
+          return (
+            <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-200/60 dark:border-slate-700/50">
+              <span className="text-[11px] font-extrabold uppercase tracking-wide text-slate-500 dark:text-slate-400 mr-1">
+                OLT Ports ({activeCount}/{ponPortNodes.length} Active):
+              </span>
+              {ponPortNodes.map((pon) => {
+                const pd = pon.ponData!;
+                const isOnline = pd.onlineOnus > 0;
+                const hasAnyOnu = pd.totalOnus > 0;
+                const isFocused = ponFilter === pd.branchId || selectedNodeId === pon.id;
+                return (
+                  <button
+                    key={`strip-${pon.id}`}
+                    type="button"
+                    onClick={() => {
+                      setSelectedNodeId(pon.id);
+                      const cx = viewportSize.width / 2;
+                      const cy = viewportSize.height / 2;
+                      setPan({
+                        x: Math.round(cx - (pon.x + pon.width / 2) * zoom),
+                        y: Math.round(cy - (pon.y + pon.height / 2) * zoom),
+                      });
+                    }}
+                    title={
+                      hasAnyOnu
+                        ? `${pon.title}: ${pd.totalOnus} ONUs Connected (${pd.onlineOnus} Online)`
+                        : `${pon.title}: 0 ONUs Connected (Idle)`
+                    }
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-bold transition-all ${
+                      isFocused
+                        ? 'ring-2 ring-blue-500/40 border-blue-500 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-200'
+                        : isOnline
+                          ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/20'
+                          : hasAnyOnu
+                            ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20'
+                            : 'border-slate-200/90 dark:border-slate-700 bg-white/70 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400 hover:border-slate-400'
+                    }`}
+                  >
+                    {isOnline ? (
+                      <span className="relative flex h-2 w-2 shrink-0">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                        <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+                      </span>
+                    ) : (
+                      <span
+                        className={`h-2 w-2 rounded-full shrink-0 ${
+                          hasAnyOnu ? 'bg-amber-500' : 'bg-slate-400/70'
+                        }`}
+                      />
+                    )}
+                    <span className="font-mono-num">{pd.ponPort || pd.ponName}</span>
+                    <span className="font-mono-num opacity-85">
+                      · {pd.totalOnus > 0 ? `${pd.totalOnus} ONU` : '0 ONU'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Main Canvas + Inspector Layout */}
@@ -1216,14 +1289,27 @@ export function NetworkDiagramView({
                         {node.title}
                       </p>
                       {node.badge && (
-                        <span className="shrink-0 rounded bg-rose-500/15 px-1 py-0.5 text-[9px] font-extrabold text-rose-600 dark:text-rose-300">
+                        <span
+                          className={`inline-flex items-center gap-1 shrink-0 rounded px-1.5 py-0.5 text-[9px] font-extrabold ${
+                            node.kind === 'pon' && node.badge.startsWith('ACTIVE')
+                              ? 'bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
+                              : node.kind === 'pon' && node.badge === 'IDLE'
+                                ? 'bg-slate-500/10 border border-slate-300/60 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                                : node.kind === 'pon' && node.badge.includes('DOWN')
+                                  ? 'bg-amber-500/15 border border-amber-500/35 text-amber-700 dark:text-amber-300'
+                                  : 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
+                          }`}
+                        >
+                          {node.kind === 'pon' && node.badge.startsWith('ACTIVE') && (
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                          )}
                           {node.badge}
                         </span>
                       )}
                     </div>
                     <p
                       className={`font-mono-num text-[10.5px] truncate mt-0.5 leading-tight ${
-                        node.kind === 'onu'
+                        node.kind === 'onu' || (node.kind === 'pon' && (node.ponData?.onlineOnus ?? 0) > 0)
                           ? 'font-bold text-emerald-700 dark:text-emerald-400'
                           : 'font-semibold text-slate-500 dark:text-slate-400'
                       }`}
@@ -1239,10 +1325,20 @@ export function NetworkDiagramView({
 
                   {/* Right Status Dot + Optional Branch Collapse Toggle */}
                   <div className="flex flex-col items-end justify-center gap-1 shrink-0">
-                    <span
-                      className={`h-2.5 w-2.5 rounded-full ${getStatusDotClass(node.status)}`}
-                      title={`Status: ${node.status}`}
-                    />
+                    {node.kind === 'pon' && (node.ponData?.onlineOnus ?? 0) > 0 ? (
+                      <span
+                        className="relative flex h-2.5 w-2.5"
+                        title={`Active PON: ${node.ponData?.totalOnus ?? 0} ONUs connected (${node.ponData?.onlineOnus ?? 0} Online)`}
+                      >
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                        <span className={`relative inline-flex h-2.5 w-2.5 rounded-full ${getStatusDotClass(node.status)}`} />
+                      </span>
+                    ) : (
+                      <span
+                        className={`h-2.5 w-2.5 rounded-full ${getStatusDotClass(node.status)}`}
+                        title={`Status: ${node.status}`}
+                      />
+                    )}
                     {(node.kind === 'pon' || node.kind === 'tj') && node.hasCollapsibleChildren && (
                       <button
                         type="button"
@@ -1483,9 +1579,38 @@ export function NetworkDiagramView({
             {/* PON Inspector */}
             {selectedNode.kind === 'pon' && selectedNode.ponData && (
               <div className="space-y-3">
+                <div
+                  className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs font-bold ${
+                    selectedNode.ponData.onlineOnus > 0
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                      : selectedNode.ponData.totalOnus > 0
+                        ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                        : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <span
+                      className={`h-2.5 w-2.5 rounded-full ${
+                        selectedNode.ponData.onlineOnus > 0
+                          ? 'bg-emerald-500 animate-pulse'
+                          : selectedNode.ponData.totalOnus > 0
+                            ? 'bg-amber-500'
+                            : 'bg-slate-400'
+                      }`}
+                    />
+                    {selectedNode.ponData.onlineOnus > 0
+                      ? 'PON Port Active'
+                      : selectedNode.ponData.totalOnus > 0
+                        ? 'PON Port Down / LOS'
+                        : 'PON Port Idle'}
+                  </span>
+                  <span className="font-mono-num">
+                    {selectedNode.ponData.totalOnus} ONU{selectedNode.ponData.totalOnus === 1 ? '' : 's'} Connected
+                  </span>
+                </div>
                 <div className="grid grid-cols-2 gap-2.5 text-xs">
                   <div className="rounded-xl bg-slate-50 dark:bg-slate-800/80 p-3 border border-slate-200/80 dark:border-slate-700/70">
-                    <p className="text-[11px] font-semibold text-slate-500">ONUs</p>
+                    <p className="text-[11px] font-semibold text-slate-500">ONUs Active / Total</p>
                     <p className="font-mono-num text-base font-extrabold text-slate-900 dark:text-white">
                       {selectedNode.ponData.onlineOnus}/{selectedNode.ponData.totalOnus} Online
                     </p>

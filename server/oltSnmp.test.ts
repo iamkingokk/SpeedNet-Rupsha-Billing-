@@ -6,6 +6,7 @@ import {
   buildOnusFromSnmpWalk,
   decodeOpticalDbmValue,
   decodeSnmpMacValue,
+  extractPonPortsFromSnmpWalk,
   normalizeOltVendor,
   sanitizeOltHostInput,
   validateOltHostTarget,
@@ -218,4 +219,32 @@ test('pollOltViaWebHttpFallback extracts vendor HTML/JSON ONUs when SNMP times o
   } finally {
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
+});
+
+test('extractPonPortsFromSnmpWalk discovers all physical PON ports and excludes uplinks/VLANs', () => {
+  const ports = extractPonPortsFromSnmpWalk(
+    [
+      { oid: '1.3.6.1.2.1.2.2.1.2.1', value: Buffer.from('Loopback0') },
+      { oid: '1.3.6.1.2.1.2.2.1.2.2', value: Buffer.from('vlan100') },
+      { oid: '1.3.6.1.2.1.2.2.1.2.3', value: Buffer.from('GE0/1') },
+      { oid: '1.3.6.1.2.1.2.2.1.2.4', value: Buffer.from('XGE0/1') },
+      { oid: '1.3.6.1.2.1.2.2.1.2.5', value: Buffer.from('GigabitEthernet0/2') },
+      { oid: '1.3.6.1.2.1.2.2.1.2.10', value: Buffer.from('EPON0/1') },
+      { oid: '1.3.6.1.2.1.2.2.1.2.11', value: Buffer.from('EPON0/2') },
+      { oid: '1.3.6.1.2.1.2.2.1.2.12', value: Buffer.from('EPON0/3') },
+      { oid: '1.3.6.1.2.1.2.2.1.2.13', value: Buffer.from('EPON0/4') },
+      { oid: '1.3.6.1.2.1.2.2.1.2.14', value: Buffer.from('epon-olt_0/5') },
+      { oid: '1.3.6.1.2.1.2.2.1.2.15', value: Buffer.from('PON 0/6') },
+      { oid: '1.3.6.1.2.1.2.2.1.2.201', value: Buffer.from('EPON0/2:14') },
+    ],
+    'VSOL EPON'
+  );
+  assert.deepEqual(ports, [
+    'EPON0/1',
+    'EPON0/2',
+    'EPON0/3',
+    'EPON0/4',
+    'EPON0/5',
+    'EPON0/6',
+  ]);
 });

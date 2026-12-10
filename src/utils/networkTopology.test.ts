@@ -259,3 +259,145 @@ test('buildNetworkTopologyGraph filters cleanly by PON, Area, Status, and collap
   const tj01Collapsed = collapsedGraph.nodes.find((n) => n.kind === 'tj' && n.tjData?.name === 'TJ-01');
   assert.equal(tj01Collapsed?.tjData?.users.length, 10);
 });
+
+test('buildNetworkTopologyGraph renders every OLT PON port with active signals and connected ONU counts', () => {
+  const pons: PonGroup[] = [
+    { id: 'pon-1', name: 'PON-1', createdAt: '2026-12-01T00:00:00Z' },
+    { id: 'pon-2', name: 'PON-2', createdAt: '2026-12-01T00:00:00Z' },
+  ];
+
+  const oltOnus: VsolOnuRecord[] = [
+    {
+      id: 'onu-p1-1',
+      ponPort: 'EPON0/1',
+      onuId: '1',
+      macOrSn: 'AA:BB:CC:11:22:01',
+      status: 'Online',
+      onuRxDbm: -19.2,
+      oltRxDbm: -21.5,
+      distanceMeters: 420,
+    },
+    {
+      id: 'onu-p1-2',
+      ponPort: 'EPON0/1',
+      onuId: '2',
+      macOrSn: 'AA:BB:CC:11:22:02',
+      status: 'Online',
+      onuRxDbm: -20.1,
+      oltRxDbm: -22.1,
+      distanceMeters: 460,
+    },
+    {
+      id: 'onu-p1-3',
+      ponPort: 'EPON0/1',
+      onuId: '3',
+      macOrSn: 'AA:BB:CC:11:22:03',
+      status: 'LOS',
+      onuRxDbm: -33.4,
+      oltRxDbm: null,
+      distanceMeters: 510,
+    },
+    {
+      id: 'onu-p3-1',
+      ponPort: 'EPON0/3',
+      onuId: '1',
+      macOrSn: 'AA:BB:CC:11:22:04',
+      status: 'Online',
+      onuRxDbm: -18.5,
+      oltRxDbm: -20.9,
+      distanceMeters: 300,
+    },
+  ];
+
+  const graph8 = buildNetworkTopologyGraph({
+    customers: [],
+    pons,
+    tjBoxes: [],
+    oltOnus,
+    referenceDate: '2026-12-10',
+    networkSummary: {
+      mikrotikConfigured: false,
+      mikrotikRouterName: 'Core',
+      mikrotikMode: 'rest',
+      mikrotikAutoSync: false,
+      mikrotikLastSyncAt: null,
+      mikrotikLastError: null,
+      mikrotikDemo: false,
+      oltConfigured: true,
+      oltModel: 'VSOL · Rupsha Core OLT',
+      oltName: 'Rupsha Core OLT',
+      oltVendor: 'VSOL',
+      oltPonPortCount: 8,
+      oltPonPorts: [
+        'EPON0/1',
+        'EPON0/2',
+        'EPON0/3',
+        'EPON0/4',
+        'EPON0/5',
+        'EPON0/6',
+        'EPON0/7',
+        'EPON0/8',
+      ],
+      oltMode: 'snmp',
+      oltAutoSync: true,
+      oltLastSyncAt: '2026-12-10T10:00:00Z',
+      oltLastError: null,
+      oltDemo: false,
+    },
+  });
+
+  // All 8 OLT ports must appear even though ports 2, 4, 5, 6, 7, 8 have 0 ONUs
+  assert.equal(graph8.stats.ponCount, 8);
+  const ponNodes = graph8.nodes.filter((n) => n.kind === 'pon');
+  assert.equal(ponNodes.length, 8);
+
+  const port1 = ponNodes.find((n) => n.ponData?.ponPort === 'EPON0/1');
+  assert.ok(port1);
+  assert.equal(port1.ponData?.totalOnus, 3);
+  assert.equal(port1.ponData?.onlineOnus, 2);
+  assert.equal(port1.badge, 'ACTIVE · 2');
+  assert.equal(port1.subtitle, '3 ONUs Connected (2 Online)');
+
+  const port3 = ponNodes.find((n) => n.ponData?.ponPort === 'EPON0/3');
+  assert.ok(port3);
+  assert.equal(port3.ponData?.totalOnus, 1);
+  assert.equal(port3.ponData?.onlineOnus, 1);
+  assert.equal(port3.badge, 'ACTIVE · 1');
+
+  const port8 = ponNodes.find((n) => n.ponData?.ponPort === 'EPON0/8');
+  assert.ok(port8);
+  assert.equal(port8.ponData?.totalOnus, 0);
+  assert.equal(port8.ponData?.onlineOnus, 0);
+  assert.equal(port8.badge, 'IDLE');
+  assert.equal(port8.subtitle, '0 ONUs Connected');
+
+  // Also test configuring 16 ports via oltPonPortCount without explicit ponPorts array
+  const graph16 = buildNetworkTopologyGraph({
+    customers: [],
+    pons: [],
+    tjBoxes: [],
+    oltOnus: [],
+    referenceDate: '2026-12-10',
+    networkSummary: {
+      mikrotikConfigured: false,
+      mikrotikRouterName: 'Core',
+      mikrotikMode: 'rest',
+      mikrotikAutoSync: false,
+      mikrotikLastSyncAt: null,
+      mikrotikLastError: null,
+      mikrotikDemo: false,
+      oltConfigured: true,
+      oltModel: 'C-Data GPON',
+      oltPonPortCount: 16,
+      oltMode: 'snmp',
+      oltAutoSync: true,
+      oltLastSyncAt: null,
+      oltLastError: null,
+      oltDemo: false,
+    },
+  });
+  assert.equal(graph16.stats.ponCount, 16);
+  const gpon16 = graph16.nodes.find((n) => n.ponData?.ponPort === 'GPON0/16');
+  assert.ok(gpon16);
+  assert.equal(gpon16.badge, 'IDLE');
+});

@@ -1,5 +1,24 @@
 # Project Change Log
 
+## 2026-12-10 17:23 +06:00 — Branch: `main`
+
+### Summary
+Added full OLT PON port discovery/configuration and live per-PON active status + connected ONU signals across the OLT Configurator and Network Diagram (`NetworkDiagramView.tsx` & `networkTopology.ts`). Every physical or configured OLT PON port (e.g., 2, 4, 8, 16, or 32 ports) now appears on the diagram, and active PON ports clearly display a live pulsing signal alongside the exact connected/online ONU count.
+
+### Why
+- Previously, empty or unused OLT PON ports (or hardware ports beyond the 4 default portal PONs) did not appear in the Network Diagram, and PON cards/toolbars lacked a prominent live active-port signal showing how many ONUs were connected per port.
+
+### Modified Files
+- **Modified [src/types/portal.ts](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/src/types/portal.ts):** Added `ponPortCount` & `ponPorts` on `OltDevicePublic`, and `oltPonPortCount` & `oltPonPorts` on `NetworkConnectionSummary`.
+- **Modified [server/oltSnmp.ts](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/server/oltSnmp.ts):** Added `normalizePhysicalPonPortIfDescr` and `extractPonPortsFromSnmpWalk` to automatically extract physical `EPON` / `GPON` / `XPON` / `PON` ports from `IF-MIB::ifDescr` walks (ignoring uplinks/VLANs/Loopback) and return `ponPorts` from `pollOltViaSnmp`.
+- **Modified [server/networkApi.ts](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/server/networkApi.ts) & [server/app.ts](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/server/app.ts):** Added `parseOltPonPortCount` & `resolveOltPonPorts`, persisted `ponPortCount` / SNMP `ponPorts` across `/api/olt/devices` & OLT sync endpoints, and exposed `oltPonPortCount` + `oltPonPorts` in `buildNetworkConnectionSummary`.
+- **Modified [src/api/client.ts](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/src/api/client.ts) & [src/components/OltView.tsx](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/src/components/OltView.tsx):** Added an `OLT PON Ports` selector (`Auto`, `2`, `4`, `8`, `16`, `32`) in the OLT form and a port-count badge in the Configured OLTs table.
+- **Modified [src/utils/networkTopology.ts](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/src/utils/networkTopology.ts) & [src/components/NetworkDiagramView.tsx](file:///d:/Work%20Project/SpedNet%20Rupsha/SpeedNet-Rupsha-Billing-/src/components/NetworkDiagramView.tsx):** Reconciled all SNMP-discovered and configured OLT PON ports into the topology tree (keeping idle ports visible cleanly), formatted PON cards with `ACTIVE · <online>` / `IDLE` badges and `<total> ONUs Connected (<online> Online)`, added a clickable **OLT Ports Live Signal Overview Strip** with pulsing green indicators, and added a port signal banner to the PON Inspector.
+- **Modified [src/utils/networkTopology.test.ts](file:///d:/Work Project/SpedNet Rupsha/SpeedNet-Rupsha-Billing-/src/utils/networkTopology.test.ts), [server/oltSnmp.test.ts](file:///d:/Work Project/SpedNet Rupsha/SpeedNet-Rupsha-Billing-/server/oltSnmp.test.ts), & [server/networkApi.test.ts](file:///d:/Work Project/SpedNet Rupsha/SpeedNet-Rupsha-Billing-/server/networkApi.test.ts):** Added unit tests covering multi-port PON rendering (`8`/`16` ports), active/idle badges, SNMP `ifDescr` PON port extraction, and `resolveOltPonPorts` summary generation.
+
+### Verification Notes
+- Verified with `npx.cmd tsx --test server\*.test.ts src\utils\*.test.ts` (94/94 passing), `npm.cmd run lint` (`tsc --noEmit`), and `npm.cmd run build` (`vite build`).
+
 ## 2026-12-10 17:16 +06:00 — Branch: `main`
 
 ### Summary

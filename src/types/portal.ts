@@ -219,6 +219,8 @@ export interface OltDevicePublic {
   lastError: string | null;
   sysName?: string | null;
   sysDescr?: string | null;
+  ponPortCount?: number;
+  ponPorts?: string[];
   onuCount: number;
   isDemoPreview?: boolean;
   createdAt: string;
@@ -361,6 +363,8 @@ export interface NetworkConnectionSummary {
   oltVendor?: OltVendor;
   oltCount?: number;
   oltEnabledCount?: number;
+  oltPonPortCount?: number;
+  oltPonPorts?: string[];
   oltMode: OltConnectionMode;
   oltAutoSync: boolean;
   oltLastSyncAt: string | null;

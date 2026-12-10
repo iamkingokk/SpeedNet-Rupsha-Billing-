@@ -285,6 +285,50 @@ export function parsePortAndOnuFromIfDescr(descr: string): { ponPort: string; on
   return null;
 }
 
+/**
+ * Extracts normalized physical OLT PON port names (e.g., EPON0/1..EPON0/8, GPON0/1..GPON0/16)
+ * from SNMP IF-MIB ifDescr entries, ignoring GE/XGE uplink, VLAN, Loopback, and Null interfaces.
+ */
+export function normalizePhysicalPonPortIfDescr(
+  descr: string,
+  defaultTech: 'EPON' | 'GPON' = 'EPON'
+): string | null {
+  const parsedOnu = parsePortAndOnuFromIfDescr(descr);
+  if (parsedOnu) return parsedOnu.ponPort;
+
+  const clean = String(descr || '').trim();
+  if (!clean || clean.includes(':')) return null;
+
+  // Exclude uplink/management interfaces even if named unusually
+  if (/\b(?:ge|xge|gigabit|tengig|ether|eth|vlan|loop|null|mgmt|aux|trunk|lag)\b/i.test(clean)) {
+    return null;
+  }
+
+  // Matches: EPON0/1, GPON 0/2, gpon-olt_1/1/1, epon-olt 0/3, PON0/4, PON-1, XPON1/2
+  const portMatch = /^(epon|gpon|xpon|pon)(?:[-\s_]*(?:olt|port))?[-\s_/]*(\d+(?:\/\d+)*)$/i.exec(clean);
+  if (!portMatch) return null;
+
+  const rawTech = portMatch[1].toUpperCase();
+  const tech = rawTech === 'PON' ? defaultTech : rawTech;
+  const slotPath = portMatch[2].includes('/') ? portMatch[2] : `0/${portMatch[2]}`;
+  return `${tech}${slotPath}`;
+}
+
+export function extractPonPortsFromSnmpWalk(
+  entries: SnmpWalkEntry[],
+  snmpProfile = ''
+): string[] {
+  const defaultTech = getSnmpProfileTech(snmpProfile);
+  const ports = new Set<string>();
+  for (const { oid, value } of entries) {
+    if (!oid.startsWith('1.3.6.1.2.1.2.2.1.2.')) continue;
+    const descr = normalizeSnmpText(value);
+    const normalized = normalizePhysicalPonPortIfDescr(descr, defaultTech);
+    if (normalized) ports.add(normalized);
+  }
+  return Array.from(ports).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+}
+
 function normalizeSnmpText(val: unknown): string {
   if (Buffer.isBuffer(val)) return val.toString('utf8').replace(/\0/g, '').trim();
   return String(val ?? '').replace(/\0/g, '').trim();
@@ -791,7 +835,7 @@ export async function pollOltViaSnmp(
   target: OltSnmpPollTarget,
   options?: { allowPrivateLan?: boolean }
 ): Promise<
-  | { ok: true; sysName: string; sysDescr: string; onus: VsolOnuRecord[] }
+  | { ok: true; sysName: string; sysDescr: string; onus: VsolOnuRecord[]; ponPorts: string[] }
   | { ok: false; error: string }
 > {
   const hostCheck = await validateOltHostTarget(target.ipHost, options);
@@ -811,8 +855,9 @@ export async function pollOltViaSnmp(
       if (part.length > 0) allEntries.push(...part);
     }
 
+    const ponPorts = extractPonPortsFromSnmpWalk(allEntries, target.snmpProfile);
     const onus = buildOnusFromSnmpWalk({ target: cleanTarget, entries: allEntries });
-    return { ok: true, sysName: conn.sysName, sysDescr: conn.sysDescr, onus };
+    return { ok: true, sysName: conn.sysName, sysDescr: conn.sysDescr, onus, ponPorts };
   } catch (err) {
     return {
       ok: false,

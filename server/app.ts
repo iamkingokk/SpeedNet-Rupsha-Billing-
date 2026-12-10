@@ -59,6 +59,7 @@ import {
   DEFAULT_SYSLOG_TOPICS,
   generateIngestToken,
   mergeIncomingVsolOnus,
+  parseOltPonPortCount,
   pollStoredOltDevice,
   pullMikrotikSessionsByConfig,
   pullVsolOltOnus,
@@ -1390,6 +1391,9 @@ export async function runScheduledNetworkSync(force = false): Promise<{
           device.isDemoPreview = false;
           if (oltRes.sysName) device.sysName = oltRes.sysName;
           if (oltRes.sysDescr) device.sysDescr = oltRes.sysDescr;
+          if (oltRes.ponPorts && oltRes.ponPorts.length > 0) {
+            device.ponPorts = oltRes.ponPorts;
+          }
           oltSynced = true;
         } else {
           errors.push(oltRes.error);
@@ -2011,7 +2015,12 @@ export function createApiApp(): express.Express {
       networkEvents: canSeeTelemetry ? recentNetworkEvents.slice(0, 50) : [],
       broadcasts: getVisibleBroadcastsForEmployee(emp),
       networkSummary: canSeeTelemetry
-        ? buildNetworkConnectionSummary(db.mikrotikConfig, db.oltConfig, ensureOltsInitialized())
+        ? buildNetworkConnectionSummary(
+            db.mikrotikConfig,
+            db.oltConfig,
+            ensureOltsInitialized(),
+            db.oltOnus || []
+          )
         : undefined,
       referenceDate: getLocalISODate(),
     });
@@ -4909,6 +4918,7 @@ export function createApiApp(): express.Express {
     const opticalEndpointPath =
       String(req.body?.opticalEndpointPath ?? '/api/olt/onus').trim().slice(0, 200) ||
       '/api/olt/onus';
+    const ponPortCount = parseOltPonPortCount(req.body?.ponPortCount);
 
     if (!name) {
       res.status(400).json({ error: 'OLT Name লিখুন।' });
@@ -4947,6 +4957,7 @@ export function createApiApp(): express.Express {
       enabled,
       mode,
       opticalEndpointPath,
+      ...(ponPortCount ? { ponPortCount } : {}),
       ingestSecret: generateIngestToken('olt'),
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -5044,6 +5055,11 @@ export function createApiApp(): express.Express {
       device.opticalEndpointPath =
         String(req.body.opticalEndpointPath ?? '/api/olt/onus').trim().slice(0, 200) ||
         '/api/olt/onus';
+    }
+    if (hasOwn('ponPortCount')) {
+      const nextCount = parseOltPonPortCount(req.body.ponPortCount);
+      if (nextCount) device.ponPortCount = nextCount;
+      else delete device.ponPortCount;
     }
     device.lastError = undefined;
     device.updatedAt = new Date().toISOString();
@@ -5182,6 +5198,9 @@ export function createApiApp(): express.Express {
     device.isDemoPreview = false;
     if (result.sysName) device.sysName = result.sysName;
     if (result.sysDescr) device.sysDescr = result.sysDescr;
+    if (result.ponPorts && result.ponPorts.length > 0) {
+      device.ponPorts = result.ponPorts;
+    }
     device.updatedAt = nowIso;
     syncLegacyOltConfigFromList();
 
@@ -5384,6 +5403,9 @@ export function createApiApp(): express.Express {
         device.isDemoPreview = false;
         if (result.sysName) device.sysName = result.sysName;
         if (result.sysDescr) device.sysDescr = result.sysDescr;
+        if (result.ponPorts && result.ponPorts.length > 0) {
+          device.ponPorts = result.ponPorts;
+        }
         device.updatedAt = nowIso;
         totalSyncedOnus += result.onus.length;
         syncedNames.push(device.name);
@@ -5611,7 +5633,8 @@ export function createApiApp(): express.Express {
       networkSummary: buildNetworkConnectionSummary(
         db.mikrotikConfig,
         db.oltConfig,
-        ensureOltsInitialized()
+        ensureOltsInitialized(),
+        db.oltOnus || []
       ),
     });
   });
@@ -5694,7 +5717,8 @@ export function createApiApp(): express.Express {
       networkSummary: buildNetworkConnectionSummary(
         db.mikrotikConfig,
         db.oltConfig,
-        ensureOltsInitialized()
+        ensureOltsInitialized(),
+        db.oltOnus || []
       ),
     });
   });

@@ -12,6 +12,7 @@ import {
   mergeIncomingVsolOnus,
   pullMikrotikRestSessions,
   reconcileMikrotikSessionHistory,
+  resolveOltPonPorts,
   resolveStoredOlts,
   syncCustomerStatusesFromMikrotik,
   validateHardwareApiUrlSyntax,
@@ -565,4 +566,56 @@ test('resolveStoredOlts respects empty deleted olts array and strips repeated ve
   const migrated = resolveStoredOlts(legacy, undefined);
   assert.equal(migrated.length, 1);
   assert.equal(migrated[0].name, 'Rupsha Demo OLT');
+});
+
+test('resolveOltPonPorts & buildNetworkConnectionSummary track full OLT PON port layout', () => {
+  const ports = resolveOltPonPorts(
+    { snmpProfile: 'VSOL EPON', ponPortCount: 8, ponPorts: ['EPON0/1', 'EPON0/3'] },
+    [
+      {
+        id: 'onu-1',
+        ponPort: 'EPON0/1',
+        onuId: '1',
+        macOrSn: 'AA:BB:CC:00:00:01',
+        status: 'Online',
+        onuRxDbm: -19.5,
+        oltRxDbm: -22.0,
+        distanceMeters: 400,
+      },
+    ]
+  );
+  assert.deepEqual(ports, [
+    'EPON0/1',
+    'EPON0/2',
+    'EPON0/3',
+    'EPON0/4',
+    'EPON0/5',
+    'EPON0/6',
+    'EPON0/7',
+    'EPON0/8',
+  ]);
+
+  const summary = buildNetworkConnectionSummary(undefined, undefined, [
+    {
+      id: 'olt-1',
+      clientOwner: 'SpeedNet Rupsha',
+      name: 'Main OLT',
+      ipHost: '192.168.10.2',
+      vendor: 'VSOL',
+      snmpCommunity: 'public',
+      snmpPort: 161,
+      snmpProfile: 'VSOL EPON',
+      webTelnetUser: 'admin',
+      httpPort: 80,
+      enabled: true,
+      mode: 'snmp',
+      ponPortCount: 8,
+      ponPorts: ['EPON0/1', 'EPON0/3'],
+      createdAt: '2026-12-10T00:00:00Z',
+      updatedAt: '2026-12-10T00:00:00Z',
+    },
+  ]);
+  assert.equal(summary.oltPonPortCount, 8);
+  assert.equal(summary.oltPonPorts?.length, 8);
+  assert.equal(summary.oltPonPorts?.[7], 'EPON0/8');
 });

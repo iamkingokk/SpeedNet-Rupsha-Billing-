@@ -848,6 +848,7 @@ export const api = {
     enabled: boolean;
     mode?: OltConnectionMode;
     opticalEndpointPath?: string;
+    ponPortCount?: number;
   }) =>
     apiFetch<{ ok: boolean; deviceId?: string; message: string; snapshot: VsolOltStatusSnapshot }>(
       '/api/olt/devices',
@@ -871,6 +872,7 @@ export const api = {
     httpPort?: number;
     mode?: OltConnectionMode;
     opticalEndpointPath?: string;
+    ponPortCount?: number;
   }) =>
     apiFetch<{
       ok: boolean;
@@ -898,6 +900,7 @@ export const api = {
       enabled?: boolean;
       mode?: OltConnectionMode;
       opticalEndpointPath?: string;
+      ponPortCount?: number | null;
     }
   ) =>
     apiFetch<{ ok: boolean; deviceId?: string; message: string; snapshot: VsolOltStatusSnapshot }>(

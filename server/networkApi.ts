@@ -110,6 +110,8 @@ export interface StoredOltDevice {
   enabled: boolean;
   mode: OltConnectionMode;
   opticalEndpointPath?: string;
+  ponPortCount?: number;
+  ponPorts?: string[];
   ingestSecret?: string;
   lastSyncAt?: string;
   lastError?: string;
@@ -118,6 +120,63 @@ export interface StoredOltDevice {
   isDemoPreview?: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export function parseOltPonPortCount(value: unknown): number | undefined {
+  if (value === undefined || value === null || String(value).trim() === '') return undefined;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return undefined;
+  const rounded = Math.trunc(num);
+  if (rounded < 1 || rounded > 64) return undefined;
+  return rounded;
+}
+
+function inferOltPonSlotPrefix(ports: string[], snmpProfile?: string): string {
+  for (const p of ports) {
+    const m = /^([a-z]+\d+(?:\/\d+)*\/)\d+$/i.exec(String(p || '').trim());
+    if (m) return m[1].toUpperCase();
+  }
+  return /gpon/i.test(String(snmpProfile || '')) ? 'GPON0/' : 'EPON0/';
+}
+
+function extractTrailingSlotNumber(portName: string): number | null {
+  const m = /(\d+)$/.exec(String(portName || '').trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export function resolveOltPonPorts(
+  device: Pick<StoredOltDevice, 'snmpProfile' | 'ponPortCount' | 'ponPorts'>,
+  deviceOnus: VsolOnuRecord[] = []
+): string[] {
+  const portSet = new Set<string>();
+  for (const p of device.ponPorts || []) {
+    const clean = String(p || '').trim().toUpperCase();
+    if (clean) portSet.add(clean);
+  }
+  for (const onu of deviceOnus) {
+    const clean = String(onu.ponPort || '').trim().toUpperCase();
+    if (clean) portSet.add(clean);
+  }
+
+  const existing = Array.from(portSet);
+  const slotCount = parseOltPonPortCount(device.ponPortCount);
+  if (slotCount) {
+    const prefix = inferOltPonSlotPrefix(existing, device.snmpProfile);
+    const coveredIndices = new Set<number>();
+    for (const p of existing) {
+      const idx = extractTrailingSlotNumber(p);
+      if (idx !== null) coveredIndices.add(idx);
+    }
+    for (let i = 1; i <= slotCount; i += 1) {
+      if (!coveredIndices.has(i)) {
+        portSet.add(`${prefix}${i}`);
+      }
+    }
+  }
+
+  return Array.from(portSet).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 }
 
 const BLOCKED_HOSTNAMES = new Set([
@@ -401,9 +460,12 @@ export function buildOltDevicePublic(
   allOnus: VsolOnuRecord[],
   isSingleDevice = false
 ): OltDevicePublic {
-  const onuCount = allOnus.filter(
+  const deviceOnus = allOnus.filter(
     (o) => o.oltId === device.id || (isSingleDevice && !o.oltId)
-  ).length;
+  );
+  const ponPorts = resolveOltPonPorts(device, deviceOnus);
+  const ponPortCount =
+    parseOltPonPortCount(device.ponPortCount) ?? (ponPorts.length > 0 ? ponPorts.length : undefined);
   return {
     id: device.id,
     clientOwner: device.clientOwner || '',
@@ -420,13 +482,15 @@ export function buildOltDevicePublic(
     enabled: Boolean(device.enabled),
     mode: device.mode || 'snmp',
     opticalEndpointPath: device.opticalEndpointPath || '/api/olt/onus',
+    ponPortCount,
+    ponPorts: ponPorts.length > 0 ? ponPorts : undefined,
     ingestSecretPreview: maskSecretPreview(device.ingestSecret),
     ingestEndpoint: '/api/olt/ingest',
     lastSyncAt: device.lastSyncAt || null,
     lastError: device.lastError || null,
     sysName: device.sysName || null,
     sysDescr: device.sysDescr || null,
-    onuCount,
+    onuCount: deviceOnus.length,
     isDemoPreview: Boolean(device.isDemoPreview),
     createdAt: device.createdAt,
     updatedAt: device.updatedAt,
@@ -497,7 +561,8 @@ export function buildVsolOltPublicSnapshot(
 export function buildNetworkConnectionSummary(
   mikrotikConfig: StoredMikrotikConfig | undefined,
   oltConfig: StoredOltConfig | undefined,
-  olts?: StoredOltDevice[]
+  olts?: StoredOltDevice[],
+  oltOnus: VsolOnuRecord[] = []
 ): NetworkConnectionSummary {
   const mkApiUrl = mikrotikConfig?.apiUrl || String(process.env.MIKROTIK_API_URL || '').trim();
   const mkSecret =
@@ -529,6 +594,25 @@ export function buildNetworkConnectionSummary(
     mikrotikConfig?.realTimePushEnabled ??
     (mikrotikConfig?.mode === 'hybrid' || mikrotikConfig?.mode === 'push');
 
+  const oltPortTargetList = enabledOlts.length > 0 ? enabledOlts : resolvedOlts;
+  const resolvedPortSet = new Set<string>();
+  const isSingleOlt = oltPortTargetList.length === 1;
+  for (const olt of oltPortTargetList) {
+    const devOnus = oltOnus.filter(
+      (o) => o.oltId === olt.id || (isSingleOlt && !o.oltId)
+    );
+    for (const p of resolveOltPonPorts(olt, devOnus)) {
+      resolvedPortSet.add(p);
+    }
+  }
+  const oltPonPorts = Array.from(resolvedPortSet).sort((a, b) =>
+    a.localeCompare(b, undefined, { numeric: true })
+  );
+  const oltPonPortCount =
+    oltPonPorts.length > 0
+      ? oltPonPorts.length
+      : parseOltPonPortCount(primaryOlt?.ponPortCount);
+
   return {
     mikrotikConfigured: Boolean(mkApiUrl || mkSecret),
     mikrotikRouterName: mikrotikConfig?.routerName || 'SpeedNet Core MikroTik',
@@ -552,6 +636,8 @@ export function buildNetworkConnectionSummary(
     oltVendor: primaryOlt?.vendor,
     oltCount: resolvedOlts.length,
     oltEnabledCount: enabledOlts.length,
+    ...(oltPonPortCount ? { oltPonPortCount } : {}),
+    ...(oltPonPorts.length > 0 ? { oltPonPorts } : {}),
     oltMode: primaryOlt?.mode || oltConfig?.mode || 'snmp',
     oltAutoSync: enabledOlts.length > 0 || Boolean(oltConfig?.autoSyncEnabled),
     oltLastSyncAt: lastOltSync,
@@ -1480,7 +1566,7 @@ export async function pollStoredOltDevice(
   device: StoredOltDevice,
   options?: { allowPrivateLan?: boolean }
 ): Promise<
-  | { ok: true; onus: VsolOnuRecord[]; sysName?: string; sysDescr?: string }
+  | { ok: true; onus: VsolOnuRecord[]; ponPorts?: string[]; sysName?: string; sysDescr?: string }
   | { ok: false; error: string }
 > {
   const stampOnus = (rows: VsolOnuRecord[]): VsolOnuRecord[] =>
@@ -1555,6 +1641,7 @@ export async function pollStoredOltDevice(
       sysName: snmpRes.sysName,
       sysDescr: snmpRes.sysDescr,
       onus: stampOnus(snmpRes.onus),
+      ponPorts: snmpRes.ponPorts,
     };
   }
 
@@ -1575,6 +1662,7 @@ export async function pollStoredOltDevice(
         sysName: snmpRes.ok ? snmpRes.sysName : device.name,
         sysDescr: `${device.vendor} Web HTTP Fallback (${httpRes.matchedUrl})`,
         onus: stampOnus(httpRes.onus),
+        ...(snmpRes.ok && snmpRes.ponPorts.length > 0 ? { ponPorts: snmpRes.ponPorts } : {}),
       };
     }
 
@@ -1593,6 +1681,7 @@ export async function pollStoredOltDevice(
         sysName: snmpRes.ok ? snmpRes.sysName : device.name,
         sysDescr: `${device.vendor} Telnet CLI Fallback`,
         onus: stampOnus(telnetRes.onus),
+        ...(snmpRes.ok && snmpRes.ponPorts.length > 0 ? { ponPorts: snmpRes.ponPorts } : {}),
       };
     }
 
@@ -1602,6 +1691,7 @@ export async function pollStoredOltDevice(
         sysName: snmpRes.sysName,
         sysDescr: snmpRes.sysDescr,
         onus: stampOnus(snmpRes.onus),
+        ponPorts: snmpRes.ponPorts,
       };
     }
 
