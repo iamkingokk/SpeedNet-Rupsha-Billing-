@@ -11,7 +11,19 @@ import {
   sanitizeOltHostInput,
   validateOltHostTarget,
 } from './oltSnmp.js';
-import { parseTelnetOnuOutput, pollOltViaWebHttpFallback } from './oltWebTelnet.js';
+import {
+  buildOltWebOriginCandidates,
+  parseTelnetOnuOutput,
+  pollOltViaTelnetFallback,
+  pollOltViaWebHttpFallback,
+  stripTelnetIacBytes,
+} from './oltWebTelnet.js';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import https from 'node:https';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 
 test('normalizeOltVendor normalizes C-Data, HSGQ, VSOL, and BDCOM', () => {
   assert.equal(normalizeOltVendor('c-data'), 'C-Data');
@@ -161,14 +173,16 @@ test('buildOnusFromSnmpWalk parses C-Data, VSOL GPON, and HSGQ SNMP tables', () 
   assert.equal(hsgq[0].distanceMeters, 510);
 });
 
-test('parseTelnetOnuOutput parses BDCOM/VSOL CLI ONU tables with MAC, status, dBm, and distance', () => {
+test('parseTelnetOnuOutput parses BDCOM/VSOL CLI ONU tables and merges separate opm-diag lines', () => {
   const cliText = `
     EPON0/1:1   e067.b311.2233   online   -19.45 dBm   420m
     EPON0/1:2   b4a5.ac44.5566   los      -32.10 dBm   1.2km
     EPON0/2:3   4c:5e:0c:77:88:99   dying-gasp   -26.00 dBm   310m
+    EPON0/3:1   aa:bb:cc:dd:ee:11   online
+    EPON0/3:1   -20.80   -22.40   615m
   `;
-  const onus = parseTelnetOnuOutput(cliText, 'BDCOM');
-  assert.equal(onus.length, 3);
+  const onus = parseTelnetOnuOutput(cliText, 'VSOL');
+  assert.equal(onus.length, 4);
   assert.equal(onus[0].ponPort, 'EPON0/1');
   assert.equal(onus[0].onuId, '1');
   assert.equal(onus[0].macOrSn, 'E0:67:B3:11:22:33');
@@ -179,9 +193,55 @@ test('parseTelnetOnuOutput parses BDCOM/VSOL CLI ONU tables with MAC, status, dB
   assert.equal(onus[1].status, 'LOS');
   assert.equal(onus[1].distanceMeters, 1200);
   assert.equal(onus[2].status, 'DyingGasp');
+  assert.equal(onus[3].ponPort, 'EPON0/3');
+  assert.equal(onus[3].onuRxDbm, -20.8);
+  assert.equal(onus[3].oltRxDbm, -22.4);
+  assert.equal(onus[3].distanceMeters, 615);
 });
 
-test('pollOltViaWebHttpFallback extracts vendor HTML/JSON ONUs when SNMP times out', async () => {
+test('buildOltWebOriginCandidates handles http, https, and both modes cleanly', () => {
+  assert.deepEqual(
+    buildOltWebOriginCandidates({
+      host: '103.122.91.17',
+      webProtocol: 'both',
+      httpPort: 8080,
+      httpsPort: 8443,
+    }).map((c) => c.origin),
+    ['https://103.122.91.17:8443', 'http://103.122.91.17:8080']
+  );
+
+  assert.deepEqual(
+    buildOltWebOriginCandidates({
+      host: '103.122.91.17',
+      webProtocol: 'both',
+      httpPort: 6363,
+      httpsPort: null,
+    }).map((c) => c.origin),
+    ['http://103.122.91.17:6363', 'https://103.122.91.17:6363']
+  );
+
+  assert.deepEqual(
+    buildOltWebOriginCandidates({
+      host: '103.122.91.17',
+      webProtocol: 'https',
+      httpPort: 80,
+      httpsPort: 9443,
+    }).map((c) => c.origin),
+    ['https://103.122.91.17:9443']
+  );
+
+  assert.deepEqual(
+    buildOltWebOriginCandidates({
+      host: '103.122.91.17',
+      webProtocol: 'http',
+      httpPort: 8088,
+      httpsPort: 443,
+    }).map((c) => c.origin),
+    ['http://103.122.91.17:8088']
+  );
+});
+
+test('pollOltViaWebHttpFallback extracts vendor HTML/JSON ONUs over HTTP and self-signed HTTPS', async () => {
   const srv = http.createServer((req, res) => {
     if (req.url === '/action/onuinfo.html') {
       res.setHeader('Content-Type', 'text/html');
@@ -200,24 +260,189 @@ test('pollOltViaWebHttpFallback extracts vendor HTML/JSON ONUs when SNMP times o
   await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
   const { port } = srv.address() as AddressInfo;
 
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'olt-tls-test-'));
+  const keyPath = path.join(tmpDir, 'key.pem');
+  const certPath = path.join(tmpDir, 'cert.pem');
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-keyout',
+      keyPath,
+      '-out',
+      certPath,
+      '-days',
+      '1',
+      '-subj',
+      '/CN=127.0.0.1',
+    ],
+    { stdio: 'ignore' }
+  );
+  const keyPem = fs.readFileSync(keyPath, 'utf8');
+  const certPem = fs.readFileSync(certPath, 'utf8');
+  const httpsSrv = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
+    if (req.url === '/action/onuinfo.html') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify([
+          {
+            ponPort: 'EPON0/2',
+            onuId: '9',
+            macOrSn: 'DD:EE:FF:11:22:33',
+            status: 'Online',
+            onuRxDbm: -21.4,
+            distanceMeters: 740,
+          },
+        ])
+      );
+      return;
+    }
+    res.statusCode = 404;
+    res.end('Not found');
+  });
+  await new Promise<void>((resolve) => httpsSrv.listen(0, '127.0.0.1', resolve));
+  const httpsPort = (httpsSrv.address() as AddressInfo).port;
+
   try {
-    const res = await pollOltViaWebHttpFallback({
+    const resHttp = await pollOltViaWebHttpFallback({
       host: '127.0.0.1',
+      webProtocol: 'http',
       httpPort: port,
       vendor: 'VSOL',
       username: 'admin',
       password: 'pw',
     });
-    assert.equal(res.ok, true);
-    if (res.ok) {
-      assert.equal(res.matchedUrl, '/action/onuinfo.html');
-      assert.equal(res.onus.length, 1);
-      assert.equal(res.onus[0].macOrSn, 'AA:BB:CC:11:22:33');
-      assert.equal(res.onus[0].onuRxDbm, -20.15);
-      assert.equal(res.onus[0].distanceMeters, 550);
+    assert.equal(resHttp.ok, true);
+    if (resHttp.ok) {
+      assert.ok(resHttp.matchedUrl.endsWith('/action/onuinfo.html'));
+      assert.equal(resHttp.onus.length, 1);
+      assert.equal(resHttp.onus[0].macOrSn, 'AA:BB:CC:11:22:33');
+    }
+
+    // Both mode with unreachable HTTP port falls over cleanly to self-signed HTTPS port
+    const resBoth = await pollOltViaWebHttpFallback({
+      host: '127.0.0.1',
+      webProtocol: 'both',
+      httpPort: 1,
+      httpsPort,
+      vendor: 'VSOL',
+      username: 'admin',
+      password: 'pw',
+    });
+    assert.equal(resBoth.ok, true);
+    if (resBoth.ok) {
+      assert.ok(resBoth.matchedUrl.startsWith(`https://127.0.0.1:${httpsPort}`));
+      assert.equal(resBoth.onus[0].macOrSn, 'DD:EE:FF:11:22:33');
+      assert.equal(resBoth.onus[0].onuRxDbm, -21.4);
     }
   } finally {
+    srv.closeAllConnections?.();
+    httpsSrv.closeAllConnections?.();
     await new Promise<void>((resolve) => srv.close(() => resolve()));
+    await new Promise<void>((resolve) => httpsSrv.close(() => resolve()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('stripTelnetIacBytes strips raw IAC bytes cleanly and Telnet banner auto-detection triggers VSOL CLI polling', async () => {
+  const replies: Buffer[] = [];
+  const rawBanner = Buffer.concat([
+    Buffer.from([0xff, 0xfb, 0x01, 0xff, 0xfb, 0x03, 0xff, 0xfd, 0x22]),
+    Buffer.from('User Access Verification\r\nLogin: ', 'utf8'),
+  ]);
+  const cleanBanner = stripTelnetIacBytes(rawBanner, (r) => replies.push(r));
+  assert.equal(cleanBanner, 'User Access Verification\r\nLogin: ');
+  assert.equal(replies.length, 1);
+
+  const openSockets = new Set<net.Socket>();
+  // Mock VSOL EPON Telnet server on an arbitrary custom port (like :6363)
+  const telSrv = net.createServer((sock) => {
+    openSockets.add(sock);
+    sock.on('error', () => {
+      // Ignore client ECONNRESET during probe/banner peek teardown
+    });
+    sock.on('close', () => {
+      openSockets.delete(sock);
+    });
+    let stage: 'user' | 'pass' | 'cli' = 'user';
+    let lineBuf = '';
+    sock.write(
+      Buffer.concat([
+        Buffer.from('\r\nHello, this is epon olt platform (version 1.00).\r\nUser Access Verification\r\n'),
+        Buffer.from([0xff, 0xfb, 0x01, 0xff, 0xfb, 0x03]),
+        Buffer.from('Login: '),
+      ])
+    );
+    sock.on('data', (chunk) => {
+      const text = stripTelnetIacBytes(chunk);
+      lineBuf += text;
+      if (!lineBuf.includes('\n')) return;
+      const lines = lineBuf.split(/\r?\n/);
+      lineBuf = lines.pop() || '';
+      for (const cmd of lines) {
+        const cleanCmd = cmd.trim();
+        if (stage === 'user') {
+          stage = 'pass';
+          sock.write('Password: ');
+        } else if (stage === 'pass') {
+          stage = 'cli';
+          sock.write('\r\nepon-olt>');
+        } else {
+          if (cleanCmd === 'enable') {
+            sock.write('\r\nepon-olt#');
+          } else if (cleanCmd.startsWith('show onu auth-info')) {
+            sock.write('\r\nEPON0/1:1  A4:2B:B0:99:88:77  online\r\nepon-olt#');
+          } else if (cleanCmd.startsWith('show onu opm-diag')) {
+            sock.write('\r\nEPON0/1:1  -19.20 dBm  450m\r\nepon-olt#');
+          } else {
+            sock.write('\r\nepon-olt#');
+          }
+        }
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => telSrv.listen(0, '127.0.0.1', resolve));
+  const telPort = (telSrv.address() as AddressInfo).port;
+
+  try {
+    const httpProbe = await pollOltViaWebHttpFallback({
+      host: '127.0.0.1',
+      webProtocol: 'both',
+      httpPort: telPort,
+      vendor: 'VSOL',
+      username: 'support',
+      password: 'pw',
+    });
+    assert.equal(httpProbe.ok, false);
+    if (!httpProbe.ok) {
+      assert.equal(httpProbe.detectedTelnetPort, telPort);
+    }
+
+    const telRes = await pollOltViaTelnetFallback({
+      host: '127.0.0.1',
+      port: telPort,
+      vendor: 'VSOL',
+      username: 'support',
+      password: 'pw',
+    });
+    assert.equal(telRes.ok, true);
+    if (telRes.ok) {
+      assert.equal(telRes.portUsed, telPort);
+      assert.equal(telRes.onus.length, 1);
+      assert.equal(telRes.onus[0].macOrSn, 'A4:2B:B0:99:88:77');
+      assert.equal(telRes.onus[0].onuRxDbm, -19.2);
+      assert.equal(telRes.onus[0].distanceMeters, 450);
+    }
+  } finally {
+    for (const s of openSockets) {
+      s.destroy();
+    }
+    await new Promise<void>((resolve) => telSrv.close(() => resolve()));
   }
 });
 

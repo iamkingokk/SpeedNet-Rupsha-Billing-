@@ -54,6 +54,7 @@ import {
   buildDemoVsolOnus,
   buildMikrotikPublicSnapshot,
   buildNetworkConnectionSummary,
+  buildOltHttpBaseUrl,
   buildVsolOltPublicSnapshot,
   correlateOltOnusWithMikrotikAndCustomers,
   DEFAULT_SYSLOG_TOPICS,
@@ -87,6 +88,8 @@ import {
   validateOltHostTarget,
 } from './oltSnmp.js';
 import {
+  buildOltWebOriginCandidates,
+  normalizeOltWebProtocol,
   pollOltViaTelnetFallback,
   pollOltViaWebHttpFallback,
   probeTcpPort,
@@ -1245,17 +1248,11 @@ function syncLegacyOltConfigFromList(): void {
     delete db.oltConfig;
     return;
   }
-  const scheme = primary.httpPort === 443 ? 'https' : 'http';
-  const portSuffix =
-    (scheme === 'http' && primary.httpPort !== 80) ||
-    (scheme === 'https' && primary.httpPort !== 443)
-      ? `:${primary.httpPort}`
-      : '';
   const cleanName = primary.name
     .replace(new RegExp(`^(?:${primary.vendor}\\s*·\\s*)+`, 'i'), '')
     .trim();
   db.oltConfig = {
-    apiUrl: primary.ipHost ? `${scheme}://${primary.ipHost}${portSuffix}` : '',
+    apiUrl: primary.ipHost ? buildOltHttpBaseUrl(primary) : '',
     oltModel: cleanName ? `${primary.vendor} · ${cleanName}` : primary.vendor,
     username: primary.webTelnetUser || '',
     password: primary.webPassword || '',
@@ -4685,6 +4682,13 @@ export function createApiApp(): express.Express {
     return n;
   };
 
+  const parseOptionalOltPort = (raw: unknown): number | undefined | null => {
+    if (raw === undefined || raw === null || String(raw).trim() === '') return undefined;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
+    return n;
+  };
+
   const testStoredOrDraftOlt = async (device: {
     id: string;
     name: string;
@@ -4696,7 +4700,10 @@ export function createApiApp(): express.Express {
     snmpProfile: string;
     webTelnetUser: string;
     webPassword: string;
+    webProtocol?: 'both' | 'http' | 'https';
     httpPort: number;
+    httpsPort?: number;
+    telnetPort?: number;
     mode: 'snmp' | 'api' | 'push';
     opticalEndpointPath?: string;
   }): Promise<
@@ -4713,32 +4720,58 @@ export function createApiApp(): express.Express {
       return { ok: false, error: `${device.name}-এর IP/Host সেট করা নেই।` };
     }
 
-    if (device.mode === 'api') {
-      const scheme = device.httpPort === 443 ? 'https' : 'http';
-      const portSuffix =
-        (scheme === 'http' && device.httpPort !== 80) ||
-        (scheme === 'https' && device.httpPort !== 443)
-          ? `:${device.httpPort}`
-          : '';
-      const baseUrl = `${scheme}://${device.ipHost}${portSuffix}`;
-      const apiRes = await pullVsolOltOnus({
-        apiUrl: baseUrl,
-        opticalEndpointPath: device.opticalEndpointPath || '/api/olt/onus',
-        username: device.webTelnetUser || '',
-        password: device.webPassword || '',
-        allowPrivateLan: ALLOW_PRIVATE_LAN,
-      });
-      if (apiRes.ok) {
-        return {
-          ok: true,
-          sysName: device.name,
-          sysDescr: `${device.vendor} HTTP API (${apiRes.onus.length} ONUs)`,
-          transport: 'api',
-        };
+    const runTelnetTest = async (ports: Array<number | undefined>) => {
+      if (!device.webTelnetUser?.trim()) return null;
+      const uniq = Array.from(
+        new Set(ports.filter((p): p is number => typeof p === 'number' && Number.isInteger(p) && p >= 1 && p <= 65535))
+      );
+      const errs: string[] = [];
+      for (const p of uniq) {
+        const t = await pollOltViaTelnetFallback({
+          host: device.ipHost,
+          port: p,
+          vendor: device.vendor,
+          username: device.webTelnetUser || '',
+          password: device.webPassword || '',
+        });
+        if (t.ok) return t;
+        errs.push(t.error);
       }
+      return errs.length > 0 ? { ok: false as const, error: errs.join(' · ') } : null;
+    };
+
+    if (device.mode === 'api') {
+      const origins = buildOltWebOriginCandidates({
+        host: device.ipHost,
+        webProtocol: device.webProtocol,
+        httpPort: device.httpPort,
+        httpsPort: device.httpsPort,
+      });
+      const apiErrors: string[] = [];
+      for (const orig of origins) {
+        const apiRes = await pullVsolOltOnus({
+          apiUrl: orig.origin,
+          opticalEndpointPath: device.opticalEndpointPath || '/api/olt/onus',
+          username: device.webTelnetUser || '',
+          password: device.webPassword || '',
+          allowPrivateLan: ALLOW_PRIVATE_LAN,
+        });
+        if (apiRes.ok) {
+          return {
+            ok: true,
+            sysName: device.name,
+            sysDescr: `${device.vendor} ${orig.scheme.toUpperCase()} API (${apiRes.onus.length} ONUs)`,
+            transport: 'api',
+          };
+        }
+        apiErrors.push(apiRes.error);
+      }
+
       const webRes = await pollOltViaWebHttpFallback({
         host: device.ipHost,
+        webProtocol: device.webProtocol,
         httpPort: Number(device.httpPort) || 80,
+        httpsPort: device.httpsPort ?? null,
         vendor: device.vendor,
         username: device.webTelnetUser || '',
         password: device.webPassword || '',
@@ -4748,11 +4781,22 @@ export function createApiApp(): express.Express {
         return {
           ok: true,
           sysName: device.name,
-          sysDescr: `${device.vendor} Web HTTP (${webRes.matchedUrl} · ${webRes.onus.length} ONUs)`,
+          sysDescr: `${device.vendor} Web (${webRes.matchedUrl} · ${webRes.onus.length} ONUs)`,
           transport: 'api',
         };
       }
-      return { ok: false, error: `${apiRes.error} | ${webRes.error}` };
+      if (webRes.detectedTelnetPort || (device.telnetPort && device.telnetPort !== 23)) {
+        const telRes = await runTelnetTest([webRes.detectedTelnetPort, device.telnetPort || 23]);
+        if (telRes?.ok) {
+          return {
+            ok: true,
+            sysName: device.name,
+            sysDescr: `${device.vendor} Telnet CLI (:${telRes.portUsed} · ${telRes.onus.length} ONUs)`,
+            transport: 'telnet',
+          };
+        }
+      }
+      return { ok: false, error: [apiErrors[0], webRes.error].filter(Boolean).join(' | ') };
     }
 
     const snmpRes = await testOltSnmpConnection(
@@ -4772,10 +4816,12 @@ export function createApiApp(): express.Express {
       return { ok: true, sysName: snmpRes.sysName, sysDescr: snmpRes.sysDescr, transport: 'snmp' };
     }
 
-    // Automatic HTTP Web & Telnet fallback check when SNMP times out
+    // Automatic HTTP / HTTPS Web & Telnet fallback check when SNMP times out
     const httpFallback = await pollOltViaWebHttpFallback({
       host: device.ipHost,
+      webProtocol: device.webProtocol,
       httpPort: Number(device.httpPort) || 80,
+      httpsPort: device.httpsPort ?? null,
       vendor: device.vendor,
       username: device.webTelnetUser || '',
       password: device.webPassword || '',
@@ -4790,42 +4836,62 @@ export function createApiApp(): express.Express {
       };
     }
 
-    if (device.webTelnetUser?.trim()) {
-      const telnetFallback = await pollOltViaTelnetFallback({
-        host: device.ipHost,
-        port: 23,
-        vendor: device.vendor,
-        username: device.webTelnetUser || '',
-        password: device.webPassword || '',
-      });
-      if (telnetFallback.ok) {
-        return {
-          ok: true,
-          sysName: device.name,
-          sysDescr: `${device.vendor} Telnet Fallback (${telnetFallback.onus.length} ONUs)`,
-          transport: 'telnet',
-        };
-      }
+    const telnetPorts = httpFallback.detectedTelnetPort
+      ? [httpFallback.detectedTelnetPort, ...(device.telnetPort && device.telnetPort !== 23 ? [device.telnetPort] : [])]
+      : [device.telnetPort || 23];
+    const telnetFallback = await runTelnetTest(telnetPorts);
+    if (telnetFallback?.ok) {
+      return {
+        ok: true,
+        sysName: device.name,
+        sysDescr: `${device.vendor} Telnet Fallback (:${telnetFallback.portUsed} · ${telnetFallback.onus.length} ONUs)`,
+        transport: 'telnet',
+      };
     }
 
-    const [httpReachable, telnetReachable] = await Promise.all([
-      probeTcpPort(device.ipHost, Number(device.httpPort) || 80),
-      probeTcpPort(device.ipHost, 23),
+    const webProto = normalizeOltWebProtocol(device.webProtocol);
+    const probeHttp = webProto !== 'https';
+    const probeHttps = webProto !== 'http';
+    const httpPortNum = Number(device.httpPort) || 80;
+    const httpsPortNum = device.httpsPort || (httpPortNum !== 80 ? httpPortNum : 443);
+    const telnetPortNum = Number(device.telnetPort) || 23;
+
+    const [httpReachable, httpsReachable, telnetReachable] = await Promise.all([
+      probeHttp ? probeTcpPort(device.ipHost, httpPortNum) : Promise.resolve(false),
+      probeHttps
+        ? httpsPortNum === httpPortNum && probeHttp
+          ? Promise.resolve(false)
+          : probeTcpPort(device.ipHost, httpsPortNum)
+        : Promise.resolve(false),
+      probeTcpPort(device.ipHost, telnetPortNum),
     ]);
-    if (httpReachable || telnetReachable) {
+    if (httpReachable || httpsReachable || telnetReachable || httpFallback.detectedTelnetPort) {
       const openParts = [
-        httpReachable ? `HTTP :${Number(device.httpPort) || 80} Open` : null,
-        telnetReachable ? 'Telnet :23 Open' : null,
+        httpFallback.detectedTelnetPort
+          ? `Telnet/CLI :${httpFallback.detectedTelnetPort} Open`
+          : httpReachable
+            ? `HTTP :${httpPortNum} Open`
+            : null,
+        httpsReachable ? `HTTPS :${httpsPortNum} Open` : null,
+        telnetReachable ? `Telnet :${telnetPortNum} Open` : null,
       ].filter(Boolean);
+      const extraDetails = [
+        httpFallback.error,
+        telnetFallback && !telnetFallback.ok ? telnetFallback.error : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
       return {
         ok: false,
-        error: `${snmpRes.error} — তবে ${openParts.join(' / ')} পাওয়া গেছে! OLT ওয়েব প্যানেলে SNMP v2c/v1 Enable ও Community ("${device.snmpCommunity || 'public'}") যাচাই করুন।`,
+        error: `${snmpRes.error} — তবে ${openParts.join(' / ')} পাওয়া গেছে!${
+          extraDetails ? ` (${extraDetails})` : ''
+        } OLT-তে SNMP/Web/Telnet ইউজার-পাসওয়ার্ড ও পোর্ট যাচাই করুন।`,
       };
     }
 
     return {
       ok: false,
-      error: `${snmpRes.error} — OLT (${device.ipHost}) এই পিসি থেকে নেটওয়ার্কে রিচেবল নয় (একই LAN/VLAN, Ping বা Gateway চেক করুন)।`,
+      error: `${snmpRes.error} — OLT (${device.ipHost}) এই সার্ভার থেকে নেটওয়ার্কে রিচেবল নয় (পাবলিক পোর্ট ফরোয়ার্ডিং বা LAN Push Script চেক করুন)।`,
     };
   };
 
@@ -4840,8 +4906,10 @@ export function createApiApp(): express.Express {
     const vendor = normalizeOltVendor(req.body?.vendor);
     const snmpPort = parseOltPort(req.body?.snmpPort, 161);
     const httpPort = parseOltPort(req.body?.httpPort, 80);
-    if (snmpPort === null || httpPort === null) {
-      res.status(400).json({ error: 'SNMP Port ও HTTP Port অবশ্যই 1 থেকে 65535 এর মধ্যে হতে হবে।' });
+    const httpsPort = parseOptionalOltPort(req.body?.httpsPort);
+    const telnetPort = parseOltPort(req.body?.telnetPort, 23);
+    if (snmpPort === null || httpPort === null || httpsPort === null || telnetPort === null) {
+      res.status(400).json({ error: 'SNMP, HTTP, HTTPS ও Telnet Port অবশ্যই 1 থেকে 65535 এর মধ্যে হতে হবে।' });
       return;
     }
     const rawMode = String(req.body?.mode ?? 'snmp').trim().toLowerCase();
@@ -4851,6 +4919,7 @@ export function createApiApp(): express.Express {
     const existingDevice = existingId
       ? ensureOltsInitialized().find((d) => d.id === existingId)
       : undefined;
+    const webProtocol = normalizeOltWebProtocol(req.body?.webProtocol ?? existingDevice?.webProtocol);
 
     const hostCheck = await validateOltHostTarget(rawHost, {
       allowPrivateLan: ALLOW_PRIVATE_LAN,
@@ -4880,7 +4949,10 @@ export function createApiApp(): express.Express {
       snmpProfile: String(req.body?.snmpProfile ?? existingDevice?.snmpProfile ?? 'v2c').trim() || 'v2c',
       webTelnetUser: String(req.body?.webTelnetUser ?? existingDevice?.webTelnetUser ?? '').trim(),
       webPassword,
+      webProtocol,
       httpPort,
+      httpsPort: httpsPort ?? existingDevice?.httpsPort,
+      telnetPort: req.body?.telnetPort !== undefined ? telnetPort : existingDevice?.telnetPort ?? 23,
       mode,
       opticalEndpointPath:
         String(req.body?.opticalEndpointPath ?? existingDevice?.opticalEndpointPath ?? '/api/olt/onus').trim() ||
@@ -4911,7 +4983,10 @@ export function createApiApp(): express.Express {
     const webTelnetUser = String(req.body?.webTelnetUser ?? '').trim().slice(0, 80);
     const webPassword =
       req.body?.webPassword !== undefined ? String(req.body.webPassword).slice(0, 120) : '';
+    const webProtocol = normalizeOltWebProtocol(req.body?.webProtocol);
     const httpPort = parseOltPort(req.body?.httpPort, 80);
+    const httpsPort = parseOptionalOltPort(req.body?.httpsPort);
+    const telnetPort = parseOltPort(req.body?.telnetPort, 23);
     const enabled = req.body?.enabled === undefined ? true : Boolean(req.body.enabled);
     const rawMode = String(req.body?.mode ?? 'snmp').trim().toLowerCase();
     const mode = rawMode === 'push' ? 'push' : rawMode === 'api' ? 'api' : 'snmp';
@@ -4924,8 +4999,8 @@ export function createApiApp(): express.Express {
       res.status(400).json({ error: 'OLT Name লিখুন।' });
       return;
     }
-    if (snmpPort === null || httpPort === null) {
-      res.status(400).json({ error: 'SNMP Port ও HTTP Port অবশ্যই 1 থেকে 65535 এর মধ্যে হতে হবে।' });
+    if (snmpPort === null || httpPort === null || httpsPort === null || telnetPort === null) {
+      res.status(400).json({ error: 'SNMP, HTTP, HTTPS ও Telnet Port অবশ্যই 1 থেকে 65535 এর মধ্যে হতে হবে।' });
       return;
     }
 
@@ -4953,7 +5028,10 @@ export function createApiApp(): express.Express {
       snmpProfile,
       webTelnetUser,
       webPassword,
+      webProtocol,
       httpPort,
+      ...(httpsPort ? { httpsPort } : {}),
+      telnetPort,
       enabled,
       mode,
       opticalEndpointPath,
@@ -5001,8 +5079,14 @@ export function createApiApp(): express.Express {
     const httpPort = hasOwn('httpPort')
       ? parseOltPort(req.body.httpPort, 80)
       : device.httpPort;
-    if (snmpPort === null || httpPort === null) {
-      res.status(400).json({ error: 'SNMP Port ও HTTP Port অবশ্যই 1 থেকে 65535 এর মধ্যে হতে হবে।' });
+    const httpsPort = hasOwn('httpsPort')
+      ? parseOptionalOltPort(req.body.httpsPort)
+      : device.httpsPort;
+    const telnetPort = hasOwn('telnetPort')
+      ? parseOltPort(req.body.telnetPort, 23)
+      : device.telnetPort ?? 23;
+    if (snmpPort === null || httpPort === null || httpsPort === null || telnetPort === null) {
+      res.status(400).json({ error: 'SNMP, HTTP, HTTPS ও Telnet Port অবশ্যই 1 থেকে 65535 এর মধ্যে হতে হবে।' });
       return;
     }
 
@@ -5048,7 +5132,15 @@ export function createApiApp(): express.Express {
     if (hasOwn('webPassword') && String(req.body.webPassword ?? '').trim() !== '') {
       device.webPassword = String(req.body.webPassword).slice(0, 120);
     }
+    if (hasOwn('webProtocol')) {
+      device.webProtocol = normalizeOltWebProtocol(req.body.webProtocol);
+    }
     device.httpPort = httpPort;
+    if (hasOwn('httpsPort')) {
+      if (httpsPort) device.httpsPort = httpsPort;
+      else delete device.httpsPort;
+    }
+    device.telnetPort = telnetPort;
     if (hasOwn('enabled')) device.enabled = Boolean(req.body.enabled);
     device.mode = mode;
     if (hasOwn('opticalEndpointPath')) {
@@ -5127,7 +5219,10 @@ export function createApiApp(): express.Express {
       snmpProfile: device.snmpProfile || 'v2c',
       webTelnetUser: device.webTelnetUser || '',
       webPassword: device.webPassword || '',
+      webProtocol: device.webProtocol,
       httpPort: Number(device.httpPort) || 80,
+      httpsPort: device.httpsPort,
+      telnetPort: device.telnetPort || 23,
       mode: device.mode,
       opticalEndpointPath: device.opticalEndpointPath,
     });

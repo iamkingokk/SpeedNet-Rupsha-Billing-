@@ -15,6 +15,7 @@ import type {
   OltConnectionMode,
   OltDevicePublic,
   OltVendor,
+  OltWebProtocol,
   VsolOltStatusSnapshot,
   VsolOnuRecord,
 } from '../src/types/portal';
@@ -41,8 +42,11 @@ import {
   validateOltHostTarget,
 } from './oltSnmp.js';
 import {
+  buildOltWebOriginCandidates,
+  normalizeOltWebProtocol,
   pollOltViaTelnetFallback,
   pollOltViaWebHttpFallback,
+  requestOltHttpOrHttps,
 } from './oltWebTelnet.js';
 
 export const DEFAULT_SYSLOG_TOPICS: MikrotikSyslogTopic[] = [
@@ -106,7 +110,10 @@ export interface StoredOltDevice {
   snmpProfile: string;
   webTelnetUser: string;
   webPassword?: string;
+  webProtocol?: OltWebProtocol;
   httpPort: number;
+  httpsPort?: number;
+  telnetPort?: number;
   enabled: boolean;
   mode: OltConnectionMode;
   opticalEndpointPath?: string;
@@ -478,7 +485,10 @@ export function buildOltDevicePublic(
     snmpProfile: device.snmpProfile || 'v2c',
     webTelnetUser: device.webTelnetUser || '',
     hasWebPassword: Boolean(device.webPassword),
+    webProtocol: normalizeOltWebProtocol(device.webProtocol),
     httpPort: device.httpPort || 80,
+    httpsPort: device.httpsPort ?? null,
+    telnetPort: device.telnetPort || 23,
     enabled: Boolean(device.enabled),
     mode: device.mode || 'snmp',
     opticalEndpointPath: device.opticalEndpointPath || '/api/olt/onus',
@@ -511,16 +521,7 @@ export function buildVsolOltPublicSnapshot(
   const resolvedOlts = resolveStoredOlts(config, olts);
   const primary = resolvedOlts.find((d) => d.enabled) || resolvedOlts[0];
 
-  const apiUrl =
-    (primary
-      ? primary.ipHost
-        ? `${primary.httpPort === 443 ? 'https' : 'http'}://${primary.ipHost}${
-            primary.httpPort && primary.httpPort !== 80 && primary.httpPort !== 443
-              ? `:${primary.httpPort}`
-              : ''
-          }`
-        : ''
-      : config?.apiUrl) || envUrl;
+  const apiUrl = (primary ? buildOltHttpBaseUrl(primary) : config?.apiUrl) || envUrl;
   const username = primary?.webTelnetUser || config?.username || envUser;
   const hasPassword = Boolean(primary?.webPassword || config?.password || envPass);
   const ingestSecret = primary?.ingestSecret || config?.ingestSecret || envSecret;
@@ -1106,30 +1107,29 @@ export async function pullVsolOltOnus(config: {
   }
 
   try {
-    const res = await fetch(targetValidated.url.toString(), {
+    const res = await requestOltHttpOrHttps({
+      urlString: targetValidated.url.toString(),
       method: 'GET',
       headers,
-      redirect: 'error',
-      signal: AbortSignal.timeout(10000),
+      timeoutMs: 9000,
     });
 
-    if (!res.ok) {
+    if (res.status < 200 || res.status >= 300) {
       return {
         ok: false,
-        error: `VSOL OLT API HTTP ${res.status} — Endpoint Path এবং OLT ইউজার/পাসওয়ার্ড যাচাই করুন।`,
+        error: `OLT Web API HTTP ${res.status} — Endpoint Path এবং OLT ইউজার/পাসওয়ার্ড যাচাই করুন।`,
       };
     }
 
-    const rawText = await res.text();
-    const onus = parseVsolOltOnuPayload(rawText);
+    const onus = parseVsolOltOnuPayload(res.body);
     return { ok: true, onus };
   } catch (err) {
     return {
       ok: false,
       error:
         err instanceof Error
-          ? `VSOL OLT API সংযোগ ব্যর্থ: ${err.message}`
-          : 'VSOL OLT-তে কানেক্ট করা যায়নি।',
+          ? `OLT Web API সংযোগ ব্যর্থ: ${err.message}`
+          : 'OLT-তে কানেক্ট করা যায়নি।',
     };
   }
 }
@@ -1554,12 +1554,13 @@ export function mergeIncomingVsolOnus(
 export function buildOltHttpBaseUrl(device: StoredOltDevice): string {
   const host = sanitizeOltHostInput(device.ipHost);
   if (!host) return '';
-  const port = Number(device.httpPort) || 80;
-  const scheme = port === 443 ? 'https' : 'http';
-  const portSuffix = (scheme === 'http' && port !== 80) || (scheme === 'https' && port !== 443)
-    ? `:${port}`
-    : '';
-  return `${scheme}://${host}${portSuffix}`;
+  const candidates = buildOltWebOriginCandidates({
+    host,
+    webProtocol: device.webProtocol,
+    httpPort: device.httpPort,
+    httpsPort: device.httpsPort,
+  });
+  return candidates[0]?.origin || '';
 }
 
 export async function pollStoredOltDevice(
@@ -1585,26 +1586,65 @@ export async function pollStoredOltDevice(
     };
   }
 
+  const runTelnetAcrossPorts = async (candidatePorts: Array<number | undefined>) => {
+    if (!device.webTelnetUser?.trim()) return null;
+    const uniquePorts = Array.from(
+      new Set(
+        candidatePorts.filter(
+          (p): p is number => typeof p === 'number' && Number.isInteger(p) && p >= 1 && p <= 65535
+        )
+      )
+    );
+    const errors: string[] = [];
+    for (const tPort of uniquePorts) {
+      const telRes = await pollOltViaTelnetFallback({
+        host: sanitizeOltHostInput(device.ipHost),
+        port: tPort,
+        vendor: device.vendor,
+        username: device.webTelnetUser || '',
+        password: device.webPassword || '',
+      });
+      if (telRes.ok) {
+        return { ok: true as const, onus: telRes.onus, portUsed: telRes.portUsed };
+      }
+      errors.push(telRes.error);
+    }
+    return errors.length > 0 ? { ok: false as const, error: errors.join(' · ') } : null;
+  };
+
   if (device.mode === 'api') {
     const hostCheck = await validateOltHostTarget(device.ipHost, options);
     if (!hostCheck.ok) return hostCheck;
-    const baseUrl = buildOltHttpBaseUrl(device);
-    if (!baseUrl) {
+    const origins = buildOltWebOriginCandidates({
+      host: hostCheck.host,
+      webProtocol: device.webProtocol,
+      httpPort: device.httpPort,
+      httpsPort: device.httpsPort,
+    });
+    if (origins.length === 0) {
       return { ok: false, error: `${device.name}-এর IP/Host সেট করা নেই।` };
     }
-    const res = await pullVsolOltOnus({
-      apiUrl: baseUrl,
-      opticalEndpointPath: device.opticalEndpointPath || '/api/olt/onus',
-      username: device.webTelnetUser || '',
-      password: device.webPassword || '',
-      allowPrivateLan: options?.allowPrivateLan,
-    });
-    if (res.ok && res.onus.length > 0) {
-      return { ok: true, onus: stampOnus(res.onus) };
+
+    const apiErrors: string[] = [];
+    for (const orig of origins) {
+      const res = await pullVsolOltOnus({
+        apiUrl: orig.origin,
+        opticalEndpointPath: device.opticalEndpointPath || '/api/olt/onus',
+        username: device.webTelnetUser || '',
+        password: device.webPassword || '',
+        allowPrivateLan: options?.allowPrivateLan,
+      });
+      if (res.ok && res.onus.length > 0) {
+        return { ok: true, onus: stampOnus(res.onus) };
+      }
+      if (!res.ok) apiErrors.push(res.error);
     }
+
     const webRes = await pollOltViaWebHttpFallback({
       host: hostCheck.host,
+      webProtocol: device.webProtocol,
       httpPort: Number(device.httpPort) || 80,
+      httpsPort: device.httpsPort ?? null,
       vendor: device.vendor,
       username: device.webTelnetUser || '',
       password: device.webPassword || '',
@@ -1614,11 +1654,31 @@ export async function pollStoredOltDevice(
       return {
         ok: true,
         sysName: device.name,
-        sysDescr: `${device.vendor} Web HTTP (${webRes.matchedUrl})`,
+        sysDescr: `${device.vendor} Web (${webRes.matchedUrl})`,
         onus: stampOnus(webRes.onus),
       };
     }
-    return res.ok ? { ok: true, onus: stampOnus(res.onus) } : { ok: false, error: `${res.error} | ${webRes.error}` };
+
+    // If web port spoke Telnet CLI OR custom telnetPort is set, fall back to Telnet
+    if (webRes.detectedTelnetPort || (device.telnetPort && device.telnetPort !== 23)) {
+      const telnetRes = await runTelnetAcrossPorts([
+        webRes.detectedTelnetPort,
+        device.telnetPort || 23,
+      ]);
+      if (telnetRes?.ok) {
+        return {
+          ok: true,
+          sysName: device.name,
+          sysDescr: `${device.vendor} Telnet CLI (:${telnetRes.portUsed})`,
+          onus: stampOnus(telnetRes.onus),
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      error: [apiErrors[0], webRes.error].filter(Boolean).join(' | '),
+    };
   }
 
   // Primary SNMP mode (tries SNMP v2c + automatic v1 fallback)
@@ -1645,12 +1705,14 @@ export async function pollStoredOltDevice(
     };
   }
 
-  // When SNMP timed out OR returned 0 vendor-OID ONUs, automatically try HTTP Web Panel & Telnet CLI
+  // When SNMP timed out OR returned 0 vendor-OID ONUs, automatically try HTTP/HTTPS Web Panel & Telnet CLI
   const hostCheck = await validateOltHostTarget(device.ipHost, options);
   if (hostCheck.ok) {
     const httpRes = await pollOltViaWebHttpFallback({
       host: hostCheck.host,
+      webProtocol: device.webProtocol,
       httpPort: Number(device.httpPort) || 80,
+      httpsPort: device.httpsPort ?? null,
       vendor: device.vendor,
       username: device.webTelnetUser || '',
       password: device.webPassword || '',
@@ -1660,26 +1722,23 @@ export async function pollStoredOltDevice(
       return {
         ok: true,
         sysName: snmpRes.ok ? snmpRes.sysName : device.name,
-        sysDescr: `${device.vendor} Web HTTP Fallback (${httpRes.matchedUrl})`,
+        sysDescr: `${device.vendor} Web Fallback (${httpRes.matchedUrl})`,
         onus: stampOnus(httpRes.onus),
         ...(snmpRes.ok && snmpRes.ponPorts.length > 0 ? { ponPorts: snmpRes.ponPorts } : {}),
       };
     }
 
-    const telnetRes = device.webTelnetUser?.trim()
-      ? await pollOltViaTelnetFallback({
-          host: hostCheck.host,
-          port: 23,
-          vendor: device.vendor,
-          username: device.webTelnetUser || '',
-          password: device.webPassword || '',
-        })
-      : null;
+    // Prefer detected Telnet port (e.g. forwarded CLI port like 6363) and configured telnetPort before generic :23
+    const telnetPortQueue = httpRes.detectedTelnetPort
+      ? [httpRes.detectedTelnetPort, ...(device.telnetPort && device.telnetPort !== 23 ? [device.telnetPort] : [])]
+      : [device.telnetPort || 23];
+
+    const telnetRes = await runTelnetAcrossPorts(telnetPortQueue);
     if (telnetRes?.ok) {
       return {
         ok: true,
         sysName: snmpRes.ok ? snmpRes.sysName : device.name,
-        sysDescr: `${device.vendor} Telnet CLI Fallback`,
+        sysDescr: `${device.vendor} Telnet CLI (:${telnetRes.portUsed})`,
         onus: stampOnus(telnetRes.onus),
         ...(snmpRes.ok && snmpRes.ponPorts.length > 0 ? { ponPorts: snmpRes.ponPorts } : {}),
       };

@@ -25,6 +25,7 @@ import type {
   OltConnectionMode,
   OltDevicePublic,
   OltVendor,
+  OltWebProtocol,
   VsolOltStatusSnapshot,
   VsolOnuRecord,
 } from '../types/portal';
@@ -67,7 +68,10 @@ interface OltFormState {
   snmpProfile: string;
   webTelnetUser: string;
   webPassword: string;
+  webProtocol: OltWebProtocol;
   httpPort: string;
+  httpsPort: string;
+  telnetPort: string;
   enabled: boolean;
   mode: OltConnectionMode;
   opticalEndpointPath: string;
@@ -84,7 +88,10 @@ const DEFAULT_FORM: OltFormState = {
   snmpProfile: 'VSOL EPON',
   webTelnetUser: 'admin',
   webPassword: '',
+  webProtocol: 'both',
   httpPort: '80',
+  httpsPort: '443',
+  telnetPort: '23',
   enabled: true,
   mode: 'snmp',
   opticalEndpointPath: '/api/olt/onus',
@@ -219,7 +226,10 @@ ${oltLine}    "onus": [
       snmpProfile: device.snmpProfile || 'v2c',
       webTelnetUser: device.webTelnetUser || '',
       webPassword: '',
+      webProtocol: device.webProtocol || 'both',
       httpPort: String(device.httpPort || 80),
+      httpsPort: device.httpsPort ? String(device.httpsPort) : '',
+      telnetPort: String(device.telnetPort || 23),
       enabled: Boolean(device.enabled),
       mode: device.mode || 'snmp',
       opticalEndpointPath: device.opticalEndpointPath || '/api/olt/onus',
@@ -278,6 +288,7 @@ ${oltLine}    "onus": [
     setFeedback(null);
     setTestingForm(true);
     try {
+      const httpsPortNum = form.httpsPort.trim() ? Number(form.httpsPort.trim()) : null;
       const res = await api.testOltConnection({
         deviceId: editingDevice?.id,
         clientOwner: form.clientOwner.trim(),
@@ -289,7 +300,10 @@ ${oltLine}    "onus": [
         snmpProfile: form.snmpProfile.trim() || 'v2c',
         webTelnetUser: form.webTelnetUser.trim(),
         webPassword: form.webPassword.trim() || undefined,
+        webProtocol: form.webProtocol,
         httpPort: Number(form.httpPort) || 80,
+        httpsPort: httpsPortNum,
+        telnetPort: Number(form.telnetPort) || 23,
         mode: form.mode,
         opticalEndpointPath: form.opticalEndpointPath.trim() || '/api/olt/onus',
       });
@@ -311,6 +325,8 @@ ${oltLine}    "onus": [
     try {
       const snmpPortNum = Number(form.snmpPort) || 161;
       const httpPortNum = Number(form.httpPort) || 80;
+      const httpsPortNum = form.httpsPort.trim() ? Number(form.httpsPort.trim()) : null;
+      const telnetPortNum = Number(form.telnetPort) || 23;
       let savedDeviceId = editingDevice?.id;
       let baseMessage = '';
 
@@ -325,7 +341,10 @@ ${oltLine}    "onus": [
           snmpProfile: form.snmpProfile.trim() || 'v2c',
           webTelnetUser: form.webTelnetUser.trim(),
           ...(form.webPassword.trim() ? { webPassword: form.webPassword.trim() } : {}),
+          webProtocol: form.webProtocol,
           httpPort: httpPortNum,
+          httpsPort: httpsPortNum,
+          telnetPort: telnetPortNum,
           enabled: form.enabled,
           mode: form.mode,
           opticalEndpointPath: form.opticalEndpointPath.trim() || '/api/olt/onus',
@@ -345,7 +364,10 @@ ${oltLine}    "onus": [
           snmpProfile: form.snmpProfile.trim() || 'v2c',
           webTelnetUser: form.webTelnetUser.trim(),
           ...(form.webPassword.trim() ? { webPassword: form.webPassword.trim() } : {}),
+          webProtocol: form.webProtocol,
           httpPort: httpPortNum,
+          ...(httpsPortNum ? { httpsPort: httpsPortNum } : {}),
+          telnetPort: telnetPortNum,
           enabled: form.enabled,
           mode: form.mode,
           opticalEndpointPath: form.opticalEndpointPath.trim() || '/api/olt/onus',
@@ -869,7 +891,122 @@ ${oltLine}    "onus": [
                 </select>
               </div>
 
-              {/* 8. Web / Telnet User */}
+              {/* 8. OLT PON Port Count */}
+              <div>
+                <label
+                  htmlFor="olt-pon-port-count"
+                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  OLT PON Ports
+                </label>
+                <select
+                  id="olt-pon-port-count"
+                  value={form.ponPortCount}
+                  onChange={(e) => setForm((p) => ({ ...p, ponPortCount: e.target.value }))}
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm font-semibold"
+                >
+                  <option value="">Auto (Detect via SNMP)</option>
+                  <option value="2">2 PON Ports</option>
+                  <option value="4">4 PON Ports</option>
+                  <option value="8">8 PON Ports</option>
+                  <option value="16">16 PON Ports</option>
+                  <option value="32">32 PON Ports</option>
+                </select>
+              </div>
+
+              {/* 9. Web Protocol (HTTP / HTTPS / Both) */}
+              <div>
+                <label
+                  htmlFor="olt-web-protocol"
+                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Web Protocol
+                </label>
+                <select
+                  id="olt-web-protocol"
+                  value={form.webProtocol}
+                  onChange={(e) =>
+                    setForm((p) => ({
+                      ...p,
+                      webProtocol:
+                        e.target.value === 'http'
+                          ? 'http'
+                          : e.target.value === 'https'
+                            ? 'https'
+                            : 'both',
+                    }))
+                  }
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm font-semibold"
+                >
+                  <option value="both">Both (HTTP + HTTPS)</option>
+                  <option value="http">HTTP Only</option>
+                  <option value="https">HTTPS Only</option>
+                </select>
+              </div>
+
+              {/* 10. HTTP Port */}
+              <div>
+                <label
+                  htmlFor="olt-http-port"
+                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  HTTP Port
+                </label>
+                <input
+                  id="olt-http-port"
+                  type="number"
+                  min={1}
+                  max={65535}
+                  disabled={form.webProtocol === 'https'}
+                  value={form.httpPort}
+                  onChange={(e) => setForm((p) => ({ ...p, httpPort: e.target.value }))}
+                  placeholder="80"
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono-num disabled:opacity-50"
+                />
+              </div>
+
+              {/* 11. HTTPS Port */}
+              <div>
+                <label
+                  htmlFor="olt-https-port"
+                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  HTTPS Port
+                </label>
+                <input
+                  id="olt-https-port"
+                  type="number"
+                  min={1}
+                  max={65535}
+                  disabled={form.webProtocol === 'http'}
+                  value={form.httpsPort}
+                  onChange={(e) => setForm((p) => ({ ...p, httpsPort: e.target.value }))}
+                  placeholder="443 (or custom)"
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono-num disabled:opacity-50"
+                />
+              </div>
+
+              {/* 12. Telnet Port */}
+              <div>
+                <label
+                  htmlFor="olt-telnet-port"
+                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Telnet Port
+                </label>
+                <input
+                  id="olt-telnet-port"
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={form.telnetPort}
+                  onChange={(e) => setForm((p) => ({ ...p, telnetPort: e.target.value }))}
+                  placeholder="23"
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono-num"
+                />
+              </div>
+
+              {/* 13. Web / Telnet User */}
               <div>
                 <label
                   htmlFor="olt-web-telnet-user"
@@ -887,7 +1024,7 @@ ${oltLine}    "onus": [
                 />
               </div>
 
-              {/* 9. Web Password */}
+              {/* 14. Web Password */}
               <div>
                 <label
                   htmlFor="olt-web-password"
@@ -919,51 +1056,8 @@ ${oltLine}    "onus": [
                 </div>
               </div>
 
-              {/* 10. HTTP Port */}
-              <div>
-                <label
-                  htmlFor="olt-http-port"
-                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                >
-                  HTTP Port
-                </label>
-                <input
-                  id="olt-http-port"
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={form.httpPort}
-                  onChange={(e) => setForm((p) => ({ ...p, httpPort: e.target.value }))}
-                  placeholder="80"
-                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono-num"
-                />
-              </div>
-
-              {/* 11. OLT PON Port Count */}
-              <div>
-                <label
-                  htmlFor="olt-pon-port-count"
-                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                >
-                  OLT PON Ports
-                </label>
-                <select
-                  id="olt-pon-port-count"
-                  value={form.ponPortCount}
-                  onChange={(e) => setForm((p) => ({ ...p, ponPortCount: e.target.value }))}
-                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm font-semibold"
-                >
-                  <option value="">Auto (Detect via SNMP)</option>
-                  <option value="2">2 PON Ports</option>
-                  <option value="4">4 PON Ports</option>
-                  <option value="8">8 PON Ports</option>
-                  <option value="16">16 PON Ports</option>
-                  <option value="32">32 PON Ports</option>
-                </select>
-              </div>
-
-              {/* 12. Enable Toggle + Advanced mode link */}
-              <div className="md:col-span-2 xl:col-span-1 flex flex-wrap items-center justify-between gap-3 pt-4">
+              {/* 15. Enable Toggle */}
+              <div className="flex items-center pt-4">
                 <label className="inline-flex items-center gap-2.5 cursor-pointer text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-200">
                   <input
                     id="olt-enabled-toggle"
@@ -983,7 +1077,10 @@ ${oltLine}    "onus": [
                     {form.enabled ? 'Enabled' : 'Disabled'}
                   </span>
                 </label>
+              </div>
 
+              {/* 16. Advanced mode link */}
+              <div className="flex items-center md:justify-end pt-4">
                 <button
                   type="button"
                   onClick={() => setShowAdvancedMode((p) => !p)}
@@ -1114,25 +1211,37 @@ ${oltLine}    "onus": [
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200/70 dark:border-slate-800 text-[10.5px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 bg-slate-900/[0.02] dark:bg-white/[0.02]">
-                  <th className="py-3 px-4">Enable</th>
-                  <th className="py-3 px-3">Client Owner · Name</th>
-                  <th className="py-3 px-3">Vendor</th>
-                  <th className="py-3 px-3">IP / Host · HTTP Port</th>
-                  <th className="py-3 px-3">SNMP (Community · Port · Profile)</th>
-                  <th className="py-3 px-3">Web / Telnet</th>
-                  <th className="py-3 px-3">Status · ONUs</th>
-                  <th className="py-3 px-4 text-right">Actions</th>
+                  <th className="py-3 pl-4 pr-2">Enable</th>
+                  <th className="py-3 px-2.5">Owner · Name</th>
+                  <th className="py-3 px-2">Vendor</th>
+                  <th className="py-3 px-2.5">IP / Host · Ports</th>
+                  <th className="py-3 px-2.5">SNMP</th>
+                  <th className="py-3 px-2.5">Web / Telnet</th>
+                  <th className="py-3 px-2.5">Status · ONUs</th>
+                  <th className="py-3 pl-2 pr-4 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/80 text-xs">
                 {olts.map((device) => {
                   const isBusy = busyDeviceId === device.id;
+                  const webProto = device.webProtocol || 'both';
+                  const httpPort = device.httpPort || 80;
+                  const httpsPort =
+                    device.httpsPort || (httpPort !== 80 && httpPort !== 443 ? httpPort : 443);
+                  const portParts = [
+                    webProto !== 'https' ? `HTTP :${httpPort}` : null,
+                    webProto !== 'http' ? `HTTPS :${httpsPort}` : null,
+                    device.telnetPort && device.telnetPort !== 23
+                      ? `Telnet :${device.telnetPort}`
+                      : null,
+                    device.mode.toUpperCase(),
+                  ].filter(Boolean);
                   return (
                     <tr
                       key={device.id}
                       className="hover:bg-slate-900/[0.02] dark:hover:bg-white/[0.02]"
                     >
-                      <td className="py-3 px-4 whitespace-nowrap">
+                      <td className="py-3 pl-4 pr-2 whitespace-nowrap">
                         <button
                           type="button"
                           disabled={isBusy}
@@ -1148,7 +1257,7 @@ ${oltLine}    "onus": [
                           {device.enabled ? 'Enabled' : 'Disabled'}
                         </button>
                       </td>
-                      <td className="py-3 px-3">
+                      <td className="py-3 px-2.5 min-w-[120px]">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <p className="font-bold text-slate-900 dark:text-white">{device.name}</p>
                           {(device.isDemoPreview || device.id === 'olt-demo') && (
@@ -1157,14 +1266,14 @@ ${oltLine}    "onus": [
                             </span>
                           )}
                         </div>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
                           {device.clientOwner || '—'}
                           {device.sysName && device.sysName !== device.name
                             ? ` · ${device.sysName}`
                             : ''}
                         </p>
                       </td>
-                      <td className="py-3 px-3 whitespace-nowrap">
+                      <td className="py-3 px-2 whitespace-nowrap">
                         <span
                           className={`inline-flex items-center rounded-lg border px-2 py-0.5 text-[11px] font-extrabold ${
                             VENDOR_BADGE_CLASSES[device.vendor]
@@ -1173,15 +1282,15 @@ ${oltLine}    "onus": [
                           {device.vendor}
                         </span>
                       </td>
-                      <td className="py-3 px-3 font-mono-num whitespace-nowrap">
-                        <p className="font-bold text-slate-800 dark:text-slate-200">
+                      <td className="py-3 px-2.5 font-mono-num max-w-[205px]">
+                        <p className="font-bold text-slate-800 dark:text-slate-200 whitespace-nowrap">
                           {device.ipHost || 'Push Only'}
                         </p>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                          HTTP :{device.httpPort || 80} · {device.mode.toUpperCase()}
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                          {portParts.join(' · ')}
                         </p>
                       </td>
-                      <td className="py-3 px-3 font-mono-num whitespace-nowrap">
+                      <td className="py-3 px-2.5 font-mono-num whitespace-nowrap">
                         <p className="font-semibold text-slate-800 dark:text-slate-200">
                           {device.snmpCommunity || 'public'} · :{device.snmpPort || 161}
                         </p>
@@ -1189,7 +1298,7 @@ ${oltLine}    "onus": [
                           {device.snmpProfile || 'v2c'}
                         </p>
                       </td>
-                      <td className="py-3 px-3 font-mono-num whitespace-nowrap">
+                      <td className="py-3 px-2.5 font-mono-num whitespace-nowrap">
                         <p className="text-slate-800 dark:text-slate-200">
                           {device.webTelnetUser || '—'}
                         </p>
@@ -1197,7 +1306,7 @@ ${oltLine}    "onus": [
                           {device.hasWebPassword ? 'Password Saved' : 'No Password'}
                         </p>
                       </td>
-                      <td className="py-3 px-3">
+                      <td className="py-3 px-2.5 min-w-[125px]">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <p className="font-mono-num font-bold text-sky-700 dark:text-sky-300">
                             {device.onuCount} ONUs
@@ -1211,27 +1320,27 @@ ${oltLine}    "onus": [
                         {device.lastError ? (
                           <p
                             title={device.lastError}
-                            className="text-[11px] text-rose-600 dark:text-rose-400 truncate max-w-[180px]"
+                            className="text-[11px] text-rose-600 dark:text-rose-400 truncate max-w-[165px]"
                           >
                             {device.lastError}
                           </p>
                         ) : device.lastSyncAt ? (
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
                             {new Date(device.lastSyncAt).toLocaleString()}
                           </p>
                         ) : (
                           <p className="text-[11px] text-slate-400">Not synced yet</p>
                         )}
                       </td>
-                      <td className="py-3 px-4 whitespace-nowrap text-right">
-                        <div className="inline-flex items-center gap-1.5">
+                      <td className="py-3 pl-2 pr-4 whitespace-nowrap text-right">
+                        <div className="inline-flex items-center gap-1">
                           {device.mode !== 'push' && (
                             <>
                               <button
                                 type="button"
                                 disabled={isBusy}
                                 onClick={() => void handleTestDevice(device)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-slate-300/80 dark:border-slate-700 px-2.5 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-300/80 dark:border-slate-700 px-2 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
                               >
                                 <Activity className="h-3 w-3 text-emerald-600" />
                                 Test
@@ -1240,7 +1349,7 @@ ${oltLine}    "onus": [
                                 type="button"
                                 disabled={isBusy}
                                 onClick={() => void handleSyncDevice(device)}
-                                className="inline-flex items-center gap-1 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:opacity-60 px-2.5 py-1 text-[11px] font-bold text-white"
+                                className="inline-flex items-center gap-1 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:opacity-60 px-2 py-1 text-[11px] font-bold text-white"
                               >
                                 <RefreshCw className={`h-3 w-3 ${isBusy ? 'animate-spin' : ''}`} />
                                 Sync

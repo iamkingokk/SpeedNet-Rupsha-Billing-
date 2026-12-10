@@ -844,7 +844,10 @@ export const api = {
     snmpProfile: string;
     webTelnetUser: string;
     webPassword?: string;
+    webProtocol?: 'both' | 'http' | 'https';
     httpPort: number;
+    httpsPort?: number | null;
+    telnetPort?: number;
     enabled: boolean;
     mode?: OltConnectionMode;
     opticalEndpointPath?: string;
@@ -869,7 +872,10 @@ export const api = {
     snmpProfile?: string;
     webTelnetUser?: string;
     webPassword?: string;
+    webProtocol?: 'both' | 'http' | 'https';
     httpPort?: number;
+    httpsPort?: number | null;
+    telnetPort?: number;
     mode?: OltConnectionMode;
     opticalEndpointPath?: string;
     ponPortCount?: number;
@@ -896,7 +902,10 @@ export const api = {
       snmpProfile?: string;
       webTelnetUser?: string;
       webPassword?: string;
+      webProtocol?: 'both' | 'http' | 'https';
       httpPort?: number;
+      httpsPort?: number | null;
+      telnetPort?: number;
       enabled?: boolean;
       mode?: OltConnectionMode;
       opticalEndpointPath?: string;

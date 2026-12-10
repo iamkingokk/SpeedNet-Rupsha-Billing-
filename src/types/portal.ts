@@ -195,6 +195,7 @@ export interface MikrotikStatusSnapshot {
 export type OnuLinkStatus = 'Online' | 'Offline' | 'LOS' | 'DyingGasp';
 export type OltVendor = 'C-Data' | 'HSGQ' | 'VSOL' | 'BDCOM';
 export type OltConnectionMode = 'snmp' | 'api' | 'push';
+export type OltWebProtocol = 'both' | 'http' | 'https';
 
 export interface OltDevicePublic {
   id: string;
@@ -209,7 +210,10 @@ export interface OltDevicePublic {
   snmpProfile: string;
   webTelnetUser: string;
   hasWebPassword: boolean;
+  webProtocol?: OltWebProtocol;
   httpPort: number;
+  httpsPort?: number | null;
+  telnetPort?: number;
   enabled: boolean;
   mode: OltConnectionMode;
   opticalEndpointPath: string;
