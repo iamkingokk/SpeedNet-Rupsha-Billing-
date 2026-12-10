@@ -6,10 +6,16 @@ import type {
   Customer,
   EmployeePublic,
   EmployeeRole,
+  MikrotikConnectionMode,
+  MikrotikPollingIntervalSec,
+  MikrotikRouterInfo,
   MikrotikSession,
   MikrotikStatusSnapshot,
+  MikrotikSyslogTopic,
   NetworkConnectionSummary,
   NetworkNotificationEventItem,
+  OltConnectionMode,
+  OltVendor,
   PaymentMethod,
   PaymentReceipt,
   PonArea,
@@ -23,9 +29,152 @@ import type {
   VsolOnuRecord,
 } from '../types/portal';
 
-// In-memory Bearer token fallback alongside HttpOnly Partitioned session cookie
+// In-memory Bearer token fallback alongside HttpOnly session cookie
 let authToken: string | null = null;
 let unauthorizedHandler: (() => void) | null = null;
+
+// Ephemeral in-memory ECDH P-256 + AES-256-GCM transport session (never persisted to storage)
+interface ActiveTransportSession {
+  sid: string;
+  aesKey: CryptoKey;
+}
+let transportSession: ActiveTransportSession | null = null;
+let handshakeInFlight: Promise<ActiveTransportSession | null> | null = null;
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(b64);
+  const buffer = new ArrayBuffer(binary.length);
+  const out = new Uint8Array(buffer);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function canUseWebCryptoTransport(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean(window.isSecureContext) &&
+    Boolean(window.crypto?.subtle)
+  );
+}
+
+async function ensureTransportSession(): Promise<ActiveTransportSession | null> {
+  if (!canUseWebCryptoTransport()) return null;
+  if (transportSession) return transportSession;
+  if (handshakeInFlight) return handshakeInFlight;
+
+  handshakeInFlight = (async () => {
+    try {
+      const keyPair = await window.crypto.subtle.generateKey(
+        { name: 'ECDH', namedCurve: 'P-256' },
+        false,
+        ['deriveBits']
+      );
+      const rawClientPub = new Uint8Array(
+        await window.crypto.subtle.exportKey('raw', keyPair.publicKey)
+      );
+      const res = await fetch('/api/sec/handshake', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'SpeedNetPortal',
+        },
+        credentials: 'include',
+        body: JSON.stringify({ clientPublicKey: bytesToBase64(rawClientPub) }),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        sid?: string;
+        serverPublicKey?: string;
+        salt?: string;
+      };
+      if (!data.sid || !data.serverPublicKey || !data.salt) return null;
+
+      const serverPubKey = await window.crypto.subtle.importKey(
+        'raw',
+        base64ToBytes(data.serverPublicKey),
+        { name: 'ECDH', namedCurve: 'P-256' },
+        false,
+        []
+      );
+      const sharedBits = await window.crypto.subtle.deriveBits(
+        { name: 'ECDH', public: serverPubKey },
+        keyPair.privateKey,
+        256
+      );
+      const hkdfKey = await window.crypto.subtle.importKey(
+        'raw',
+        sharedBits,
+        'HKDF',
+        false,
+        ['deriveKey']
+      );
+      const infoBytes = new TextEncoder().encode('speednet-transport-v1');
+      const aesKey = await window.crypto.subtle.deriveKey(
+        {
+          name: 'HKDF',
+          hash: 'SHA-256',
+          salt: base64ToBytes(data.salt),
+          info: infoBytes,
+        },
+        hkdfKey,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt', 'decrypt']
+      );
+
+      transportSession = { sid: data.sid, aesKey };
+      return transportSession;
+    } catch {
+      return null;
+    } finally {
+      handshakeInFlight = null;
+    }
+  })();
+
+  return handshakeInFlight;
+}
+
+async function encryptBodyWithSession(
+  aesKey: CryptoKey,
+  rawJsonBody: string
+): Promise<string> {
+  const iv = window.crypto.getRandomValues(new Uint8Array(12));
+  const encoded = new TextEncoder().encode(rawJsonBody);
+  const cipherBuf = await window.crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    aesKey,
+    encoded
+  );
+  return `${bytesToBase64(iv)}.${bytesToBase64(new Uint8Array(cipherBuf))}`;
+}
+
+async function decryptEnvelopeWithSession(
+  aesKey: CryptoKey,
+  envelopeToken: string
+): Promise<unknown> {
+  const parts = envelopeToken.split('.');
+  if (parts.length !== 2) {
+    throw new Error('Malformed encrypted response');
+  }
+  const iv = base64ToBytes(parts[0]);
+  const combined = base64ToBytes(parts[1]);
+  const plainBuf = await window.crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv },
+    aesKey,
+    combined
+  );
+  return JSON.parse(new TextDecoder().decode(plainBuf)) as unknown;
+}
 
 export function setAuthToken(token: string | null): void {
   authToken = token;
@@ -39,7 +188,12 @@ export function setOnUnauthorized(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
 }
 
-async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
+async function apiFetch<T>(
+  path: string,
+  options: RequestInit = {},
+  attempt = 0
+): Promise<T> {
+  const activeSec = await ensureTransportSession();
   const headers = new Headers(options.headers || {});
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
@@ -49,12 +203,56 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
     headers.set('Authorization', `Bearer ${authToken}`);
   }
 
+  let bodyToSend = options.body;
+  if (activeSec) {
+    headers.set('X-Sec-Session', activeSec.sid);
+    if (typeof options.body === 'string' && options.body.length > 0) {
+      try {
+        const enc = await encryptBodyWithSession(activeSec.aesKey, options.body);
+        bodyToSend = JSON.stringify({ _enc: enc });
+        headers.set('Content-Type', 'application/json');
+      } catch {
+        // Fallback to plain JSON body if WebCrypto encrypt fails
+      }
+    }
+  }
+
   const res = await fetch(path, {
     ...options,
+    body: bodyToSend,
     headers,
     credentials: 'include',
   });
-  const data = await res.json().catch(() => ({}));
+
+  if (
+    (res.status === 428 || res.headers.get('x-sec-rehandshake') === '1') &&
+    attempt === 0
+  ) {
+    transportSession = null;
+    return apiFetch<T>(path, options, 1);
+  }
+
+  let data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (
+    activeSec &&
+    data &&
+    typeof data === 'object' &&
+    typeof data._enc === 'string'
+  ) {
+    try {
+      data = (await decryptEnvelopeWithSession(activeSec.aesKey, data._enc)) as Record<
+        string,
+        unknown
+      >;
+    } catch {
+      if (attempt === 0) {
+        transportSession = null;
+        return apiFetch<T>(path, options, 1);
+      }
+      throw new Error('Secure response verification failed.');
+    }
+  }
+
   if (!res.ok) {
     if (
       res.status === 401 &&
@@ -65,7 +263,8 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
       authToken = null;
       unauthorizedHandler?.();
     }
-    throw new Error(data?.error || `Request failed (${res.status})`);
+    const errMsg = typeof data?.error === 'string' ? data.error : `Request failed (${res.status})`;
+    throw new Error(errMsg);
   }
   return data as T;
 }
@@ -551,11 +750,22 @@ export const api = {
 
   saveMikrotikConfig: (payload: {
     apiUrl: string;
+    apiPort?: number;
+    useSsl?: boolean;
     username: string;
     password?: string;
     routerName?: string;
-    mode: 'rest' | 'push';
+    mode: MikrotikConnectionMode;
     autoSyncEnabled: boolean;
+    realTimePushEnabled?: boolean;
+    triggerPppoeAlert?: boolean;
+    triggerNetwatchAlert?: boolean;
+    triggerBandwidthTelemetry?: boolean;
+    syslogEnabled?: boolean;
+    syslogHost?: string;
+    syslogPort?: number;
+    syslogTopics?: MikrotikSyslogTopic[];
+    pollingIntervalSec?: MikrotikPollingIntervalSec;
   }) =>
     apiFetch<{ ok: boolean; message: string; snapshot: MikrotikStatusSnapshot }>(
       '/api/mikrotik/config',
@@ -564,6 +774,26 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+
+  testMikrotikConnection: (payload?: {
+    mode?: MikrotikConnectionMode;
+    apiUrl?: string;
+    apiPort?: number;
+    useSsl?: boolean;
+    username?: string;
+    password?: string;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      latencyMs?: number;
+      routerInfo?: MikrotikRouterInfo;
+      message?: string;
+      error?: string;
+      snapshot: MikrotikStatusSnapshot;
+    }>('/api/mikrotik/test', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
 
   clearMikrotikConfig: () =>
     apiFetch<{ ok: boolean; snapshot: MikrotikStatusSnapshot }>('/api/mikrotik/config', {
@@ -604,13 +834,93 @@ export const api = {
 
   getOltStatus: () => apiFetch<VsolOltStatusSnapshot>('/api/olt/status'),
 
+  createOltDevice: (payload: {
+    clientOwner: string;
+    name: string;
+    ipHost: string;
+    vendor: OltVendor;
+    snmpCommunity: string;
+    snmpPort: number;
+    snmpProfile: string;
+    webTelnetUser: string;
+    webPassword?: string;
+    httpPort: number;
+    enabled: boolean;
+    mode?: OltConnectionMode;
+    opticalEndpointPath?: string;
+  }) =>
+    apiFetch<{ ok: boolean; message: string; snapshot: VsolOltStatusSnapshot }>('/api/olt/devices', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateOltDevice: (
+    id: string,
+    payload: {
+      clientOwner?: string;
+      name?: string;
+      ipHost?: string;
+      vendor?: OltVendor;
+      snmpCommunity?: string;
+      snmpPort?: number;
+      snmpProfile?: string;
+      webTelnetUser?: string;
+      webPassword?: string;
+      httpPort?: number;
+      enabled?: boolean;
+      mode?: OltConnectionMode;
+      opticalEndpointPath?: string;
+    }
+  ) =>
+    apiFetch<{ ok: boolean; message: string; snapshot: VsolOltStatusSnapshot }>(
+      `/api/olt/devices/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  deleteOltDevice: (id: string) =>
+    apiFetch<{ ok: boolean; message: string; snapshot: VsolOltStatusSnapshot }>(
+      `/api/olt/devices/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+
+  testOltDevice: (id: string) =>
+    apiFetch<{
+      ok: boolean;
+      sysName?: string;
+      sysDescr?: string;
+      message: string;
+      snapshot: VsolOltStatusSnapshot;
+    }>(`/api/olt/devices/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+    }),
+
+  syncOltDevice: (id: string) =>
+    apiFetch<{
+      ok: boolean;
+      count: number;
+      matchedPppoeCount?: number;
+      message: string;
+      snapshot: VsolOltStatusSnapshot;
+    }>(`/api/olt/devices/${encodeURIComponent(id)}/sync`, {
+      method: 'POST',
+    }),
+
+  rotateOltDeviceSecret: (id: string) =>
+    apiFetch<{ ok: boolean; ingestSecret: string; snapshot: VsolOltStatusSnapshot }>(
+      `/api/olt/devices/${encodeURIComponent(id)}/rotate-secret`,
+      { method: 'POST' }
+    ),
+
   saveOltConfig: (payload: {
     apiUrl: string;
     oltModel?: string;
     username: string;
     password?: string;
     opticalEndpointPath?: string;
-    mode: 'api' | 'push';
+    mode: OltConnectionMode;
     autoSyncEnabled: boolean;
   }) =>
     apiFetch<{ ok: boolean; message: string; snapshot: VsolOltStatusSnapshot }>('/api/olt/config', {
@@ -630,10 +940,13 @@ export const api = {
     ),
 
   syncOltNow: () =>
-    apiFetch<{ ok: boolean; count: number; message: string; snapshot: VsolOltStatusSnapshot }>(
-      '/api/olt/sync',
-      { method: 'POST' }
-    ),
+    apiFetch<{
+      ok: boolean;
+      count: number;
+      matchedPppoeCount?: number;
+      message: string;
+      snapshot: VsolOltStatusSnapshot;
+    }>('/api/olt/sync', { method: 'POST' }),
 
   loadOltDemoPreview: () =>
     apiFetch<{ ok: boolean; message: string; snapshot: VsolOltStatusSnapshot }>(
@@ -646,14 +959,17 @@ export const api = {
       method: 'DELETE',
     }),
 
-  ingestOltPayload: (payload: unknown) =>
-    apiFetch<{ ok: boolean; count: number; message: string; snapshot: VsolOltStatusSnapshot }>(
-      '/api/olt/ingest',
-      {
-        method: 'POST',
-        body: JSON.stringify({ onus: payload }),
-      }
-    ),
+  ingestOltPayload: (payload: unknown, oltId?: string) =>
+    apiFetch<{
+      ok: boolean;
+      count: number;
+      matchedPppoeCount?: number;
+      message: string;
+      snapshot: VsolOltStatusSnapshot;
+    }>('/api/olt/ingest', {
+      method: 'POST',
+      body: JSON.stringify({ onus: payload, ...(oltId ? { oltId } : {}) }),
+    }),
 
   syncNetworkDashboardNow: () =>
     apiFetch<{

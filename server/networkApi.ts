@@ -4,28 +4,75 @@ import net from 'net';
 import type {
   Customer,
   CustomerStatus,
+  MikrotikConnectionMode,
+  MikrotikLiveLogItem,
+  MikrotikPollingIntervalSec,
+  MikrotikRouterInfo,
   MikrotikSession,
   MikrotikStatusSnapshot,
+  MikrotikSyslogTopic,
   NetworkConnectionSummary,
+  OltConnectionMode,
+  OltDevicePublic,
+  OltVendor,
   VsolOltStatusSnapshot,
   VsolOnuRecord,
 } from '../src/types/portal';
 import {
+  findMatchingCustomerForSession,
+  findMatchingSessionForCustomer,
+  formatDowntimeDuration,
+  getOnuAllMacs,
   normalizeMacAddress,
   parseMikrotikSessionsPayload,
+  parseNullableNumber,
+  parseRouterOsTimestampIso,
   parseVsolOltOnuPayload,
+  stripPppoeRealm,
 } from '../src/utils/network.js';
+import {
+  buildRestRootUrl,
+  pullMikrotikNativeSessions,
+} from './mikrotikClient.js';
+import {
+  normalizeOltVendor,
+  pollOltViaSnmp,
+  sanitizeOltHostInput,
+} from './oltSnmp.js';
+
+export const DEFAULT_SYSLOG_TOPICS: MikrotikSyslogTopic[] = [
+  'info',
+  'error',
+  'warning',
+  'pppoe',
+  'critical',
+];
 
 export interface StoredMikrotikConfig {
   apiUrl: string;
   username: string;
   password?: string;
   routerName: string;
-  mode: 'rest' | 'push';
+  mode: MikrotikConnectionMode;
+  apiPort?: number;
+  useSsl?: boolean;
   autoSyncEnabled: boolean;
+  realTimePushEnabled?: boolean;
+  triggerPppoeAlert?: boolean;
+  triggerNetwatchAlert?: boolean;
+  triggerBandwidthTelemetry?: boolean;
+  syslogEnabled?: boolean;
+  syslogHost?: string;
+  syslogPort?: number;
+  syslogTopics?: MikrotikSyslogTopic[];
+  pollingIntervalSec?: MikrotikPollingIntervalSec;
   ingestSecret?: string;
   lastSyncAt?: string;
+  lastWebhookAt?: string;
+  lastSyslogAt?: string;
+  lastPingMs?: number;
   lastError?: string;
+  routerInfo?: MikrotikRouterInfo;
   isDemoPreview?: boolean;
 }
 
@@ -41,6 +88,31 @@ export interface StoredOltConfig {
   lastSyncAt?: string;
   lastError?: string;
   isDemoPreview?: boolean;
+}
+
+export interface StoredOltDevice {
+  id: string;
+  clientOwner: string;
+  name: string;
+  ipHost: string;
+  vendor: OltVendor;
+  snmpCommunity: string;
+  snmpPort: number;
+  snmpProfile: string;
+  webTelnetUser: string;
+  webPassword?: string;
+  httpPort: number;
+  enabled: boolean;
+  mode: OltConnectionMode;
+  opticalEndpointPath?: string;
+  ingestSecret?: string;
+  lastSyncAt?: string;
+  lastError?: string;
+  sysName?: string;
+  sysDescr?: string;
+  isDemoPreview?: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 const BLOCKED_HOSTNAMES = new Set([
@@ -75,8 +147,10 @@ export function isPrivateOrReservedIp(ip: string): boolean {
 }
 
 export function validateHardwareApiUrlSyntax(
-  rawUrl: string
+  rawUrl: string,
+  options?: { allowPrivateLan?: boolean }
 ): { ok: true; url: URL } | { ok: false; error: string } {
+  const allowPrivateLan = Boolean(options?.allowPrivateLan);
   const trimmed = String(rawUrl || '').trim();
   if (!trimmed || trimmed.length > 1024) {
     return { ok: false, error: 'অনুগ্রহ করে একটি বৈধ API URL দিন (যেমন https://router.example.com)।' };
@@ -99,7 +173,10 @@ export function validateHardwareApiUrlSyntax(
   }
 
   const host = parsed.hostname.toLowerCase();
-  if (BLOCKED_HOSTNAMES.has(host) || host.endsWith('.local') || host.endsWith('.internal')) {
+  if (host === 'metadata.google.internal' || host === 'metadata' || host === 'instance-data') {
+    return { ok: false, error: 'উক্ত হোস্টনেম নিরাপত্তা কারণে অনুমোদিত নয়।' };
+  }
+  if (!allowPrivateLan && (BLOCKED_HOSTNAMES.has(host) || host.endsWith('.local') || host.endsWith('.internal'))) {
     return {
       ok: false,
       error:
@@ -107,7 +184,14 @@ export function validateHardwareApiUrlSyntax(
     };
   }
 
-  if (isPrivateOrReservedIp(host)) {
+  if (net.isIPv4(host)) {
+    const parts = host.split('.').map((p) => Number(p));
+    if (parts[0] === 169 && parts[1] === 254) {
+      return { ok: false, error: 'লিংক-লোকাল মেটাডাটা IP অনুমোদিত নয়।' };
+    }
+  }
+
+  if (!allowPrivateLan && isPrivateOrReservedIp(host)) {
     return {
       ok: false,
       error:
@@ -119,9 +203,11 @@ export function validateHardwareApiUrlSyntax(
 }
 
 export async function validateExternalHardwareUrl(
-  rawUrl: string
+  rawUrl: string,
+  options?: { allowPrivateLan?: boolean }
 ): Promise<{ ok: true; url: URL } | { ok: false; error: string }> {
-  const syntaxCheck = validateHardwareApiUrlSyntax(rawUrl);
+  const allowPrivateLan = Boolean(options?.allowPrivateLan);
+  const syntaxCheck = validateHardwareApiUrlSyntax(rawUrl, { allowPrivateLan });
   if (!syntaxCheck.ok) return syntaxCheck;
 
   const host = syntaxCheck.url.hostname;
@@ -131,7 +217,10 @@ export async function validateExternalHardwareUrl(
       if (!records || records.length === 0) {
         return { ok: false, error: `হোস্টনেম (${host}) DNS-এ খুঁজে পাওয়া যায়নি।` };
       }
-      if (records.some((r) => isPrivateOrReservedIp(r.address))) {
+      if (
+        !allowPrivateLan &&
+        records.some((r) => isPrivateOrReservedIp(r.address))
+      ) {
         return {
           ok: false,
           error:
@@ -171,7 +260,12 @@ export function generateIngestToken(prefix: 'mk' | 'olt'): string {
 
 export function buildMikrotikPublicSnapshot(
   config: StoredMikrotikConfig | undefined,
-  sessions: MikrotikSession[]
+  sessions: MikrotikSession[],
+  runtime?: {
+    syslogListening?: boolean;
+    syslogError?: string | null;
+    recentLogs?: MikrotikLiveLogItem[];
+  }
 ): MikrotikStatusSnapshot {
   const envUrl = String(process.env.MIKROTIK_API_URL || '').trim();
   const envUser = String(process.env.MIKROTIK_USERNAME || '').trim();
@@ -182,6 +276,24 @@ export function buildMikrotikPublicSnapshot(
   const username = config?.username || envUser;
   const hasPassword = Boolean(config?.password || envPass);
   const ingestSecret = config?.ingestSecret || envSecret;
+  const mode: MikrotikConnectionMode = config?.mode || 'rest';
+  const useSsl = Boolean(config?.useSsl);
+  const apiPort = Number(config?.apiPort) || (useSsl ? 8729 : 8728);
+  const realTimePushEnabled =
+    config?.realTimePushEnabled ?? (mode === 'hybrid' || mode === 'push');
+  const syslogEnabled = Boolean(config?.syslogEnabled);
+  const syslogListening = Boolean(runtime?.syslogListening);
+  const streamStatus: 'listening' | 'inactive' =
+    realTimePushEnabled && (Boolean(ingestSecret) || syslogListening)
+      ? 'listening'
+      : 'inactive';
+  const pollingIntervalSec: MikrotikPollingIntervalSec =
+    config?.pollingIntervalSec === 3 ||
+    config?.pollingIntervalSec === 5 ||
+    config?.pollingIntervalSec === 10 ||
+    config?.pollingIntervalSec === 30
+      ? config.pollingIntervalSec
+      : 10;
 
   return {
     configured: Boolean(apiUrl || ingestSecret),
@@ -189,75 +301,257 @@ export function buildMikrotikPublicSnapshot(
     username,
     hasPassword,
     routerName: config?.routerName || 'SpeedNet Core MikroTik',
-    mode: config?.mode || 'rest',
+    mode,
+    apiPort,
+    useSsl,
     autoSyncEnabled: Boolean(config?.autoSyncEnabled),
+    realTimePushEnabled,
+    triggerPppoeAlert: config?.triggerPppoeAlert ?? true,
+    triggerNetwatchAlert: config?.triggerNetwatchAlert ?? true,
+    triggerBandwidthTelemetry: config?.triggerBandwidthTelemetry ?? true,
+    syslogEnabled,
+    syslogHost: config?.syslogHost || '',
+    syslogPort: Number(config?.syslogPort) || 514,
+    syslogTopics:
+      Array.isArray(config?.syslogTopics) && config.syslogTopics.length > 0
+        ? config.syslogTopics
+        : [...DEFAULT_SYSLOG_TOPICS],
+    syslogListening,
+    syslogError: runtime?.syslogError || null,
+    pollingIntervalSec,
+    streamStatus,
     ingestSecretPreview: maskSecretPreview(ingestSecret),
     ingestEndpoint: '/api/mikrotik/ingest',
+    webhookEndpoint: '/api/mikrotik/webhook',
+    webhookToken: ingestSecret,
     lastSyncAt: config?.lastSyncAt || null,
+    lastWebhookAt: config?.lastWebhookAt || null,
+    lastSyslogAt: config?.lastSyslogAt || null,
+    lastPingMs: config?.lastPingMs ?? null,
     lastError: config?.lastError || null,
+    routerInfo: config?.routerInfo || null,
+    recentLogs: runtime?.recentLogs || [],
     isDemoPreview: Boolean(config?.isDemoPreview),
     sessions,
   };
 }
 
+export function resolveStoredOlts(
+  legacyConfig: StoredOltConfig | undefined,
+  olts: StoredOltDevice[] | undefined
+): StoredOltDevice[] {
+  if (Array.isArray(olts)) {
+    return olts;
+  }
+  if (
+    legacyConfig &&
+    (legacyConfig.apiUrl || legacyConfig.ingestSecret || legacyConfig.oltModel)
+  ) {
+    let host = sanitizeOltHostInput(legacyConfig.apiUrl || '');
+    let httpPort = 80;
+    try {
+      if (legacyConfig.apiUrl && /^https?:\/\//i.test(legacyConfig.apiUrl)) {
+        const u = new URL(legacyConfig.apiUrl);
+        host = u.hostname;
+        httpPort = u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80;
+      }
+    } catch {
+      // keep sanitized host
+    }
+    const vendor: OltVendor = normalizeOltVendor(legacyConfig.oltModel);
+    const cleanedName = String(legacyConfig.oltModel || `${vendor} OLT`)
+      .replace(new RegExp(`^(?:${vendor}\\s*·\\s*)+`, 'i'), '')
+      .trim() || `${vendor} OLT`;
+    const nowIso = legacyConfig.lastSyncAt || new Date().toISOString();
+    return [
+      {
+        id: 'olt-primary',
+        clientOwner: 'SpeedNet Rupsha',
+        name: cleanedName,
+        ipHost: host,
+        vendor,
+        snmpCommunity: 'public',
+        snmpPort: 161,
+        snmpProfile: 'v2c',
+        webTelnetUser: legacyConfig.username || '',
+        webPassword: legacyConfig.password || '',
+        httpPort: Number.isFinite(httpPort) && httpPort > 0 ? httpPort : 80,
+        enabled: legacyConfig.autoSyncEnabled !== false,
+        mode: legacyConfig.mode === 'push' ? 'push' : 'api',
+        opticalEndpointPath: legacyConfig.opticalEndpointPath || '/api/olt/onus',
+        ingestSecret: legacyConfig.ingestSecret,
+        lastSyncAt: legacyConfig.lastSyncAt,
+        lastError: legacyConfig.lastError,
+        isDemoPreview: legacyConfig.isDemoPreview,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
+    ];
+  }
+  return [];
+}
+
+export function buildOltDevicePublic(
+  device: StoredOltDevice,
+  allOnus: VsolOnuRecord[],
+  isSingleDevice = false
+): OltDevicePublic {
+  const onuCount = allOnus.filter(
+    (o) => o.oltId === device.id || (isSingleDevice && !o.oltId)
+  ).length;
+  return {
+    id: device.id,
+    clientOwner: device.clientOwner || '',
+    name: device.name,
+    ipHost: device.ipHost,
+    vendor: device.vendor,
+    snmpCommunityPreview: maskSecretPreview(device.snmpCommunity || 'public'),
+    hasSnmpCommunity: Boolean(device.snmpCommunity),
+    snmpPort: device.snmpPort || 161,
+    snmpProfile: device.snmpProfile || 'v2c',
+    webTelnetUser: device.webTelnetUser || '',
+    hasWebPassword: Boolean(device.webPassword),
+    httpPort: device.httpPort || 80,
+    enabled: Boolean(device.enabled),
+    mode: device.mode || 'snmp',
+    opticalEndpointPath: device.opticalEndpointPath || '/api/olt/onus',
+    ingestSecretPreview: maskSecretPreview(device.ingestSecret),
+    ingestEndpoint: '/api/olt/ingest',
+    lastSyncAt: device.lastSyncAt || null,
+    lastError: device.lastError || null,
+    sysName: device.sysName || null,
+    sysDescr: device.sysDescr || null,
+    onuCount,
+    isDemoPreview: Boolean(device.isDemoPreview),
+    createdAt: device.createdAt,
+    updatedAt: device.updatedAt,
+  };
+}
+
 export function buildVsolOltPublicSnapshot(
   config: StoredOltConfig | undefined,
-  onus: VsolOnuRecord[]
+  onus: VsolOnuRecord[],
+  olts?: StoredOltDevice[],
+  options?: { allowPrivateLan?: boolean }
 ): VsolOltStatusSnapshot {
   const envUrl = String(process.env.VSOL_OLT_API_URL || '').trim();
   const envUser = String(process.env.VSOL_OLT_USERNAME || '').trim();
   const envPass = String(process.env.VSOL_OLT_PASSWORD || '').trim();
   const envSecret = String(process.env.VSOL_OLT_INGEST_SECRET || '').trim();
 
-  const apiUrl = config?.apiUrl || envUrl;
-  const username = config?.username || envUser;
-  const hasPassword = Boolean(config?.password || envPass);
-  const ingestSecret = config?.ingestSecret || envSecret;
+  const resolvedOlts = resolveStoredOlts(config, olts);
+  const primary = resolvedOlts.find((d) => d.enabled) || resolvedOlts[0];
+
+  const apiUrl =
+    (primary
+      ? primary.ipHost
+        ? `${primary.httpPort === 443 ? 'https' : 'http'}://${primary.ipHost}${
+            primary.httpPort && primary.httpPort !== 80 && primary.httpPort !== 443
+              ? `:${primary.httpPort}`
+              : ''
+          }`
+        : ''
+      : config?.apiUrl) || envUrl;
+  const username = primary?.webTelnetUser || config?.username || envUser;
+  const hasPassword = Boolean(primary?.webPassword || config?.password || envPass);
+  const ingestSecret = primary?.ingestSecret || config?.ingestSecret || envSecret;
+  const latestSyncAt =
+    resolvedOlts
+      .map((d) => d.lastSyncAt)
+      .filter((t): t is string => Boolean(t))
+      .sort()
+      .reverse()[0] ||
+    config?.lastSyncAt ||
+    null;
+  const firstError =
+    resolvedOlts.find((d) => d.enabled && d.lastError)?.lastError ||
+    primary?.lastError ||
+    config?.lastError ||
+    null;
 
   return {
-    configured: Boolean(apiUrl || ingestSecret),
+    configured: Boolean(resolvedOlts.length > 0 || apiUrl || ingestSecret),
     apiUrl,
-    oltModel: config?.oltModel || 'VSOL EPON V1600D',
+    oltModel: primary ? `${primary.vendor} · ${primary.name}` : config?.oltModel || 'VSOL EPON V1600D',
     username,
     hasPassword,
-    opticalEndpointPath: config?.opticalEndpointPath || '/api/olt/onus',
-    mode: config?.mode || 'api',
-    autoSyncEnabled: Boolean(config?.autoSyncEnabled),
+    opticalEndpointPath: primary?.opticalEndpointPath || config?.opticalEndpointPath || '/api/olt/onus',
+    mode: primary?.mode || config?.mode || 'snmp',
+    autoSyncEnabled: primary ? primary.enabled : Boolean(config?.autoSyncEnabled),
     ingestSecretPreview: maskSecretPreview(ingestSecret),
     ingestEndpoint: '/api/olt/ingest',
-    lastSyncAt: config?.lastSyncAt || null,
-    lastError: config?.lastError || null,
-    isDemoPreview: Boolean(config?.isDemoPreview),
+    lastSyncAt: latestSyncAt,
+    lastError: firstError,
+    isDemoPreview: Boolean(primary?.isDemoPreview ?? config?.isDemoPreview),
+    olts: resolvedOlts.map((d) => buildOltDevicePublic(d, onus, resolvedOlts.length === 1)),
+    allowPrivateLan: options?.allowPrivateLan ?? true,
     onus,
   };
 }
 
 export function buildNetworkConnectionSummary(
   mikrotikConfig: StoredMikrotikConfig | undefined,
-  oltConfig: StoredOltConfig | undefined
+  oltConfig: StoredOltConfig | undefined,
+  olts?: StoredOltDevice[]
 ): NetworkConnectionSummary {
   const mkApiUrl = mikrotikConfig?.apiUrl || String(process.env.MIKROTIK_API_URL || '').trim();
   const mkSecret =
     mikrotikConfig?.ingestSecret || String(process.env.MIKROTIK_INGEST_SECRET || '').trim();
-  const oltApiUrl = oltConfig?.apiUrl || String(process.env.VSOL_OLT_API_URL || '').trim();
+  const resolvedOlts = resolveStoredOlts(oltConfig, olts);
+  const enabledOlts = resolvedOlts.filter((o) => o.enabled);
+  const primaryOlt = enabledOlts[0] || resolvedOlts[0];
+  const oltApiUrl =
+    primaryOlt?.ipHost || oltConfig?.apiUrl || String(process.env.VSOL_OLT_API_URL || '').trim();
   const oltSecret =
-    oltConfig?.ingestSecret || String(process.env.VSOL_OLT_INGEST_SECRET || '').trim();
+    primaryOlt?.ingestSecret ||
+    oltConfig?.ingestSecret ||
+    String(process.env.VSOL_OLT_INGEST_SECRET || '').trim();
+  const lastOltSync =
+    resolvedOlts
+      .map((d) => d.lastSyncAt)
+      .filter((t): t is string => Boolean(t))
+      .sort()
+      .reverse()[0] ||
+    oltConfig?.lastSyncAt ||
+    null;
+  const oltLastError =
+    enabledOlts.find((d) => d.lastError)?.lastError ||
+    primaryOlt?.lastError ||
+    oltConfig?.lastError ||
+    null;
+
+  const mkRealTime =
+    mikrotikConfig?.realTimePushEnabled ??
+    (mikrotikConfig?.mode === 'hybrid' || mikrotikConfig?.mode === 'push');
 
   return {
     mikrotikConfigured: Boolean(mkApiUrl || mkSecret),
     mikrotikRouterName: mikrotikConfig?.routerName || 'SpeedNet Core MikroTik',
     mikrotikMode: mikrotikConfig?.mode || 'rest',
     mikrotikAutoSync: Boolean(mikrotikConfig?.autoSyncEnabled),
+    mikrotikRealTime: mkRealTime,
+    mikrotikStreamStatus: mkRealTime && Boolean(mkSecret) ? 'listening' : 'inactive',
     mikrotikLastSyncAt: mikrotikConfig?.lastSyncAt || null,
+    mikrotikLastPingMs: mikrotikConfig?.lastPingMs ?? null,
+    mikrotikPollingSec: mikrotikConfig?.pollingIntervalSec || 10,
     mikrotikLastError: mikrotikConfig?.lastError || null,
     mikrotikDemo: Boolean(mikrotikConfig?.isDemoPreview),
-    oltConfigured: Boolean(oltApiUrl || oltSecret),
-    oltModel: oltConfig?.oltModel || 'VSOL EPON V1600D',
-    oltMode: oltConfig?.mode || 'api',
-    oltAutoSync: Boolean(oltConfig?.autoSyncEnabled),
-    oltLastSyncAt: oltConfig?.lastSyncAt || null,
-    oltLastError: oltConfig?.lastError || null,
-    oltDemo: Boolean(oltConfig?.isDemoPreview),
+    oltConfigured: Boolean(resolvedOlts.length > 0 || oltApiUrl || oltSecret),
+    oltModel:
+      resolvedOlts.length > 1
+        ? `${resolvedOlts.length} OLTs (${Array.from(new Set(resolvedOlts.map((o) => o.vendor))).join(', ')})`
+        : primaryOlt
+          ? `${primaryOlt.vendor} · ${primaryOlt.name}`
+          : oltConfig?.oltModel || 'VSOL EPON V1600D',
+    oltName: primaryOlt?.name,
+    oltVendor: primaryOlt?.vendor,
+    oltCount: resolvedOlts.length,
+    oltEnabledCount: enabledOlts.length,
+    oltMode: primaryOlt?.mode || oltConfig?.mode || 'snmp',
+    oltAutoSync: enabledOlts.length > 0 || Boolean(oltConfig?.autoSyncEnabled),
+    oltLastSyncAt: lastOltSync,
+    oltLastError,
+    oltDemo: Boolean(primaryOlt?.isDemoPreview ?? oltConfig?.isDemoPreview),
   };
 }
 
@@ -265,22 +559,20 @@ export async function pullMikrotikRestSessions(config: {
   apiUrl: string;
   username: string;
   password: string;
-}): Promise<{ ok: true; sessions: MikrotikSession[] } | { ok: false; error: string }> {
-  const validated = await validateExternalHardwareUrl(config.apiUrl);
+  allowPrivateLan?: boolean;
+}): Promise<{ ok: true; sessions: MikrotikSession[]; latencyMs: number } | { ok: false; error: string }> {
+  const startMs = Date.now();
+  const validated = await validateExternalHardwareUrl(config.apiUrl, {
+    allowPrivateLan: config.allowPrivateLan,
+  });
   if (!validated.ok) {
     return { ok: false, error: validated.error };
   }
 
-  const baseUrl = validated.url.toString().replace(/\/+$/, '');
-  const restRoot = baseUrl.endsWith('/rest/ppp/active')
-    ? baseUrl.slice(0, -'/ppp/active'.length)
-    : baseUrl.endsWith('/rest/ppp/secret')
-      ? baseUrl.slice(0, -'/ppp/secret'.length)
-      : baseUrl.endsWith('/rest')
-        ? baseUrl
-        : `${baseUrl}/rest`;
+  const restRoot = buildRestRootUrl(validated.url.toString());
   const activeEndpoint = `${restRoot}/ppp/active`;
   const secretEndpoint = `${restRoot}/ppp/secret`;
+  const ifaceEndpoint = `${restRoot}/interface?type=pppoe-in`;
 
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -291,7 +583,7 @@ export async function pullMikrotikRestSessions(config: {
   }
 
   try {
-    const [activeRes, secretRes] = await Promise.all([
+    const [activeRes, secretRes, ifaceRes] = await Promise.all([
       fetch(activeEndpoint, {
         method: 'GET',
         headers,
@@ -299,6 +591,12 @@ export async function pullMikrotikRestSessions(config: {
         signal: AbortSignal.timeout(9000),
       }),
       fetch(secretEndpoint, {
+        method: 'GET',
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(9000),
+      }).catch(() => null),
+      fetch(ifaceEndpoint, {
         method: 'GET',
         headers,
         redirect: 'error',
@@ -315,6 +613,48 @@ export async function pullMikrotikRestSessions(config: {
 
     const activePayload = (await activeRes.json()) as unknown;
     const activeSessions = parseMikrotikSessionsPayload(activePayload);
+
+    // Enrich active sessions with Upload / Download traffic counters from /rest/interface?type=pppoe-in
+    if (ifaceRes && ifaceRes.ok) {
+      try {
+        const ifaceRaw = (await ifaceRes.json()) as unknown;
+        if (Array.isArray(ifaceRaw)) {
+          const bytesByUser = new Map<string, { rx: number | null; tx: number | null }>();
+          for (const rawIf of ifaceRaw) {
+            if (!rawIf || typeof rawIf !== 'object') continue;
+            const iface = rawIf as Record<string, unknown>;
+            const rawName = String(iface.name ?? '').trim();
+            const match = /^<pppoe-(.+)>$/i.exec(rawName);
+            const uname = (match ? match[1] : rawName).trim().toLowerCase();
+            if (!uname) continue;
+            const entry = {
+              rx: parseNullableNumber(iface['rx-byte']),
+              tx: parseNullableNumber(iface['tx-byte']),
+            };
+            bytesByUser.set(uname, entry);
+            const base = stripPppoeRealm(uname);
+            if (base && base !== uname && !bytesByUser.has(base)) {
+              bytesByUser.set(base, entry);
+            }
+          }
+          for (const s of activeSessions) {
+            const key = s.username.trim().toLowerCase();
+            const c = bytesByUser.get(key) || bytesByUser.get(stripPppoeRealm(key));
+            if (!c) continue;
+            if (s.rxBytes === undefined && c.rx !== null) {
+              s.rxBytes = c.rx;
+              s.downloadBytes = c.rx;
+            }
+            if (s.txBytes === undefined && c.tx !== null) {
+              s.txBytes = c.tx;
+              s.uploadBytes = c.tx;
+            }
+          }
+        }
+      } catch {
+        // Ignore interface parse errors and preserve active sessions
+      }
+    }
 
     // Enrich with /rest/ppp/secret so we also know offline, disabled, expired-profile & last-logged-out users
     if (secretRes && secretRes.ok) {
@@ -358,6 +698,8 @@ export async function pullMikrotikRestSessions(config: {
                 existingActive.accountStatus = accountStatus;
               }
             } else {
+              const offlineSince = parseRouterOsTimestampIso(lastLoggedOut);
+              const downtime = formatDowntimeDuration(offlineSince, lastLoggedOut);
               const offlineSession: MikrotikSession = {
                 id: String(sec['.id'] ?? `mk-sec-${i + 1}-${uname}`),
                 username: uname,
@@ -367,6 +709,8 @@ export async function pullMikrotikRestSessions(config: {
                 service: String(sec.service ?? 'pppoe').trim() || 'pppoe',
                 accountStatus,
                 ...(isDisabled ? { disabled: true } : {}),
+                ...(offlineSince ? { offlineSince } : {}),
+                ...(downtime ? { downtime } : {}),
                 ...(lastLoggedOut ? { lastLog: lastLoggedOut } : {}),
                 lastSeenAt: nowIso,
               };
@@ -380,7 +724,7 @@ export async function pullMikrotikRestSessions(config: {
       }
     }
 
-    return { ok: true, sessions: activeSessions };
+    return { ok: true, sessions: activeSessions, latencyMs: Math.max(1, Date.now() - startMs) };
   } catch (err) {
     return {
       ok: false,
@@ -392,32 +736,197 @@ export async function pullMikrotikRestSessions(config: {
   }
 }
 
+export async function pullMikrotikSessionsByConfig(config: {
+  apiUrl: string;
+  username: string;
+  password: string;
+  mode: MikrotikConnectionMode;
+  apiPort?: number;
+  useSsl?: boolean;
+  allowPrivateLan?: boolean;
+}): Promise<
+  | {
+      ok: true;
+      sessions: MikrotikSession[];
+      latencyMs: number;
+      routerInfo?: MikrotikRouterInfo;
+    }
+  | { ok: false; error: string }
+> {
+  const mode = config.mode || 'rest';
+  const raw = String(config.apiUrl || '').trim();
+  const isHttpUrl = /^https?:\/\//i.test(raw);
+
+  if (mode === 'native') {
+    return pullMikrotikNativeSessions({
+      apiUrl: raw,
+      username: config.username,
+      password: config.password,
+      apiPort: config.apiPort,
+      useSsl: config.useSsl,
+      allowPrivateLan: config.allowPrivateLan,
+    });
+  }
+
+  if (mode === 'hybrid') {
+    if (!isHttpUrl) {
+      return pullMikrotikNativeSessions({
+        apiUrl: raw,
+        username: config.username,
+        password: config.password,
+        apiPort: config.apiPort,
+        useSsl: config.useSsl,
+        allowPrivateLan: config.allowPrivateLan,
+      });
+    }
+    const restRes = await pullMikrotikRestSessions({
+      apiUrl: raw,
+      username: config.username,
+      password: config.password,
+      allowPrivateLan: config.allowPrivateLan,
+    });
+    if (restRes.ok) return restRes;
+    return pullMikrotikNativeSessions({
+      apiUrl: raw,
+      username: config.username,
+      password: config.password,
+      apiPort: config.apiPort,
+      useSsl: config.useSsl,
+      allowPrivateLan: config.allowPrivateLan,
+    });
+  }
+
+  return pullMikrotikRestSessions({
+    apiUrl: raw,
+    username: config.username,
+    password: config.password,
+    allowPrivateLan: config.allowPrivateLan,
+  });
+}
+
+/**
+ * Reconciles new MikroTik sessions against previous session snapshots so:
+ * - Online sessions calculate instantaneous upload/download rates (bps) and preserve MAC caller-id.
+ * - Offline sessions preserve last-known Caller-ID MAC, set/retain `offlineSince`, and compute `downtime`.
+ * - Previously known users omitted when only active sessions are queried transition cleanly to Offline.
+ */
+export function reconcileMikrotikSessionHistory(
+  prevSessions: MikrotikSession[],
+  nextSessions: MikrotikSession[],
+  nowIso = new Date().toISOString()
+): MikrotikSession[] {
+  const nowMs = Date.parse(nowIso) || Date.now();
+  const prevByUser = new Map<string, MikrotikSession>();
+  for (const s of prevSessions) {
+    const key = s.username.trim().toLowerCase();
+    if (key) prevByUser.set(key, s);
+  }
+
+  const seenKeys = new Set<string>();
+  const merged = nextSessions.map((s) => {
+    const key = s.username.trim().toLowerCase();
+    if (key) seenKeys.add(key);
+    const prev = key ? prevByUser.get(key) : undefined;
+    const callerId = s.callerId || prev?.callerId;
+
+    if (s.online) {
+      let uploadRateBps = s.uploadRateBps;
+      let downloadRateBps = s.downloadRateBps;
+
+      if (prev && prev.online && prev.lastSeenAt) {
+        const prevMs = Date.parse(prev.lastSeenAt);
+        const dtSec = (nowMs - prevMs) / 1000;
+        if (Number.isFinite(dtSec) && dtSec >= 1 && dtSec <= 120) {
+          const prevUl = prev.uploadBytes ?? prev.txBytes ?? null;
+          const prevDl = prev.downloadBytes ?? prev.rxBytes ?? null;
+          const curUl = s.uploadBytes ?? s.txBytes ?? null;
+          const curDl = s.downloadBytes ?? s.rxBytes ?? null;
+          if (prevUl !== null && curUl !== null && curUl >= prevUl) {
+            uploadRateBps = Math.round(((curUl - prevUl) * 8) / dtSec);
+          }
+          if (prevDl !== null && curDl !== null && curDl >= prevDl) {
+            downloadRateBps = Math.round(((curDl - prevDl) * 8) / dtSec);
+          }
+        }
+      }
+
+      return {
+        ...s,
+        ...(callerId ? { callerId } : {}),
+        offlineSince: undefined,
+        downtime: undefined,
+        ...(uploadRateBps !== undefined ? { uploadRateBps } : {}),
+        ...(downloadRateBps !== undefined ? { downloadRateBps } : {}),
+        lastSeenAt: s.lastSeenAt || nowIso,
+      };
+    }
+
+    const offlineSince =
+      prev && prev.online
+        ? nowIso
+        : s.offlineSince ||
+          prev?.offlineSince ||
+          parseRouterOsTimestampIso(s.lastLog || prev?.lastLog, nowMs) ||
+          nowIso;
+    const downtime =
+      formatDowntimeDuration(offlineSince, s.lastLog || prev?.lastLog, nowMs) || s.downtime || '0s';
+
+    const uploadBytes = s.uploadBytes ?? prev?.uploadBytes;
+    const downloadBytes = s.downloadBytes ?? prev?.downloadBytes;
+    const rxBytes = s.rxBytes ?? prev?.rxBytes;
+    const txBytes = s.txBytes ?? prev?.txBytes;
+
+    return {
+      ...s,
+      ...(callerId ? { callerId } : {}),
+      ...(uploadBytes !== undefined ? { uploadBytes } : {}),
+      ...(downloadBytes !== undefined ? { downloadBytes } : {}),
+      ...(rxBytes !== undefined ? { rxBytes } : {}),
+      ...(txBytes !== undefined ? { txBytes } : {}),
+      offlineSince,
+      downtime,
+      uploadRateBps: undefined,
+      downloadRateBps: undefined,
+      lastLog: s.lastLog || prev?.lastLog || `Offline (${downtime})`,
+      lastSeenAt: s.lastSeenAt || nowIso,
+    };
+  });
+
+  // Carry over previously known users dropped from active-only pulls as Offline with MAC + Downtime
+  for (const prev of prevSessions) {
+    const key = prev.username.trim().toLowerCase();
+    if (!key || seenKeys.has(key)) continue;
+    const offlineSince = prev.online ? nowIso : prev.offlineSince || nowIso;
+    const downtime = formatDowntimeDuration(offlineSince, prev.lastLog, nowMs) || '0s';
+    merged.push({
+      ...prev,
+      online: false,
+      ipAddress: undefined,
+      uptime: undefined,
+      offlineSince,
+      downtime,
+      uploadRateBps: undefined,
+      downloadRateBps: undefined,
+      lastLog: prev.online ? `Disconnected · ${new Date(nowMs).toLocaleTimeString()}` : prev.lastLog || `Offline (${downtime})`,
+      lastSeenAt: nowIso,
+    });
+  }
+
+  return merged;
+}
+
 export function syncCustomerStatusesFromMikrotik(
   customers: Customer[],
   sessions: MikrotikSession[],
   today: string
 ): boolean {
   if (sessions.length === 0 || customers.length === 0) return false;
-  const byUser = new Map<string, MikrotikSession>();
-  const byMac = new Map<string, MikrotikSession>();
-  for (const s of sessions) {
-    if (s.username.trim()) byUser.set(s.username.trim().toLowerCase(), s);
-    if (s.callerId) byMac.set(normalizeMacAddress(s.callerId), s);
-  }
 
   let changed = false;
   const nowIso = new Date().toISOString();
 
   for (const c of customers) {
-    const pppoeKey = c.pppoeUsername?.trim().toLowerCase() || '';
-    const custKey = c.custId.trim().toLowerCase();
-    const macKey = c.onuMac ? normalizeMacAddress(c.onuMac) : '';
-
-    const matched =
-      (pppoeKey ? byUser.get(pppoeKey) : undefined) ||
-      (custKey ? byUser.get(custKey) : undefined) ||
-      (macKey ? byMac.get(macKey) : undefined);
-
+    const matched = findMatchingSessionForCustomer(c, sessions);
     if (!matched) continue;
 
     if (!c.pppoeUsername && matched.username) {
@@ -426,10 +935,19 @@ export function syncCustomerStatusesFromMikrotik(
       changed = true;
     }
 
-    if (!matched.online && matched.lastLog && c.lastLogout !== matched.lastLog) {
-      c.lastLogout = matched.lastLog;
+    if (!c.onuMac && matched.callerId) {
+      c.onuMac = normalizeMacAddress(matched.callerId);
       c.updatedAt = nowIso;
       changed = true;
+    }
+
+    if (!matched.online) {
+      const logoutText = matched.lastLog || (matched.downtime ? `Down ${matched.downtime}` : undefined);
+      if (logoutText && c.lastLogout !== logoutText) {
+        c.lastLogout = logoutText;
+        c.updatedAt = nowIso;
+        changed = true;
+      }
     }
 
     if (matched.disabled || matched.accountStatus === 'Expired') {
@@ -464,8 +982,11 @@ export async function pullVsolOltOnus(config: {
   opticalEndpointPath: string;
   username: string;
   password: string;
+  allowPrivateLan?: boolean;
 }): Promise<{ ok: true; onus: VsolOnuRecord[] } | { ok: false; error: string }> {
-  const validated = await validateExternalHardwareUrl(config.apiUrl);
+  const validated = await validateExternalHardwareUrl(config.apiUrl, {
+    allowPrivateLan: config.allowPrivateLan,
+  });
   if (!validated.ok) {
     return { ok: false, error: validated.error };
   }
@@ -478,7 +999,9 @@ export async function pullVsolOltOnus(config: {
       : `${baseOrigin}/${cleanPath}`
     : baseOrigin;
 
-  const targetValidated = await validateExternalHardwareUrl(targetUrl);
+  const targetValidated = await validateExternalHardwareUrl(targetUrl, {
+    allowPrivateLan: config.allowPrivateLan,
+  });
   if (!targetValidated.ok) {
     return { ok: false, error: targetValidated.error };
   }
@@ -869,16 +1392,26 @@ export function buildDemoVsolOnus(customers: Customer[]): VsolOnuRecord[] {
  */
 export function mergeIncomingVsolOnus(
   existingOnus: VsolOnuRecord[] | undefined,
-  incomingOnus: VsolOnuRecord[]
+  incomingOnus: VsolOnuRecord[],
+  targetOltId?: string
 ): VsolOnuRecord[] {
   const prevList = Array.isArray(existingOnus) ? existingOnus : [];
-  if (prevList.length === 0) return incomingOnus;
+  const otherOltOnus = targetOltId
+    ? prevList.filter((o) => o.oltId && o.oltId !== targetOltId)
+    : [];
+  const relevantPrev = targetOltId
+    ? prevList.filter((o) => !o.oltId || o.oltId === targetOltId)
+    : prevList;
+
+  if (relevantPrev.length === 0) {
+    return [...otherOltOnus, ...incomingOnus];
+  }
 
   const prevByMac = new Map<string, VsolOnuRecord>();
   const prevByPortOnu = new Map<string, VsolOnuRecord>();
   const prevById = new Map<string, VsolOnuRecord>();
 
-  for (const prev of prevList) {
+  for (const prev of relevantPrev) {
     prevById.set(prev.id, prev);
     const mac = normalizeMacAddress(prev.macOrSn);
     if (mac && !mac.startsWith('ONU-')) {
@@ -888,7 +1421,7 @@ export function mergeIncomingVsolOnus(
     prevByPortOnu.set(portKey, prev);
   }
 
-  return incomingOnus.map((inc) => {
+  const mergedCurrent = incomingOnus.map((inc) => {
     const mac = normalizeMacAddress(inc.macOrSn);
     const portKey = `${inc.ponPort.trim().toLowerCase()}::${inc.onuId.trim().toLowerCase()}`;
     const prev =
@@ -899,8 +1432,11 @@ export function mergeIncomingVsolOnus(
 
     return {
       ...inc,
-      // Keep stable ID if matched so linked edits/bookmarks stay consistent
       id: prev.id || inc.id,
+      oltId: inc.oltId || prev.oltId,
+      oltName: inc.oltName || prev.oltName,
+      vendor: inc.vendor || prev.vendor,
+      clientOwner: inc.clientOwner || prev.clientOwner,
       onuName: inc.onuName || prev.onuName,
       description: inc.description || prev.description,
       custId: inc.custId || prev.custId,
@@ -920,4 +1456,243 @@ export function mergeIncomingVsolOnus(
           : prev.distanceMeters,
     };
   });
+
+  return [...otherOltOnus, ...mergedCurrent];
+}
+
+export function buildOltHttpBaseUrl(device: StoredOltDevice): string {
+  const host = sanitizeOltHostInput(device.ipHost);
+  if (!host) return '';
+  const port = Number(device.httpPort) || 80;
+  const scheme = port === 443 ? 'https' : 'http';
+  const portSuffix = (scheme === 'http' && port !== 80) || (scheme === 'https' && port !== 443)
+    ? `:${port}`
+    : '';
+  return `${scheme}://${host}${portSuffix}`;
+}
+
+export async function pollStoredOltDevice(
+  device: StoredOltDevice,
+  options?: { allowPrivateLan?: boolean }
+): Promise<
+  | { ok: true; onus: VsolOnuRecord[]; sysName?: string; sysDescr?: string }
+  | { ok: false; error: string }
+> {
+  const stampOnus = (rows: VsolOnuRecord[]): VsolOnuRecord[] =>
+    rows.map((r) => ({
+      ...r,
+      oltId: device.id,
+      oltName: device.name,
+      vendor: device.vendor,
+      ...(device.clientOwner ? { clientOwner: device.clientOwner } : {}),
+    }));
+
+  if (device.mode === 'push') {
+    return {
+      ok: false,
+      error: `${device.name} Push মোডে আছে — Collector Push বা JSON/HTML Import ব্যবহার করুন।`,
+    };
+  }
+
+  if (device.mode === 'api') {
+    const baseUrl = buildOltHttpBaseUrl(device);
+    if (!baseUrl) {
+      return { ok: false, error: `${device.name}-এর IP/Host সেট করা নেই।` };
+    }
+    const res = await pullVsolOltOnus({
+      apiUrl: baseUrl,
+      opticalEndpointPath: device.opticalEndpointPath || '/api/olt/onus',
+      username: device.webTelnetUser || '',
+      password: device.webPassword || '',
+      allowPrivateLan: options?.allowPrivateLan,
+    });
+    if (!res.ok) return res;
+    return { ok: true, onus: stampOnus(res.onus) };
+  }
+
+  // Primary SNMP mode (v2c / v1 / vendor OID profile)
+  const snmpRes = await pollOltViaSnmp(
+    {
+      id: device.id,
+      name: device.name,
+      clientOwner: device.clientOwner,
+      ipHost: device.ipHost,
+      vendor: device.vendor,
+      snmpCommunity: device.snmpCommunity || 'public',
+      snmpPort: Number(device.snmpPort) || 161,
+      snmpProfile: device.snmpProfile || 'v2c',
+    },
+    options
+  );
+  if (snmpRes.ok) {
+    return {
+      ok: true,
+      sysName: snmpRes.sysName,
+      sysDescr: snmpRes.sysDescr,
+      onus: stampOnus(snmpRes.onus),
+    };
+  }
+
+  // Optional HTTP fallback if opticalEndpointPath was explicitly customized alongside SNMP
+  if (device.opticalEndpointPath && device.opticalEndpointPath !== '/api/olt/onus' && device.ipHost) {
+    const baseUrl = buildOltHttpBaseUrl(device);
+    if (baseUrl) {
+      const httpRes = await pullVsolOltOnus({
+        apiUrl: baseUrl,
+        opticalEndpointPath: device.opticalEndpointPath,
+        username: device.webTelnetUser || '',
+        password: device.webPassword || '',
+        allowPrivateLan: options?.allowPrivateLan,
+      });
+      if (httpRes.ok) {
+        return { ok: true, onus: stampOnus(httpRes.onus) };
+      }
+    }
+  }
+
+  return snmpRes;
+}
+
+/**
+ * Matches OLT ONU MAC addresses (and learned FDB client MACs) against MikroTik PPPoE
+ * caller-id values, binding live optical data directly to each PPPoE ID and Customer.
+ */
+export function correlateOltOnusWithMikrotikAndCustomers(params: {
+  onus: VsolOnuRecord[];
+  mikrotikSessions: MikrotikSession[];
+  customers: Customer[];
+}): {
+  onus: VsolOnuRecord[];
+  matchedPppoeCount: number;
+  customersChanged: boolean;
+} {
+  const { onus, mikrotikSessions, customers } = params;
+  if (onus.length === 0) {
+    return { onus, matchedPppoeCount: 0, customersChanged: false };
+  }
+
+  const sessionByMac = new Map<string, MikrotikSession>();
+  const sessionByUser = new Map<string, MikrotikSession>();
+  for (const s of mikrotikSessions) {
+    if (s.username?.trim()) {
+      sessionByUser.set(s.username.trim().toLowerCase(), s);
+    }
+    if (s.callerId) {
+      sessionByMac.set(normalizeMacAddress(s.callerId), s);
+    }
+  }
+
+  const customerByPppoe = new Map<string, Customer>();
+  const customerByCustId = new Map<string, Customer>();
+  const customerByMac = new Map<string, Customer>();
+  for (const c of customers) {
+    if (c.pppoeUsername?.trim()) {
+      customerByPppoe.set(c.pppoeUsername.trim().toLowerCase(), c);
+    }
+    if (c.custId?.trim()) {
+      customerByCustId.set(c.custId.trim().toLowerCase(), c);
+    }
+    if (c.onuMac?.trim()) {
+      customerByMac.set(normalizeMacAddress(c.onuMac), c);
+    }
+  }
+
+  let matchedPppoeCount = 0;
+  let customersChanged = false;
+  const nowIso = new Date().toISOString();
+
+  const updatedOnus = onus.map((onu) => {
+    const macs = getOnuAllMacs(onu);
+    let matchedMac = '';
+    let matchedSession: MikrotikSession | undefined;
+
+    // 1. Primary correlation: OLT ONU MAC -> MikroTik caller-id -> PPPoE ID
+    for (const m of macs) {
+      const s = sessionByMac.get(m);
+      if (s) {
+        matchedSession = s;
+        matchedMac = m;
+        break;
+      }
+    }
+
+    // 2. Existing PPPoE / Customer fallback correlation (using smart PPPoE <-> Cust ID matching)
+    let matchedCustomer: Customer | undefined;
+    if (matchedSession) {
+      matchedCustomer =
+        findMatchingCustomerForSession(matchedSession, customers) ||
+        (matchedMac ? customerByMac.get(matchedMac) : undefined);
+    } else {
+      const onuPppoeKey = onu.pppoeUsername?.trim().toLowerCase() || '';
+      const onuCustKey = onu.custId?.trim().toLowerCase() || '';
+      for (const m of macs) {
+        const c = customerByMac.get(m);
+        if (c) {
+          matchedCustomer = c;
+          matchedMac = m;
+          break;
+        }
+      }
+      if (!matchedCustomer && onuPppoeKey) {
+        matchedCustomer =
+          customerByPppoe.get(onuPppoeKey) ||
+          customerByCustId.get(onuPppoeKey) ||
+          findMatchingCustomerForSession(
+            { id: onu.id, username: onu.pppoeUsername || '', online: onu.status === 'Online' },
+            customers
+          );
+      }
+      if (!matchedCustomer && onuCustKey) {
+        matchedCustomer = customerByCustId.get(onuCustKey);
+      }
+      if (matchedCustomer) {
+        matchedSession = findMatchingSessionForCustomer(matchedCustomer, mikrotikSessions);
+      } else if (onuPppoeKey || onuCustKey) {
+        const lookupKey = onuPppoeKey || onuCustKey;
+        matchedSession =
+          sessionByUser.get(lookupKey) ||
+          mikrotikSessions.find(
+            (s) => stripPppoeRealm(s.username) === stripPppoeRealm(lookupKey)
+          );
+      }
+    }
+
+    const effectivePppoe =
+      matchedSession?.username || matchedCustomer?.pppoeUsername || onu.pppoeUsername;
+    const effectiveCustId = matchedCustomer?.custId || onu.custId;
+    if (effectivePppoe) {
+      matchedPppoeCount += 1;
+    }
+
+    // Auto-update customer ONU MAC & PPPoE ID when matched live via MikroTik / OLT
+    if (matchedCustomer) {
+      const realOnuMac =
+        onu.macOrSn && !/^onu-/i.test(onu.macOrSn) ? normalizeMacAddress(onu.macOrSn) : matchedMac;
+      if (realOnuMac && matchedCustomer.onuMac !== realOnuMac) {
+        matchedCustomer.onuMac = realOnuMac;
+        matchedCustomer.updatedAt = nowIso;
+        customersChanged = true;
+      }
+      if (!matchedCustomer.pppoeUsername && matchedSession?.username) {
+        matchedCustomer.pppoeUsername = matchedSession.username;
+        matchedCustomer.updatedAt = nowIso;
+        customersChanged = true;
+      }
+    }
+
+    if (
+      effectivePppoe === onu.pppoeUsername &&
+      effectiveCustId === onu.custId
+    ) {
+      return onu;
+    }
+
+    return {
+      ...onu,
+      ...(effectivePppoe ? { pppoeUsername: effectivePppoe } : {}),
+      ...(effectiveCustId ? { custId: effectiveCustId } : {}),
+    };
+  });
+
+  return { onus: updatedOnus, matchedPppoeCount, customersChanged };
 }

@@ -1,0 +1,158 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildOnusFromSnmpWalk,
+  decodeOpticalDbmValue,
+  decodeSnmpMacValue,
+  normalizeOltVendor,
+  sanitizeOltHostInput,
+  validateOltHostTarget,
+} from './oltSnmp';
+
+test('normalizeOltVendor normalizes C-Data, HSGQ, VSOL, and BDCOM', () => {
+  assert.equal(normalizeOltVendor('c-data'), 'C-Data');
+  assert.equal(normalizeOltVendor('CDATA'), 'C-Data');
+  assert.equal(normalizeOltVendor('hsgq'), 'HSGQ');
+  assert.equal(normalizeOltVendor('bdcom'), 'BDCOM');
+  assert.equal(normalizeOltVendor('vsol'), 'VSOL');
+});
+
+test('validateOltHostTarget allows LAN IPs locally while blocking metadata and cloud-side LAN', async () => {
+  assert.equal(sanitizeOltHostInput('http://192.168.10.2:8080/login'), '192.168.10.2');
+  assert.equal((await validateOltHostTarget('192.168.10.2', { allowPrivateLan: true })).ok, true);
+  assert.equal((await validateOltHostTarget('10.10.0.5', { allowPrivateLan: true })).ok, true);
+  assert.equal((await validateOltHostTarget('192.168.10.2', { allowPrivateLan: false })).ok, false);
+  assert.equal((await validateOltHostTarget('169.254.169.254', { allowPrivateLan: true })).ok, false);
+  assert.equal(
+    (await validateOltHostTarget('metadata.google.internal', { allowPrivateLan: true })).ok,
+    false
+  );
+});
+
+test('decodeSnmpMacValue and decodeOpticalDbmValue handle vendor formats and sentinels', () => {
+  assert.equal(
+    decodeSnmpMacValue(Buffer.from([0xa4, 0x2b, 0xb0, 0x15, 0x01, 0x09])),
+    'A4:2B:B0:15:01:09'
+  );
+  assert.equal(decodeSnmpMacValue(Buffer.from([0, 0, 0, 0, 0, 0])), null);
+  assert.equal(decodeSnmpMacValue('e067.b311.2233'), 'E0:67:B3:11:22:33');
+  assert.equal(decodeOpticalDbmValue(-219), -21.9);
+  assert.equal(decodeOpticalDbmValue(-2150), -21.5);
+  assert.equal(decodeOpticalDbmValue(-19450), -19.45);
+  assert.equal(decodeOpticalDbmValue(-65535), null);
+  assert.equal(decodeOpticalDbmValue(-32768), null);
+});
+
+test('buildOnusFromSnmpWalk parses BDCOM/CTC OIDs and attaches BRIDGE-MIB clientMacs', () => {
+  const onus = buildOnusFromSnmpWalk({
+    target: {
+      id: 'olt-bdcom-1',
+      name: 'BDCOM Core',
+      clientOwner: 'SpeedNet Rupsha',
+      ipHost: '192.168.10.5',
+      vendor: 'BDCOM',
+      snmpCommunity: 'public',
+      snmpPort: 161,
+      snmpProfile: 'BDCOM EPON',
+    },
+    entries: [
+      { oid: '1.3.6.1.2.1.2.2.1.2.113', value: Buffer.from('EPON0/1:3') },
+      { oid: '1.3.6.1.2.1.17.1.4.1.2.50', value: 113 },
+      { oid: '1.3.6.1.2.1.17.4.3.1.2.224.103.179.17.34.51', value: 50 },
+      {
+        oid: '1.3.6.1.4.1.3320.101.10.1.1.3.113',
+        value: Buffer.from([0xa4, 0x2b, 0xb0, 0x01, 0x02, 0x03]),
+      },
+      { oid: '1.3.6.1.4.1.3320.101.10.5.1.5.113', value: -204 },
+      { oid: '1.3.6.1.4.1.3320.101.108.1.3.113', value: -225 },
+      { oid: '1.3.6.1.4.1.3320.101.11.1.1.7.113', value: 640 },
+      { oid: '1.3.6.1.4.1.3320.101.10.1.1.26.113', value: 1 },
+    ],
+  });
+
+  assert.equal(onus.length, 1);
+  assert.equal(onus[0].oltId, 'olt-bdcom-1');
+  assert.equal(onus[0].vendor, 'BDCOM');
+  assert.equal(onus[0].ponPort, 'EPON0/1');
+  assert.equal(onus[0].onuId, '3');
+  assert.equal(onus[0].macOrSn, 'A4:2B:B0:01:02:03');
+  assert.deepEqual(onus[0].clientMacs, ['E0:67:B3:11:22:33']);
+  assert.equal(onus[0].onuRxDbm, -20.4);
+  assert.equal(onus[0].oltRxDbm, -22.5);
+  assert.equal(onus[0].distanceMeters, 640);
+  assert.equal(onus[0].status, 'Online');
+});
+
+test('buildOnusFromSnmpWalk parses C-Data, VSOL GPON, and HSGQ SNMP tables', () => {
+  const cdata = buildOnusFromSnmpWalk({
+    target: {
+      id: 'olt-cdata-1',
+      name: 'C-Data Node',
+      ipHost: '10.10.10.2',
+      vendor: 'C-Data',
+      snmpCommunity: 'public',
+      snmpPort: 161,
+      snmpProfile: 'C-Data EPON',
+    },
+    entries: [
+      {
+        oid: '1.3.6.1.4.1.34592.1.3.4.1.1.7.0.2.5',
+        value: Buffer.from([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]),
+      },
+      { oid: '1.3.6.1.4.1.34592.1.3.4.1.1.10.0.2.5', value: 1 },
+      { oid: '1.3.6.1.4.1.34592.1.3.4.1.1.12.0.2.5', value: 920 },
+      { oid: '1.3.6.1.4.1.34592.1.3.4.1.1.35.0.2.5', value: -2310 },
+    ],
+  });
+  assert.equal(cdata.length, 1);
+  assert.equal(cdata[0].ponPort, 'EPON0/2');
+  assert.equal(cdata[0].onuId, '5');
+  assert.equal(cdata[0].macOrSn, '11:22:33:44:55:66');
+  assert.equal(cdata[0].onuRxDbm, -23.1);
+  assert.equal(cdata[0].distanceMeters, 920);
+
+  const vsolGpon = buildOnusFromSnmpWalk({
+    target: {
+      id: 'olt-vsol-1',
+      name: 'VSOL GPON',
+      ipHost: '10.10.10.3',
+      vendor: 'VSOL',
+      snmpCommunity: 'public',
+      snmpPort: 161,
+      snmpProfile: 'VSOL GPON',
+    },
+    entries: [
+      { oid: '1.3.6.1.4.1.6296.101.23.3.1.1.2.1.4', value: 1 },
+      { oid: '1.3.6.1.4.1.6296.101.23.3.1.1.4.1.4', value: Buffer.from('VSOL12345678') },
+      { oid: '1.3.6.1.4.1.6296.101.23.3.1.1.10.1.4', value: 1350 },
+      { oid: '1.3.6.1.4.1.6296.101.23.3.1.1.16.1.4', value: -245 },
+    ],
+  });
+  assert.equal(vsolGpon.length, 1);
+  assert.equal(vsolGpon[0].ponPort, 'GPON0/1');
+  assert.equal(vsolGpon[0].macOrSn, 'VSOL12345678');
+  assert.equal(vsolGpon[0].onuRxDbm, -24.5);
+  assert.equal(vsolGpon[0].distanceMeters, 1350);
+
+  const hsgq = buildOnusFromSnmpWalk({
+    target: {
+      id: 'olt-hsgq-1',
+      name: 'HSGQ OLT',
+      ipHost: '10.10.10.4',
+      vendor: 'HSGQ',
+      snmpCommunity: 'public',
+      snmpPort: 161,
+      snmpProfile: 'HSGQ EPON',
+    },
+    entries: [
+      { oid: '1.3.6.1.4.1.50224.3.3.2.1.3.1.7', value: 'aa:bb:cc:dd:ee:ff' },
+      { oid: '1.3.6.1.4.1.50224.3.3.2.1.5.1.7', value: -189 },
+      { oid: '1.3.6.1.4.1.50224.3.3.2.1.6.1.7', value: 1 },
+      { oid: '1.3.6.1.4.1.50224.3.3.2.1.27.1.7', value: 510 },
+    ],
+  });
+  assert.equal(hsgq.length, 1);
+  assert.equal(hsgq[0].macOrSn, 'AA:BB:CC:DD:EE:FF');
+  assert.equal(hsgq[0].onuRxDbm, -18.9);
+  assert.equal(hsgq[0].distanceMeters, 510);
+});

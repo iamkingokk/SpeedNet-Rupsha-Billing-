@@ -43,9 +43,11 @@ import {
 import {
   buildOltDashboardSummary,
   findMatchingCustomerForSession,
+  formatBpsRate,
   formatBytesCompact,
   formatDbm,
   formatDistanceMeters,
+  formatDowntimeDuration,
   getCustomerLiveAccountStatus,
   type LiveBillingStatus,
   type OltLedgerRow,
@@ -400,6 +402,7 @@ export function OltDashboardView({
         return {
           session,
           matchedCustomer,
+          linkedLedger,
           liveStatus,
           uploadBytes,
           downloadBytes,
@@ -571,7 +574,13 @@ export function OltDashboardView({
                   }
                 >
                   {networkSummary?.oltConfigured
-                    ? `${networkSummary.oltModel} (${networkSummary.oltMode === 'push' ? 'Push' : 'API'})`
+                    ? `${networkSummary.oltModel} (${
+                        networkSummary.oltMode === 'push'
+                          ? 'Push'
+                          : networkSummary.oltMode === 'snmp'
+                            ? 'SNMP'
+                            : 'API'
+                      })`
                     : 'Not Connected'}
                 </strong>
                 {networkSummary?.oltLastSyncAt && (
@@ -592,7 +601,15 @@ export function OltDashboardView({
                   }
                 >
                   {networkSummary?.mikrotikConfigured
-                    ? `${networkSummary.mikrotikRouterName} (${networkSummary.mikrotikMode === 'push' ? 'Push' : 'REST'})`
+                    ? `${networkSummary.mikrotikRouterName} (${
+                        networkSummary.mikrotikMode === 'hybrid'
+                          ? 'Hybrid'
+                          : networkSummary.mikrotikMode === 'native'
+                            ? 'Native'
+                            : networkSummary.mikrotikMode === 'push'
+                              ? 'Push'
+                              : 'REST'
+                      })`
                     : 'Not Connected'}
                 </strong>
                 {networkSummary?.mikrotikLastSyncAt && (
@@ -1455,7 +1472,7 @@ export function OltDashboardView({
                   <Activity className="h-8 w-8 text-slate-400 mx-auto" />
                   <p className="text-sm font-semibold text-slate-600 dark:text-slate-400">
                     {ledgerRows.length === 0
-                      ? 'No OLT ONU data synced yet. Connect VSOL OLT API or click Sample Preview above.'
+                      ? 'No OLT ONU data synced yet. Connect OLT API or click Sample Preview above.'
                       : 'No ONUs match your current filters.'}
                   </p>
                 </div>
@@ -1533,9 +1550,19 @@ export function OltDashboardView({
                         </p>
                       </div>
                       <div>
-                        <p className="text-[10px] text-slate-500 dark:text-slate-400">Up Time</p>
-                        <p className="font-mono-num font-bold text-slate-800 dark:text-slate-200">
-                          {row.uptime || '—'}
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                          {row.pppoeOnline === false && row.downtime ? 'Downtime' : 'Up Time'}
+                        </p>
+                        <p
+                          className={`font-mono-num font-bold ${
+                            row.pppoeOnline === false && row.downtime
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-slate-800 dark:text-slate-200'
+                          }`}
+                        >
+                          {row.pppoeOnline === false && row.downtime
+                            ? `Down ${row.downtime}`
+                            : row.uptime || '—'}
                         </p>
                       </div>
                     </div>
@@ -1578,7 +1605,7 @@ export function OltDashboardView({
                     <tr>
                       <td colSpan={7} className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
                         {ledgerRows.length === 0
-                          ? 'No OLT ONU data synced yet. Connect VSOL OLT API or click Sample Preview above.'
+                          ? 'No OLT ONU data synced yet. Connect OLT API or click Sample Preview above.'
                           : 'No ONUs match your current filters.'}
                       </td>
                     </tr>
@@ -1622,6 +1649,14 @@ export function OltDashboardView({
                                 {row.pppoeUsername || row.onu.macOrSn}
                               </span>
                             </p>
+                            {row.matchedSession?.callerId && (
+                              <p
+                                title="MikroTik Caller-ID MAC matched to OLT ONU"
+                                className="font-mono-num text-[10px] text-slate-500 dark:text-slate-400 truncate max-w-[180px]"
+                              >
+                                MAC: {row.matchedSession.callerId}
+                              </p>
+                            )}
                           </td>
 
                           {/* 2. PON, TJ & Area */}
@@ -1636,8 +1671,8 @@ export function OltDashboardView({
                                 </span>
                               )}
                             </div>
-                            <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-[150px]">
-                              {row.portalPonName || 'OLT'}
+                            <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-[165px]">
+                              {row.portalPonName || row.onu.oltName || 'OLT'}
                               {row.portalAreaName ? ` · ${row.portalAreaName}` : ''}
                             </p>
                           </td>
@@ -1669,7 +1704,11 @@ export function OltDashboardView({
                               {shortPowerLabel}
                             </span>
                             <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] font-mono-num text-slate-600 dark:text-slate-300">
-                              <span>{row.uptime || '—'}</span>
+                              <span>
+                                {row.pppoeOnline === false && row.downtime
+                                  ? `Down ${row.downtime}`
+                                  : row.uptime || '—'}
+                              </span>
                               {row.pppoeOnline !== null && (
                                 <span
                                   className={
@@ -1709,13 +1748,15 @@ export function OltDashboardView({
                             </p>
                           </td>
 
-                          {/* 6. Upload & Download (NO Rx/Tx label) */}
+                          {/* 6. Upload & Download (Bytes + live bps when streaming) */}
                           <td className="py-2.5 px-2.5 text-right font-mono-num text-[10.5px] whitespace-nowrap">
                             <p className="font-bold text-sky-700 dark:text-sky-300">
-                              ↑ Upload: {formatBytesCompact(row.uploadBytes)}
+                              ↑ {formatBytesCompact(row.uploadBytes)}
+                              {formatBpsRate(row.uploadRateBps) ? ` · ${formatBpsRate(row.uploadRateBps)}` : ''}
                             </p>
                             <p className="font-bold text-indigo-700 dark:text-indigo-300 mt-0.5">
-                              ↓ Download: {formatBytesCompact(row.downloadBytes)}
+                              ↓ {formatBytesCompact(row.downloadBytes)}
+                              {formatBpsRate(row.downloadRateBps) ? ` · ${formatBpsRate(row.downloadRateBps)}` : ''}
                             </p>
                           </td>
 
@@ -1761,7 +1802,8 @@ export function OltDashboardView({
                   <th className="py-3.5 px-4">User Status</th>
                   <th className="py-3.5 px-4">Connection</th>
                   <th className="py-3.5 px-4">IP · MAC</th>
-                  <th className="py-3.5 px-4">Up Time</th>
+                  <th className="py-3.5 px-4">OLT · Rx dBm</th>
+                  <th className="py-3.5 px-4">Up / Downtime</th>
                   <th className="py-3.5 px-4">Last Log</th>
                   <th className="py-3.5 px-4 text-right">Upload / Download</th>
                 </tr>
@@ -1769,7 +1811,7 @@ export function OltDashboardView({
               <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/80 text-xs">
                 {enrichedPppoeSessions.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
+                    <td colSpan={9} className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
                       {mikrotikSessions.length === 0
                         ? 'No MikroTik PPPoE sessions synced yet. Connect MikroTik API or load Sample Preview.'
                         : 'No PPPoE sessions match your current filters.'}
@@ -1777,7 +1819,7 @@ export function OltDashboardView({
                   </tr>
                 ) : (
                   enrichedPppoeSessions.map(
-                    ({ session, matchedCustomer, liveStatus, uploadBytes, downloadBytes, lastLog }) => (
+                    ({ session, matchedCustomer, linkedLedger, liveStatus, uploadBytes, downloadBytes, lastLog }) => (
                       <tr
                         key={session.id}
                         className="hover:bg-slate-900/[0.02] dark:hover:bg-white/[0.02]"
@@ -1802,7 +1844,7 @@ export function OltDashboardView({
                             </>
                           ) : (
                             <p className="text-[11px] text-slate-400">
-                              {session.profile || session.service || 'Not linked'}
+                              {session.profile || session.service || 'Not linked to billing'}
                             </p>
                           )}
                         </td>
@@ -1829,11 +1871,40 @@ export function OltDashboardView({
                         <td className="py-3 px-4 font-mono-num text-slate-700 dark:text-slate-300 whitespace-nowrap">
                           <p>{session.ipAddress || '—'}</p>
                           <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                            {session.callerId || '—'}
+                            {session.callerId || linkedLedger?.onu.macOrSn || '—'}
                           </p>
                         </td>
+                        <td className="py-3 px-4 font-mono-num whitespace-nowrap">
+                          {linkedLedger ? (
+                            <div>
+                              <p className="text-[11px] font-bold text-slate-800 dark:text-slate-200">
+                                {linkedLedger.onu.ponPort} #{linkedLedger.onu.onuId}
+                              </p>
+                              <p className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                                {formatDbm(linkedLedger.onu.onuRxDbm)}
+                                {linkedLedger.totalOltToUserMeters !== null
+                                  ? ` · ${formatCompactMeters(linkedLedger.totalOltToUserMeters)}`
+                                  : ''}
+                              </p>
+                            </div>
+                          ) : (
+                            <span className="text-[11px] text-slate-400">—</span>
+                          )}
+                        </td>
                         <td className="py-3 px-4 font-mono-num text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                          {session.uptime || '—'}
+                          {session.online ? (
+                            <span className="text-emerald-700 dark:text-emerald-300 font-semibold">
+                              {session.uptime || '—'}
+                            </span>
+                          ) : (
+                            <span className="text-rose-600 dark:text-rose-400 font-semibold">
+                              {session.downtime
+                                ? `Down ${session.downtime}`
+                                : formatDowntimeDuration(session.offlineSince, session.lastLog)
+                                  ? `Down ${formatDowntimeDuration(session.offlineSince, session.lastLog)}`
+                                  : 'Offline'}
+                            </span>
+                          )}
                         </td>
                         <td className="py-3 px-4 max-w-[180px] truncate text-slate-600 dark:text-slate-300">
                           {lastLog || '—'}
@@ -1841,9 +1912,11 @@ export function OltDashboardView({
                         <td className="py-3 px-4 text-right font-mono-num whitespace-nowrap">
                           <p className="font-bold text-sky-700 dark:text-sky-300">
                             ↑ Upload: {formatBytesCompact(uploadBytes)}
+                            {formatBpsRate(session.uploadRateBps) ? ` (${formatBpsRate(session.uploadRateBps)})` : ''}
                           </p>
                           <p className="font-bold text-indigo-700 dark:text-indigo-300 mt-0.5">
                             ↓ Download: {formatBytesCompact(downloadBytes)}
+                            {formatBpsRate(session.downloadRateBps) ? ` (${formatBpsRate(session.downloadRateBps)})` : ''}
                           </p>
                         </td>
                       </tr>
@@ -1958,7 +2031,7 @@ export function OltDashboardView({
                       {selectedRow.portalPonName
                         ? `${selectedRow.portalPonName} · `
                         : ''}
-                      {networkSummary?.oltModel || 'VSOL OLT'}
+                      {selectedRow.onu.oltName || networkSummary?.oltModel || 'OLT'}
                     </p>
                   </div>
 
@@ -1990,7 +2063,7 @@ export function OltDashboardView({
                     <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
                       {selectedRow.tjDistanceMeters !== null
                         ? `Drop from TJ: +${formatDistanceMeters(selectedRow.tjDistanceMeters)}`
-                        : 'Synced via VSOL OLT API'}
+                        : `Synced via ${selectedRow.onu.vendor || 'OLT'} API`}
                     </p>
                   </div>
                 </div>
@@ -2039,9 +2112,19 @@ export function OltDashboardView({
                   <p className="font-extrabold text-slate-900 dark:text-white">Session &amp; Bandwidth</p>
                   <div className="space-y-1.5 font-mono-num">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-500 dark:text-slate-400">Up Time:</span>
-                      <span className="font-bold text-slate-900 dark:text-white whitespace-nowrap">
-                        {selectedRow.uptime || '—'}
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {selectedRow.pppoeOnline === false && selectedRow.downtime ? 'Downtime:' : 'Up Time:'}
+                      </span>
+                      <span
+                        className={`font-bold whitespace-nowrap ${
+                          selectedRow.pppoeOnline === false && selectedRow.downtime
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-slate-900 dark:text-white'
+                        }`}
+                      >
+                        {selectedRow.pppoeOnline === false && selectedRow.downtime
+                          ? `Down ${selectedRow.downtime}`
+                          : selectedRow.uptime || '—'}
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-2">

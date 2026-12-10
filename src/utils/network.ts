@@ -2,6 +2,7 @@ import type {
   Customer,
   CustomerStatus,
   MikrotikSession,
+  OltVendor,
   OnuLinkStatus,
   PonArea,
   PonGroup,
@@ -108,6 +109,8 @@ export interface CustomerNetworkTelemetry {
   accountStatus?: CustomerStatus;
   mikrotikDisabled?: boolean;
   uptime?: string;
+  downtime?: string;
+  offlineSince?: string;
   ipAddress?: string;
   callerId?: string;
   onuStatus?: OnuLinkStatus;
@@ -123,10 +126,14 @@ export interface CustomerNetworkTelemetry {
   ponPort?: string;
   onuId?: string;
   onuMac?: string;
+  oltName?: string;
+  vendor?: OltVendor;
   tjNumber?: string;
   tjDistanceMeters?: number | null;
   uploadBytes: number | null;
   downloadBytes: number | null;
+  uploadRateBps: number | null;
+  downloadRateBps: number | null;
   lastLog?: string;
   signalHealth: SignalHealthInfo;
   hasMikrotikMatch: boolean;
@@ -205,6 +212,168 @@ function normalizeToken(val: string | undefined): string {
   return String(val || '').trim().toLowerCase();
 }
 
+export function stripPppoeRealm(val: string | undefined): string {
+  const token = normalizeToken(val);
+  if (!token) return '';
+  const atIdx = token.indexOf('@');
+  return atIdx > 0 ? token.slice(0, atIdx) : token;
+}
+
+const ROUTEROS_MONTH_MAP: Record<string, number> = {
+  jan: 0,
+  feb: 1,
+  mar: 2,
+  apr: 3,
+  may: 4,
+  jun: 5,
+  jul: 6,
+  aug: 7,
+  sep: 8,
+  oct: 9,
+  nov: 10,
+  dec: 11,
+};
+
+/**
+ * Parses ISO dates as well as RouterOS `last-logged-out` timestamps such as
+ * "dec/10/2026 14:10:05" or "dec/10 14:10:05".
+ */
+export function parseRouterOsTimestampIso(raw: string | undefined, nowMs = Date.now()): string | undefined {
+  const s = String(raw || '').trim();
+  if (!s) return undefined;
+  if (/^\d{4}-\d{2}-\d{2}T/.test(s)) {
+    const t = Date.parse(s);
+    return Number.isFinite(t) ? new Date(t).toISOString() : undefined;
+  }
+  const rosMatch = /^([a-z]{3})\/(\d{1,2})(?:\/(\d{4}))?\s+(\d{1,2}):(\d{2}):(\d{2})$/i.exec(s);
+  if (rosMatch) {
+    const mon = ROUTEROS_MONTH_MAP[rosMatch[1].toLowerCase()];
+    if (mon === undefined) return undefined;
+    const day = Number(rosMatch[2]);
+    const nowDate = new Date(nowMs);
+    const year = rosMatch[3] ? Number(rosMatch[3]) : nowDate.getFullYear();
+    const hour = Number(rosMatch[4]);
+    const min = Number(rosMatch[5]);
+    const sec = Number(rosMatch[6]);
+    const parsed = new Date(year, mon, day, hour, min, sec);
+    if (!rosMatch[3] && parsed.getTime() > nowMs + 86_400_000) {
+      parsed.setFullYear(year - 1);
+    }
+    return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : undefined;
+  }
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? new Date(t).toISOString() : undefined;
+}
+
+export function formatDowntimeDuration(
+  offlineSinceIso?: string | null,
+  fallbackTimestampText?: string | null,
+  nowMs = Date.now()
+): string | undefined {
+  const resolvedIso =
+    (offlineSinceIso && Number.isFinite(Date.parse(offlineSinceIso)) ? offlineSinceIso : undefined) ||
+    parseRouterOsTimestampIso(fallbackTimestampText || undefined, nowMs);
+  if (!resolvedIso) return undefined;
+  const startMs = Date.parse(resolvedIso);
+  if (!Number.isFinite(startMs) || startMs > nowMs + 5000) return undefined;
+  const totalSec = Math.max(0, Math.floor((nowMs - startMs) / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  return `${mins}m ${secs}s`;
+}
+
+export function formatBpsRate(bps: number | null | undefined): string {
+  if (bps === null || bps === undefined || !Number.isFinite(bps) || bps <= 0) return '';
+  if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(2)} Mbps`;
+  if (bps >= 1_000) return `${Math.round(bps / 1_000)} Kbps`;
+  return `${Math.round(bps)} bps`;
+}
+
+/**
+ * Checks whether a MikroTik PPPoE username (e.g. "bakkar15000@sp" or "15000") matches
+ * a portal Customer's pppoeUsername or custId ("15000").
+ */
+function scoreCustomerIdentityMatch(
+  candidateUser: string | undefined,
+  candidateMac: string | undefined,
+  customer: Pick<Customer, 'custId' | 'pppoeUsername' | 'onuMac'>
+): number {
+  const userFull = normalizeToken(candidateUser);
+  const userBase = stripPppoeRealm(candidateUser);
+  const macToken = candidateMac ? normalizeMacAddress(candidateMac) : '';
+
+  const custPppoeFull = normalizeToken(customer.pppoeUsername);
+  const custPppoeBase = stripPppoeRealm(customer.pppoeUsername);
+  const custIdFull = normalizeToken(customer.custId);
+  const custIdBase = stripPppoeRealm(customer.custId);
+  const custMac = customer.onuMac ? normalizeMacAddress(customer.onuMac) : '';
+
+  if (custPppoeFull && userFull && custPppoeFull === userFull) return 100;
+  if (custIdFull && userFull && custIdFull === userFull) return 95;
+  if (custPppoeBase && userBase && custPppoeBase === userBase) return 90;
+  if (custIdBase && userBase && custIdBase === userBase) return 85;
+  if (custMac && macToken && custMac === macToken) return 80;
+
+  // Embedded suffix/ID match: e.g. PPPoE "bakkar15000@sp" (base "bakkar15000") matches Cust ID "15000"
+  if (custIdFull.length >= 3 && userBase && userBase !== custIdFull) {
+    const idx = userBase.lastIndexOf(custIdFull);
+    if (idx > 0 && idx + custIdFull.length === userBase.length) {
+      const charBefore = userBase[idx - 1];
+      if (!/[0-9]/.test(charBefore)) {
+        return 60;
+      }
+    }
+  }
+  return 0;
+}
+
+export function findMatchingCustomerForSession(
+  session: MikrotikSession,
+  customers: Customer[]
+): Customer | undefined {
+  let bestCustomer: Customer | undefined;
+  let bestScore = 0;
+  let tie = false;
+
+  for (const c of customers) {
+    const score = scoreCustomerIdentityMatch(session.username, session.callerId, c);
+    if (score > bestScore) {
+      bestScore = score;
+      bestCustomer = c;
+      tie = false;
+    } else if (score > 0 && score === bestScore) {
+      tie = true;
+    }
+  }
+
+  // Allow fuzzy suffix ties ONLY when unique (exact/MAC matches are still unambiguous above 80)
+  if (bestScore > 0 && bestScore < 80 && tie) {
+    return undefined;
+  }
+  return bestCustomer;
+}
+
+export function findMatchingSessionForCustomer(
+  customer: Pick<Customer, 'custId' | 'pppoeUsername' | 'onuMac'>,
+  mikrotikSessions: MikrotikSession[]
+): MikrotikSession | undefined {
+  let bestSession: MikrotikSession | undefined;
+  let bestScore = 0;
+  for (const s of mikrotikSessions) {
+    const score = scoreCustomerIdentityMatch(s.username, s.callerId, customer);
+    if (score > bestScore) {
+      bestScore = score;
+      bestSession = s;
+    }
+  }
+  return bestSession;
+}
+
 function descriptionContainsCustId(desc: string | undefined, custId: string): boolean {
   const hay = normalizeToken(desc);
   const needle = normalizeToken(custId);
@@ -214,45 +383,62 @@ function descriptionContainsCustId(desc: string | undefined, custId: string): bo
   return new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`).test(hay);
 }
 
-export function findMatchingCustomerForSession(
-  session: MikrotikSession,
-  customers: Customer[]
-): Customer | undefined {
-  const userToken = normalizeToken(session.username);
-  const macToken = session.callerId ? normalizeMacAddress(session.callerId) : '';
-  return customers.find((c) => {
-    const pppoe = normalizeToken(c.pppoeUsername);
-    const custId = normalizeToken(c.custId);
-    const custMac = c.onuMac ? normalizeMacAddress(c.onuMac) : '';
-    if (pppoe && userToken && pppoe === userToken) return true;
-    if (custId && userToken && custId === userToken) return true;
-    if (custMac && macToken && custMac === macToken) return true;
-    return false;
-  });
+export function getOnuAllMacs(
+  onu: Pick<VsolOnuRecord, 'macOrSn' | 'clientMacs'>
+): string[] {
+  const macs: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw?: string) => {
+    const val = String(raw || '').trim();
+    if (!val || /^onu-/i.test(val)) return;
+    const norm = normalizeMacAddress(val);
+    if (!norm || seen.has(norm)) return;
+    seen.add(norm);
+    macs.push(norm);
+  };
+  add(onu.macOrSn);
+  if (Array.isArray(onu.clientMacs)) {
+    for (const m of onu.clientMacs) add(m);
+  }
+  return macs;
 }
 
 export function findMatchingCustomerForOnu(
   onu: VsolOnuRecord,
-  customers: Customer[]
+  customers: Customer[],
+  mikrotikSessions?: MikrotikSession[]
 ): Customer | undefined {
-  const onuMac = onu.macOrSn ? normalizeMacAddress(onu.macOrSn) : '';
+  const onuMacs = getOnuAllMacs(onu);
   const onuCustId = normalizeToken(onu.custId);
   const onuPppoe = normalizeToken(onu.pppoeUsername);
 
-  return customers.find((c) => {
+  const directMatch = customers.find((c) => {
     const custMac = c.onuMac ? normalizeMacAddress(c.onuMac) : '';
     const custId = normalizeToken(c.custId);
     const pppoe = normalizeToken(c.pppoeUsername);
 
-    if (custMac && onuMac && custMac === onuMac) return true;
+    if (custMac && onuMacs.includes(custMac)) return true;
     if (onuCustId && custId && onuCustId === custId) return true;
-    if (onuPppoe && pppoe && onuPppoe === pppoe) return true;
-    if (onuPppoe && custId && onuPppoe === custId) return true;
+    if (onuPppoe && scoreCustomerIdentityMatch(onuPppoe, undefined, c) >= 60) return true;
     if (descriptionContainsCustId(onu.description, c.custId)) return true;
     if (descriptionContainsCustId(onu.onuName, c.custId)) return true;
     if (pppoe && descriptionContainsCustId(onu.description, pppoe)) return true;
     return false;
   });
+  if (directMatch) return directMatch;
+
+  // Cross-match via MikroTik: OLT ONU MAC -> MikroTik caller-id -> PPPoE ID / Customer ID -> Customer
+  if (mikrotikSessions && mikrotikSessions.length > 0 && onuMacs.length > 0) {
+    const matchedSession = mikrotikSessions.find((s) => {
+      if (!s.callerId) return false;
+      return onuMacs.includes(normalizeMacAddress(s.callerId));
+    });
+    if (matchedSession) {
+      return findMatchingCustomerForSession(matchedSession, customers);
+    }
+  }
+
+  return undefined;
 }
 
 export function getCustomerNetworkTelemetry(
@@ -264,23 +450,18 @@ export function getCustomerNetworkTelemetry(
   const custId = normalizeToken(customer.custId);
   const custMac = customer.onuMac ? normalizeMacAddress(customer.onuMac) : '';
 
-  const matchedSession = mikrotikSessions.find((s) => {
-    const sUser = normalizeToken(s.username);
-    const sMac = s.callerId ? normalizeMacAddress(s.callerId) : '';
-    if (custPppoe && sUser === custPppoe) return true;
-    if (custId && sUser === custId) return true;
-    if (custMac && sMac && sMac === custMac) return true;
-    return false;
-  });
+  const matchedSession = findMatchingSessionForCustomer(customer, mikrotikSessions);
 
+  const sessionMac = matchedSession?.callerId ? normalizeMacAddress(matchedSession.callerId) : '';
   const matchedOnu = oltOnus.find((o) => {
-    const oMac = o.macOrSn ? normalizeMacAddress(o.macOrSn) : '';
+    const oMacs = getOnuAllMacs(o);
     const oCust = normalizeToken(o.custId);
     const oPppoe = normalizeToken(o.pppoeUsername);
-    if (custMac && oMac && oMac === custMac) return true;
+    if (custMac && oMacs.includes(custMac)) return true;
+    if (sessionMac && oMacs.includes(sessionMac)) return true;
     if (custId && oCust && oCust === custId) return true;
-    if (custPppoe && oPppoe && oPppoe === custPppoe) return true;
-    if (custId && oPppoe && oPppoe === custId) return true;
+    if (oPppoe && scoreCustomerIdentityMatch(oPppoe, undefined, customer) >= 60) return true;
+    if (matchedSession && oPppoe && stripPppoeRealm(oPppoe) === stripPppoeRealm(matchedSession.username)) return true;
     if (descriptionContainsCustId(o.description, customer.custId)) return true;
     if (descriptionContainsCustId(o.onuName, customer.custId)) return true;
     if (custPppoe && descriptionContainsCustId(o.description, custPppoe)) return true;
@@ -300,15 +481,22 @@ export function getCustomerNetworkTelemetry(
   const oltRxDbm = matchedOnu ? matchedOnu.oltRxDbm : null;
   const distanceMeters = matchedOnu ? matchedOnu.distanceMeters : null;
   const uploadBytes =
-    matchedOnu?.uploadBytes ??
     matchedSession?.uploadBytes ??
     matchedSession?.txBytes ??
+    matchedOnu?.uploadBytes ??
     null;
   const downloadBytes =
-    matchedOnu?.downloadBytes ??
     matchedSession?.downloadBytes ??
     matchedSession?.rxBytes ??
+    matchedOnu?.downloadBytes ??
     null;
+  const uploadRateBps = matchedSession?.uploadRateBps ?? null;
+  const downloadRateBps = matchedSession?.downloadRateBps ?? null;
+  const downtime =
+    matchedSession && !matchedSession.online
+      ? matchedSession.downtime ||
+        formatDowntimeDuration(matchedSession.offlineSince, matchedSession.lastLog || customer.lastLogout)
+      : undefined;
   const lastLog =
     matchedOnu?.lastLog ||
     matchedSession?.lastLog ||
@@ -334,7 +522,9 @@ export function getCustomerNetworkTelemetry(
     pppoeUsername: matchedSession?.username || customer.pppoeUsername || matchedOnu?.pppoeUsername,
     accountStatus,
     mikrotikDisabled: Boolean(matchedSession?.disabled),
-    uptime: matchedOnu?.uptime || matchedSession?.uptime,
+    uptime: matchedSession?.uptime || matchedOnu?.uptime,
+    downtime,
+    offlineSince: matchedSession?.offlineSince,
     ipAddress: matchedSession?.ipAddress,
     callerId: matchedSession?.callerId,
     onuStatus: matchedOnu?.status,
@@ -347,11 +537,15 @@ export function getCustomerNetworkTelemetry(
     distanceSource: distBreakdown.source,
     ponPort: matchedOnu?.ponPort,
     onuId: matchedOnu?.onuId,
-    onuMac: matchedOnu?.macOrSn || customer.onuMac,
+    onuMac: matchedOnu?.macOrSn || matchedSession?.callerId || customer.onuMac,
+    oltName: matchedOnu?.oltName,
+    vendor: matchedOnu?.vendor,
     tjNumber: formatTjLabel(customer.tjNumber || matchedOnu?.tjNumber) || undefined,
     tjDistanceMeters: distBreakdown.tjToUserMeters,
     uploadBytes,
     downloadBytes,
+    uploadRateBps,
+    downloadRateBps,
     lastLog,
     signalHealth: classifyOpticalSignal(onuRxDbm),
     hasMikrotikMatch: Boolean(matchedSession),
@@ -586,13 +780,28 @@ export function parseVsolOltOnuPayload(payload: unknown): VsolOnuRecord[] {
     const tjDistanceMeters = parseNullableNumber(
       item.tjDistanceMeters ?? item.tjDistance ?? item.tj_distance ?? item.dropDistance
     );
+    const rawClientMacs = Array.isArray(item.clientMacs) ? item.clientMacs : [];
+    const clientMacs = Array.from(
+      new Set(
+        rawClientMacs
+          .map((m) => normalizeMacAddress(String(m || '')))
+          .filter((m) => m && !/^ONU-/i.test(m))
+      )
+    );
+    const oltId = String(item.oltId ?? '').trim() || undefined;
+    const oltName = String(item.oltName ?? '').trim() || undefined;
+    const clientOwner = String(item.clientOwner ?? '').trim() || undefined;
 
     onus.push({
       id: `onu-${ponPort}-${onuId}-${macOrSn}`.replace(/[^a-zA-Z0-9_-]/g, '_'),
+      ...(oltId ? { oltId } : {}),
+      ...(oltName ? { oltName } : {}),
+      ...(clientOwner ? { clientOwner } : {}),
       ponPort,
       onuId,
       ...(onuName ? { onuName } : {}),
       macOrSn,
+      ...(clientMacs.length > 0 ? { clientMacs } : {}),
       status: normalizeOnuStatus(item.status ?? item.state ?? item.online ?? 'Online'),
       onuRxDbm,
       oltRxDbm,
@@ -724,17 +933,7 @@ export function getCustomerLiveAccountStatus(
   const baseStatus = getEffectiveCustomerStatus(customer, referenceDate);
   if (baseStatus === 'Disabled') return 'Disabled';
 
-  const custPppoe = normalizeToken(customer.pppoeUsername);
-  const custId = normalizeToken(customer.custId);
-  const custMac = customer.onuMac ? normalizeMacAddress(customer.onuMac) : '';
-  const matched = mikrotikSessions.find((s) => {
-    const sUser = normalizeToken(s.username);
-    const sMac = s.callerId ? normalizeMacAddress(s.callerId) : '';
-    if (custPppoe && sUser === custPppoe) return true;
-    if (custId && sUser === custId) return true;
-    if (custMac && sMac && sMac === custMac) return true;
-    return false;
-  });
+  const matched = findMatchingSessionForCustomer(customer, mikrotikSessions);
 
   if (matched?.accountStatus === 'Disabled') return 'Disabled';
   if (matched?.accountStatus === 'Expired' || matched?.disabled) return 'Expired';
@@ -746,22 +945,19 @@ export function findMatchingSessionForOnu(
   matchedCustomer: Customer | undefined,
   mikrotikSessions: MikrotikSession[]
 ): MikrotikSession | undefined {
-  const onuMac = onu.macOrSn ? normalizeMacAddress(onu.macOrSn) : '';
+  const onuMacs = getOnuAllMacs(onu);
   const onuPppoe = normalizeToken(onu.pppoeUsername);
   const onuCustId = normalizeToken(onu.custId);
-  const custPppoe = normalizeToken(matchedCustomer?.pppoeUsername);
-  const custId = normalizeToken(matchedCustomer?.custId);
-  const custMac = matchedCustomer?.onuMac ? normalizeMacAddress(matchedCustomer.onuMac) : '';
 
   return mikrotikSessions.find((s) => {
     const sUser = normalizeToken(s.username);
     const sMac = s.callerId ? normalizeMacAddress(s.callerId) : '';
-    if (custPppoe && sUser === custPppoe) return true;
-    if (onuPppoe && sUser === onuPppoe) return true;
-    if (custId && sUser === custId) return true;
-    if (onuCustId && sUser === onuCustId) return true;
-    if (onuMac && sMac && sMac === onuMac) return true;
-    if (custMac && sMac && sMac === custMac) return true;
+    if (sMac && onuMacs.includes(sMac)) return true;
+    if (matchedCustomer && scoreCustomerIdentityMatch(s.username, s.callerId, matchedCustomer) >= 60) {
+      return true;
+    }
+    if (onuPppoe && stripPppoeRealm(sUser) === stripPppoeRealm(onuPppoe)) return true;
+    if (onuCustId && stripPppoeRealm(sUser) === stripPppoeRealm(onuCustId)) return true;
     return false;
   });
 }
@@ -836,9 +1032,12 @@ export interface OltLedgerRow {
   power: EffectivePowerInfo;
   signalHealth: SignalHealthInfo;
   uptime: string | null;
+  downtime: string | null;
   lastLog: string | null;
   uploadBytes: number | null;
   downloadBytes: number | null;
+  uploadRateBps: number | null;
+  downloadRateBps: number | null;
   portalPonId: string | null;
   portalPonName: string | null;
   portalAreaName: string | null;
@@ -964,7 +1163,7 @@ export function buildOltDashboardSummary(params: {
 
   const sharedOltToTjMap = new Map<string, { sum: number; count: number }>();
   for (const onu of onus) {
-    const mc = findMatchingCustomerForOnu(onu, customers);
+    const mc = findMatchingCustomerForOnu(onu, customers, mikrotikSessions);
     const tjLbl = formatTjLabel(mc?.tjNumber || onu.tjNumber);
     if (!tjLbl) continue;
     const rawBreakdown = resolveFiberDistanceBreakdown({
@@ -996,7 +1195,7 @@ export function buildOltDashboardSummary(params: {
   const globalTjSet = new Set<string>();
 
   for (const onu of onus) {
-    const matchedCustomer = findMatchingCustomerForOnu(onu, customers);
+    const matchedCustomer = findMatchingCustomerForOnu(onu, customers, mikrotikSessions);
     const matchedSession = findMatchingSessionForOnu(onu, matchedCustomer, mikrotikSessions);
     const signalHealth = classifyOpticalSignal(onu.onuRxDbm);
     const power = getEffectivePowerStatus(onu);
@@ -1013,7 +1212,13 @@ export function buildOltDashboardSummary(params: {
       : mikrotikSessions.length > 0
         ? false
         : null;
-    const uptime = onu.uptime || matchedSession?.uptime || null;
+    const uptime = matchedSession?.uptime || onu.uptime || null;
+    const downtime =
+      matchedSession && !matchedSession.online
+        ? matchedSession.downtime ||
+          formatDowntimeDuration(matchedSession.offlineSince, matchedSession.lastLog || matchedCustomer?.lastLogout) ||
+          null
+        : null;
     const lastLog =
       onu.lastLog ||
       matchedSession?.lastLog ||
@@ -1022,9 +1227,11 @@ export function buildOltDashboardSummary(params: {
       matchedSession?.lastSeenAt ||
       null;
     const uploadBytes =
-      onu.uploadBytes ?? matchedSession?.uploadBytes ?? matchedSession?.txBytes ?? null;
+      matchedSession?.uploadBytes ?? matchedSession?.txBytes ?? onu.uploadBytes ?? null;
     const downloadBytes =
-      onu.downloadBytes ?? matchedSession?.downloadBytes ?? matchedSession?.rxBytes ?? null;
+      matchedSession?.downloadBytes ?? matchedSession?.rxBytes ?? onu.downloadBytes ?? null;
+    const uploadRateBps = matchedSession?.uploadRateBps ?? null;
+    const downloadRateBps = matchedSession?.downloadRateBps ?? null;
 
     const loc = matchedCustomer
       ? getCustomerLocationTagParts(matchedCustomer, pons, areas)
@@ -1142,9 +1349,12 @@ export function buildOltDashboardSummary(params: {
       power,
       signalHealth,
       uptime,
+      downtime,
       lastLog,
       uploadBytes,
       downloadBytes,
+      uploadRateBps,
+      downloadRateBps,
       portalPonId: effectivePonId,
       portalPonName: effectivePonName,
       portalAreaName: effectiveAreaName,

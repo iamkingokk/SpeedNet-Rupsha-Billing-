@@ -216,11 +216,21 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
     const oltToTjMeters = cleanNullableNumber(rawOnu.oltToTjMeters);
     const tjDistanceMeters = cleanNullableNumber(rawOnu.tjDistanceMeters);
     const distanceMeters = cleanNullableNumber(rawOnu.distanceMeters);
+    const clientMacs = Array.isArray(rawOnu.clientMacs)
+      ? Array.from(
+          new Set(
+            rawOnu.clientMacs
+              .map((m) => normalizeMacAddress(String(m || '')))
+              .filter(Boolean)
+          )
+        )
+      : undefined;
     oltOnus.push({
       ...rawOnu,
       ponPort: String(rawOnu.ponPort || 'EPON0/1').trim(),
       onuId: String(rawOnu.onuId || '1').trim(),
       macOrSn: rawOnu.macOrSn ? normalizeMacAddress(rawOnu.macOrSn) : rawOnu.id,
+      ...(clientMacs && clientMacs.length > 0 ? { clientMacs } : { clientMacs: undefined }),
       status: cleanOnuStatus(rawOnu.status),
       onuRxDbm: cleanNullableNumber(rawOnu.onuRxDbm),
       oltRxDbm: cleanNullableNumber(rawOnu.oltRxDbm),

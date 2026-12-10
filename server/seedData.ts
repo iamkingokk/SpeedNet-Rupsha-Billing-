@@ -10,7 +10,7 @@ import type {
   SectionPermissions,
   VsolOnuRecord,
 } from '../src/types/portal';
-import type { StoredMikrotikConfig, StoredOltConfig } from './networkApi';
+import type { StoredMikrotikConfig, StoredOltConfig, StoredOltDevice } from './networkApi';
 import type {
   StoredBroadcastNotification,
   StoredPushSubscription,
@@ -51,6 +51,7 @@ export interface PortalDatabase {
   discordExpiredWebhook?: DiscordWebhookConfig;
   mikrotikConfig?: StoredMikrotikConfig;
   oltConfig?: StoredOltConfig;
+  olts?: StoredOltDevice[];
   mikrotikSessions?: MikrotikSession[];
   oltOnus?: VsolOnuRecord[];
   customers: Customer[];

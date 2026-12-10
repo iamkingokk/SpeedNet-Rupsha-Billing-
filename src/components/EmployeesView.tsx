@@ -41,7 +41,7 @@ const SECTION_LABELS: Array<{ key: NavSection; label: string; desc: string }> = 
   { key: 'oltDashboard', label: 'OLT Dashboard', desc: 'Overall OLT monitor, PON counts, signals & ONU ledger' },
   { key: 'networkDiagram', label: 'Network Diagram', desc: 'Visual FTTX topology map (OLT, PON, TJ Splitters & ONUs)' },
   { key: 'mikrotik', label: 'MikroTik API', desc: 'RouterOS API connection & push script setup' },
-  { key: 'olt', label: 'VSOL OLT API', desc: 'VSOL OLT API connection & collector push setup' },
+  { key: 'olt', label: 'OLT API', desc: 'C-Data, HSGQ, VSOL & BDCOM OLT SNMP/API setup' },
   { key: 'dataUpload', label: 'Data Upload', desc: 'Upload 29-col Excel/CSV & sync' },
   { key: 'appsScript', label: 'Apps Script', desc: 'Google Sheet API setup & live sync' },
   { key: 'discord', label: 'Discord', desc: 'Discord webhook & 10:00 AM auto-reminders' },

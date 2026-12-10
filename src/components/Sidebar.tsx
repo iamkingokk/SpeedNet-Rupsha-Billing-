@@ -42,7 +42,7 @@ export const NAV_ITEMS: NavItemDef[] = [
   { id: 'oltDashboard', label: 'OLT Dashboard', bengali: 'ONU লেজার · PON · লাইভ স্ট্যাটাস', icon: Gauge },
   { id: 'networkDiagram', label: 'Network Diagram', bengali: 'ফাইবার টপোলজি · OLT · TJ · ONU', icon: GitFork },
   { id: 'mikrotik', label: 'MikroTik API', bengali: 'রাউটার API সেটআপ', icon: Router },
-  { id: 'olt', label: 'VSOL OLT API', bengali: 'ওএলটি API সেটআপ', icon: Radio },
+  { id: 'olt', label: 'OLT API', bengali: 'ওএলটি ডিভাইস ও SNMP API', icon: Radio },
   { id: 'dataUpload', label: 'Data Upload', bengali: 'ডাটা আপলোড', icon: UploadCloud },
   { id: 'appsScript', label: 'Apps Script', bengali: 'গুগল শিট API', icon: FileCode2 },
   { id: 'discord', label: 'Discord', bengali: 'ডিসকর্ড ওয়েবহুক', icon: BellRing },

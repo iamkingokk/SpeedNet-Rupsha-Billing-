@@ -139,7 +139,7 @@ export function AppsScriptView({
         setSource(status.source);
         setIsServerless(Boolean(status.isServerless));
         setSavedUrl(status.url || '');
-        setUrlInput(status.url || '');
+        setUrlInput('');
         if (dbHealth) setDbStatus(dbHealth);
       } catch (err) {
         if (!active) return;
@@ -175,7 +175,7 @@ export function AppsScriptView({
       setConfigured(true);
       setSource(res.source);
       setSavedUrl(res.url);
-      setUrlInput(res.url);
+      setUrlInput('');
       setFeedback({
         type: res.connected ? 'success' : 'warning',
         text: res.message,
@@ -414,8 +414,12 @@ export function AppsScriptView({
               type="url"
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
-              placeholder="https://script.google.com/macros/s/AKfycb.../exec"
-              required
+              placeholder={
+                savedUrl
+                  ? `Connected (${savedUrl}) — paste new URL to replace`
+                  : 'https://script.google.com/macros/s/AKfycb.../exec'
+              }
+              required={!savedUrl}
               className="glass-input flex-1 rounded-xl px-4 py-2.5 text-xs sm:text-sm font-mono-num text-slate-900 dark:text-white"
             />
             <div className="flex items-center gap-2 shrink-0">
@@ -436,7 +440,7 @@ export function AppsScriptView({
                   </>
                 )}
               </button>
-              {source === 'portal' && savedUrl && (
+              {source === 'portal' && configured && (
                 <button
                   type="button"
                   disabled={disconnecting}

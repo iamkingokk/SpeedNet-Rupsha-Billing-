@@ -75,13 +75,40 @@ export class ErrorOverlay extends HTMLElement {}
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    // Self-unregister any legacy Vite dev service worker if a browser visited dev mode earlier
+    app.get('/dev-sw.js', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(
+        "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',()=>self.registration.unregister());"
+      );
+    });
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {
+            res.setHeader('Cache-Control', 'no-store');
+          }
+        },
+      })
+    );
+    app.get('*', (req, res) => {
+      if (
+        /\.(js|mjs|css|map|png|svg|ico|json|webmanifest|woff2?)$/i.test(req.path) ||
+        req.path.startsWith('/assets/') ||
+        req.path.startsWith('/src/') ||
+        req.path.startsWith('/@')
+      ) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
+  const host = process.env.HOST?.trim();
+  const onListening = () => {
     console.log(`SpeedNet Rupsha Billing Portal running on http://localhost:${PORT}`);
     // Hydrate Google Sheets in background so port 3000 is ready immediately
     void hydrateFromSheets(true).catch((err) => {
@@ -91,8 +118,13 @@ export class ErrorOverlay extends HTMLElement {}
     setTimeout(() => void runScheduledDiscordCheck(), 4000);
     setInterval(() => void runScheduledDiscordCheck(), 60_000);
     setTimeout(() => void runScheduledNetworkSync(true), 5000);
-    setInterval(() => void runScheduledNetworkSync(), 45_000);
-  });
+    setInterval(() => void runScheduledNetworkSync(), 3_000);
+  };
+  if (host) {
+    httpServer.listen(PORT, host, onListening);
+  } else {
+    httpServer.listen(PORT, onListening);
+  }
 }
 
 startServer();

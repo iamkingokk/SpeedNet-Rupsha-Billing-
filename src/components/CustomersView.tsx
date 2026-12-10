@@ -44,6 +44,7 @@ import {
   getTjsForPon,
   resolveCustomerPonId,
 } from '../utils/pon';
+import { CustomerTelemetryInline } from './CustomerTelemetryInline';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
 interface CustomersViewProps {
@@ -107,6 +108,7 @@ export function CustomersView({
   areas = [],
   tjBoxes = [],
   mikrotikSessions = [],
+  oltOnus = [],
   referenceDate,
   onCreateCustomer,
   onUpdateCustomer,
@@ -135,6 +137,7 @@ export function CustomersView({
   const [area, setArea] = useState('');
   const [tjNumber, setTjNumber] = useState('');
   const [pppoeUsername, setPppoeUsername] = useState('');
+  const [onuMac, setOnuMac] = useState('');
   const [isNewConnection, setIsNewConnection] = useState(true);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -293,6 +296,7 @@ export function CustomersView({
     setArea('');
     setTjNumber('');
     setPppoeUsername('');
+    setOnuMac('');
     setIsNewConnection(true);
     setFormError(null);
     setModalOpen(true);
@@ -316,6 +320,7 @@ export function CustomersView({
     setArea(curArea);
     setTjNumber(curTj);
     setPppoeUsername(c.pppoeUsername || '');
+    setOnuMac(c.onuMac || '');
     setIsNewConnection(isNewConnectionCustomer(c, referenceDate));
     setFormError(null);
     setModalOpen(true);
@@ -345,6 +350,8 @@ export function CustomersView({
           area: area.trim(),
           tjNumber: tjNumber.trim(),
           ...(matchedTjOltDist !== undefined ? { oltToTjMeters: matchedTjOltDist } : {}),
+          pppoeUsername: pppoeUsername.trim(),
+          onuMac: onuMac.trim(),
           isNewConnection,
         };
         await onUpdateCustomer(editing.id, editPayload);
@@ -363,6 +370,7 @@ export function CustomersView({
           tjNumber: tjNumber.trim(),
           ...(matchedTjOltDist !== undefined ? { oltToTjMeters: matchedTjOltDist } : {}),
           ...(pppoeUsername.trim() ? { pppoeUsername: pppoeUsername.trim() } : {}),
+          ...(onuMac.trim() ? { onuMac: onuMac.trim() } : {}),
           isNewConnection,
         };
         await onCreateCustomer(createPayload);
@@ -547,6 +555,11 @@ export function CustomersView({
                           )}
                         </p>
                       )}
+                      <CustomerTelemetryInline
+                        customer={c}
+                        mikrotikSessions={mikrotikSessions}
+                        oltOnus={oltOnus}
+                      />
                     </div>
                     <div className="text-right shrink-0">
                       <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white whitespace-nowrap">
@@ -702,6 +715,11 @@ export function CustomersView({
                             )}
                           </p>
                         )}
+                        <CustomerTelemetryInline
+                          customer={c}
+                          mikrotikSessions={mikrotikSessions}
+                          oltOnus={oltOnus}
+                        />
                       </td>
                       <td className="py-3.5 px-3 font-mono-num text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
                         {c.mobile}
@@ -981,24 +999,44 @@ export function CustomersView({
                         <option value="Disabled">Disabled</option>
                       </select>
                     </div>
-                    <div className="sm:col-span-2">
-                      <label
-                        htmlFor="cust-pppoe-input"
-                        className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                      >
-                        PPPoE Username (from Excel Username · Optional)
-                      </label>
-                      <input
-                        id="cust-pppoe-input"
-                        type="text"
-                        value={pppoeUsername}
-                        onChange={(e) => setPppoeUsername(e.target.value)}
-                        placeholder="e.g. bakkar15000@sp"
-                        className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
-                      />
-                    </div>
                   </>
                 )}
+
+                <div>
+                  <label
+                    htmlFor="cust-pppoe-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    PPPoE Username (e.g. bakkar15000@sp · Optional)
+                  </label>
+                  <input
+                    id="cust-pppoe-input"
+                    type="text"
+                    value={pppoeUsername}
+                    onChange={(e) => setPppoeUsername(e.target.value)}
+                    placeholder="bakkar15000@sp বা 15000"
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="cust-mac-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    ONU MAC (Auto via MikroTik MAC · Optional)
+                  </label>
+                  <input
+                    id="cust-mac-input"
+                    type="text"
+                    value={onuMac}
+                    onChange={(e) => setOnuMac(e.target.value)}
+                    placeholder="AA:BB:CC:DD:EE:FF"
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                  />
+                </div>
+                <div className="sm:col-span-2 rounded-lg bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/70 dark:border-sky-800/60 px-3 py-1.5 text-[11px] text-sky-900 dark:text-sky-200">
+                  <strong>Auto Correlation:</strong> Customer ID (যেমন <code>15000</code>) বা PPPoE ID (যেমন <code>bakkar15000@sp</code>) দিয়ে MikroTik থেকে Uptime, Downtime, Upload/Download ও MAC নিয়ে সেই MAC দিয়ে OLT ONU Ledger যুক্ত হয়।
+                </div>
               </div>
 
               {editing && (

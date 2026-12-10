@@ -33,7 +33,7 @@ const SECTION_META: Record<NavSection, { title: string; mobileTitle?: string; su
     subtitle: 'FTTX ফাইবার টপোলজি · OLT → PON → TJ/Splitter → ONU',
   },
   mikrotik: { title: 'MikroTik API', mobileTitle: 'MikroTik API', subtitle: 'রাউটার API কানেকশন সেটআপ' },
-  olt: { title: 'VSOL OLT API', mobileTitle: 'OLT API', subtitle: 'ওএলটি API কানেকশন সেটআপ' },
+  olt: { title: 'OLT API Setup', mobileTitle: 'OLT API', subtitle: 'ওএলটি ডিভাইস ও SNMP/HTTP কানেকশন সেটআপ' },
   dataUpload: { title: 'Data Upload', subtitle: '২৯ কলাম এক্সেল ও সিএসভি' },
   appsScript: { title: 'Apps Script', subtitle: 'গুগল শিট ডাটাবেজ API' },
   discord: { title: 'Discord Webhook', mobileTitle: 'Discord', subtitle: 'অটো রিমাইন্ডার ও ওয়েবহুক' },

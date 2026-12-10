@@ -318,3 +318,62 @@ test('resolveFiberDistanceBreakdown and buildOltDashboardSummary compute total O
   assert.equal(summary.tjBreakdown[0].avgOltRxDbm, -23.5);
   assert.equal(summary.tjBreakdown[0].signalHealth.level, 'good');
 });
+
+test('getCustomerNetworkTelemetry and buildOltDashboardSummary correlate OLT ONU MAC to PPPoE ID via MikroTik callerId', () => {
+  const customerWithoutMac: Customer = {
+    id: 'cust-no-mac',
+    custId: '15088',
+    name: 'Selim Sheikh',
+    mobile: '01711888888',
+    packageName: '30 Mbps',
+    netBill: 450,
+    balance: 0,
+    expDate: '2026-12-28',
+    status: 'Active',
+    pppoeUsername: 'selim_15088',
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  };
+
+  const sessions = parseMikrotikSessionsPayload([
+    {
+      name: 'selim_15088',
+      address: '10.20.9.88',
+      'caller-id': '4C:5E:0C:AA:BB:CC',
+      uptime: '5h 20m',
+    },
+  ]);
+
+  // OLT ONU only carries MAC address (no custId, no pppoeUsername, no description)
+  const onus = parseVsolOltOnuPayload([
+    {
+      oltId: 'olt-cdata',
+      oltName: 'C-Data Rupsha',
+      ponPort: 'EPON0/3',
+      onuId: '4',
+      macOrSn: '4C:5E:0C:AA:BB:CC',
+      status: 'Online',
+      onuRxDbm: -21.25,
+      oltRxDbm: -23.4,
+      distanceMeters: 740,
+    },
+  ]);
+
+  const tel = getCustomerNetworkTelemetry(customerWithoutMac, sessions, onus);
+  assert.equal(tel.hasMikrotikMatch, true);
+  assert.equal(tel.hasOltMatch, true);
+  assert.equal(tel.pppoeUsername, 'selim_15088');
+  assert.equal(tel.onuMac, '4C:5E:0C:AA:BB:CC');
+  assert.equal(tel.onuRxDbm, -21.25);
+  assert.equal(tel.distanceMeters, 740);
+  assert.equal(tel.oltName, 'C-Data Rupsha');
+
+  const dash = buildOltDashboardSummary({
+    onus,
+    mikrotikSessions: sessions,
+    customers: [customerWithoutMac],
+    referenceDate: '2026-12-10',
+  });
+  assert.equal(dash.ledgerRows[0].matchedCustomer?.custId, '15088');
+  assert.equal(dash.ledgerRows[0].pppoeUsername, 'selim_15088');
+  assert.equal(dash.ledgerRows[0].pppoeOnline, true);
+});

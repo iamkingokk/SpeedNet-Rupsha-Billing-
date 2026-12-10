@@ -116,16 +116,43 @@ export interface MikrotikSession {
   ipAddress?: string;
   callerId?: string;
   uptime?: string;
+  downtime?: string;
+  offlineSince?: string;
   service?: string;
   profile?: string;
   rxBytes?: number;
   txBytes?: number;
   uploadBytes?: number;
   downloadBytes?: number;
+  uploadRateBps?: number;
+  downloadRateBps?: number;
   accountStatus?: CustomerStatus;
   disabled?: boolean;
   lastLog?: string;
   lastSeenAt?: string;
+}
+
+export type MikrotikConnectionMode = 'rest' | 'native' | 'hybrid' | 'push';
+export type MikrotikSyslogTopic = 'info' | 'error' | 'warning' | 'pppoe' | 'critical';
+export type MikrotikPollingIntervalSec = 3 | 5 | 10 | 30;
+
+export interface MikrotikRouterInfo {
+  version?: string;
+  boardName?: string;
+  cpuLoad?: number | null;
+  uptime?: string;
+  routerIdentity?: string;
+  checkedAt?: string;
+}
+
+export interface MikrotikLiveLogItem {
+  id: string;
+  source: 'webhook' | 'syslog' | 'netwatch' | 'api';
+  level: 'info' | 'warning' | 'error' | 'critical';
+  topic: string;
+  message: string;
+  username?: string;
+  timestamp: string;
 }
 
 export interface MikrotikStatusSnapshot {
@@ -134,24 +161,81 @@ export interface MikrotikStatusSnapshot {
   username: string;
   hasPassword: boolean;
   routerName: string;
-  mode: 'rest' | 'push';
+  mode: MikrotikConnectionMode;
+  apiPort: number;
+  useSsl: boolean;
   autoSyncEnabled: boolean;
+  realTimePushEnabled: boolean;
+  triggerPppoeAlert: boolean;
+  triggerNetwatchAlert: boolean;
+  triggerBandwidthTelemetry: boolean;
+  syslogEnabled: boolean;
+  syslogHost: string;
+  syslogPort: number;
+  syslogTopics: MikrotikSyslogTopic[];
+  syslogListening: boolean;
+  syslogError?: string | null;
+  pollingIntervalSec: MikrotikPollingIntervalSec;
+  streamStatus: 'listening' | 'inactive';
   ingestSecretPreview: string;
   ingestEndpoint: string;
+  webhookEndpoint: string;
+  webhookToken: string;
   lastSyncAt: string | null;
+  lastWebhookAt?: string | null;
+  lastSyslogAt?: string | null;
+  lastPingMs?: number | null;
   lastError: string | null;
+  routerInfo?: MikrotikRouterInfo | null;
+  recentLogs?: MikrotikLiveLogItem[];
   isDemoPreview?: boolean;
   sessions: MikrotikSession[];
 }
 
 export type OnuLinkStatus = 'Online' | 'Offline' | 'LOS' | 'DyingGasp';
+export type OltVendor = 'C-Data' | 'HSGQ' | 'VSOL' | 'BDCOM';
+export type OltConnectionMode = 'snmp' | 'api' | 'push';
+
+export interface OltDevicePublic {
+  id: string;
+  clientOwner: string;
+  name: string;
+  ipHost: string;
+  vendor: OltVendor;
+  snmpCommunityPreview: string;
+  hasSnmpCommunity: boolean;
+  snmpPort: number;
+  snmpProfile: string;
+  webTelnetUser: string;
+  hasWebPassword: boolean;
+  httpPort: number;
+  enabled: boolean;
+  mode: OltConnectionMode;
+  opticalEndpointPath: string;
+  ingestSecretPreview: string;
+  ingestEndpoint: string;
+  lastSyncAt: string | null;
+  lastError: string | null;
+  sysName?: string | null;
+  sysDescr?: string | null;
+  onuCount: number;
+  isDemoPreview?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface VsolOnuRecord {
   id: string;
+  oltId?: string;
+  oltName?: string;
+  vendor?: OltVendor;
+  clientOwner?: string;
   ponPort: string;
   onuId: string;
   onuName?: string;
   macOrSn: string;
+  /** Optional learned UNI / bridge client MAC addresses observed behind this ONU */
+  clientMacs?: string[];
   status: OnuLinkStatus;
   /** ONU Optical Rx power (dBm) — "ONU er dB" */
   onuRxDbm: number | null;
@@ -177,6 +261,8 @@ export interface VsolOnuRecord {
   lastUpdatedAt?: string;
 }
 
+export type OltOnuRecord = VsolOnuRecord;
+
 export interface VsolOltStatusSnapshot {
   configured: boolean;
   apiUrl: string;
@@ -184,15 +270,19 @@ export interface VsolOltStatusSnapshot {
   username: string;
   hasPassword: boolean;
   opticalEndpointPath: string;
-  mode: 'api' | 'push';
+  mode: OltConnectionMode;
   autoSyncEnabled: boolean;
   ingestSecretPreview: string;
   ingestEndpoint: string;
   lastSyncAt: string | null;
   lastError: string | null;
   isDemoPreview?: boolean;
+  olts: OltDevicePublic[];
+  allowPrivateLan: boolean;
   onus: VsolOnuRecord[];
 }
+
+export type OltStatusSnapshot = VsolOltStatusSnapshot;
 
 export type PaymentMethod = 'Online' | 'Cash' | 'bKash' | 'Nagad' | 'Bank';
 
@@ -255,14 +345,22 @@ export interface UploadPreviewRow {
 export interface NetworkConnectionSummary {
   mikrotikConfigured: boolean;
   mikrotikRouterName: string;
-  mikrotikMode: 'rest' | 'push';
+  mikrotikMode: MikrotikConnectionMode;
   mikrotikAutoSync: boolean;
+  mikrotikRealTime?: boolean;
+  mikrotikStreamStatus?: 'listening' | 'inactive';
   mikrotikLastSyncAt: string | null;
+  mikrotikLastPingMs?: number | null;
+  mikrotikPollingSec?: MikrotikPollingIntervalSec;
   mikrotikLastError: string | null;
   mikrotikDemo: boolean;
   oltConfigured: boolean;
   oltModel: string;
-  oltMode: 'api' | 'push';
+  oltName?: string;
+  oltVendor?: OltVendor;
+  oltCount?: number;
+  oltEnabledCount?: number;
+  oltMode: OltConnectionMode;
   oltAutoSync: boolean;
   oltLastSyncAt: string | null;
   oltLastError: string | null;

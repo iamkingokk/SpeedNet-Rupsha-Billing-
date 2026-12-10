@@ -52,6 +52,7 @@ import {
   showOsNotification,
   subscribeBrowserToWebPush,
 } from './utils/osNotifications';
+import { clearSensitiveLocalCaches } from './utils/securityGuard';
 
 export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(() => {
@@ -409,6 +410,7 @@ export default function App() {
       setMikrotikSessions([]);
       setOltOnus([]);
       setNetworkSummary(undefined);
+      clearSensitiveLocalCaches();
       void loadAuthStatus();
     });
     return () => setOnUnauthorized(null);
@@ -430,6 +432,7 @@ export default function App() {
     setMikrotikSessions([]);
     setOltOnus([]);
     setNetworkSummary(undefined);
+    clearSensitiveLocalCaches();
     try {
       if (window.location.hash) {
         window.history.replaceState(null, '', window.location.pathname + window.location.search);
@@ -453,8 +456,11 @@ export default function App() {
       const res = await api.createCustomer(payload);
       setCustomers((prev) => [res.customer, ...prev]);
       showToast(`Customer ${res.customer.name} added.`);
+      if (mikrotikSessions.length > 0 || oltOnus.length > 0) {
+        void loadPortalData(false);
+      }
     },
-    [showToast]
+    [loadPortalData, mikrotikSessions.length, oltOnus.length, showToast]
   );
 
   const handleUpdateCustomer = useCallback(
@@ -462,8 +468,11 @@ export default function App() {
       const res = await api.updateCustomer(id, payload);
       setCustomers((prev) => prev.map((c) => (c.id === res.customer.id ? res.customer : c)));
       showToast(`Customer ${res.customer.name} updated.`);
+      if (mikrotikSessions.length > 0 || oltOnus.length > 0) {
+        void loadPortalData(false);
+      }
     },
-    [showToast]
+    [loadPortalData, mikrotikSessions.length, oltOnus.length, showToast]
   );
 
   const handleDeleteCustomer = useCallback(
@@ -834,17 +843,33 @@ export default function App() {
   useEffect(() => {
     if (!employee) return;
     const hasPullApi =
-      (networkSummary?.mikrotikConfigured && networkSummary.mikrotikMode === 'rest') ||
-      (networkSummary?.oltConfigured && networkSummary.oltMode === 'api');
+      (networkSummary?.mikrotikConfigured &&
+        (networkSummary.mikrotikMode === 'rest' ||
+          networkSummary.mikrotikMode === 'native' ||
+          networkSummary.mikrotikMode === 'hybrid')) ||
+      (networkSummary?.oltConfigured &&
+        (networkSummary.oltMode === 'snmp' || networkSummary.oltMode === 'api'));
     const shouldPoll =
       Boolean(notifPrefs.enabled) ||
       Boolean(networkSummary?.mikrotikConfigured) ||
       Boolean(networkSummary?.oltConfigured) ||
       activeSection === 'oltDashboard' ||
-      activeSection === 'networkDiagram';
+      activeSection === 'networkDiagram' ||
+      activeSection === 'mikrotik';
     if (!shouldPoll) return;
 
-    const intervalMs = notifPrefs.enabled ? 20_000 : 30_000;
+    const baseIntervalMs = notifPrefs.enabled ? 20_000 : 30_000;
+    const mkPollMs =
+      networkSummary?.mikrotikConfigured && networkSummary.mikrotikPollingSec
+        ? Math.max(3_000, networkSummary.mikrotikPollingSec * 1000)
+        : null;
+    const intervalMs =
+      mkPollMs &&
+      (activeSection === 'mikrotik' ||
+        activeSection === 'oltDashboard' ||
+        activeSection === 'networkDiagram')
+        ? Math.min(baseIntervalMs, mkPollMs)
+        : baseIntervalMs;
     const timer = window.setInterval(async () => {
       try {
         const data = await api.getPortalData(Boolean(hasPullApi));
@@ -869,6 +894,7 @@ export default function App() {
     employee,
     networkSummary?.mikrotikConfigured,
     networkSummary?.mikrotikMode,
+    networkSummary?.mikrotikPollingSec,
     networkSummary?.oltConfigured,
     networkSummary?.oltMode,
     notifPrefs.enabled,
