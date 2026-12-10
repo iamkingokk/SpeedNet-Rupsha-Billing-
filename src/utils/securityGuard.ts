@@ -15,6 +15,35 @@ export function clearSensitiveLocalCaches(): void {
 
 let guardInstalled = false;
 
+export interface SecurityKeyEventLike {
+  key?: unknown;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+}
+
+export function shouldBlockSecurityKeyEvent(e: SecurityKeyEventLike | null | undefined): boolean {
+  if (!e || typeof e.key !== 'string') {
+    return false;
+  }
+
+  const key = e.key.toUpperCase();
+  const ctrlOrMeta = Boolean(e.ctrlKey || e.metaKey);
+  const isF12 = key === 'F12';
+  const isDevShortcut =
+    ctrlOrMeta &&
+    Boolean(e.shiftKey) &&
+    (key === 'I' || key === 'J' || key === 'C' || key === 'K');
+  const isMacDevShortcut =
+    Boolean(e.metaKey) &&
+    Boolean(e.altKey) &&
+    (key === 'I' || key === 'J' || key === 'C' || key === 'U');
+  const isViewSource = ctrlOrMeta && !e.shiftKey && key === 'U';
+
+  return isF12 || isDevShortcut || isMacDevShortcut || isViewSource;
+}
+
 /**
  * Installs client-side DevTools / View-Source inspection deterrents while
  * preserving normal copy/paste inside input fields and textareas.
@@ -39,18 +68,7 @@ export function installClientSecurityGuard(): void {
   });
 
   document.addEventListener('keydown', (e) => {
-    const key = e.key.toUpperCase();
-    const ctrlOrMeta = e.ctrlKey || e.metaKey;
-    const isF12 = e.key === 'F12';
-    const isDevShortcut =
-      ctrlOrMeta &&
-      e.shiftKey &&
-      (key === 'I' || key === 'J' || key === 'C' || key === 'K');
-    const isMacDevShortcut =
-      e.metaKey && e.altKey && (key === 'I' || key === 'J' || key === 'C' || key === 'U');
-    const isViewSource = ctrlOrMeta && !e.shiftKey && key === 'U';
-
-    if (isF12 || isDevShortcut || isMacDevShortcut || isViewSource) {
+    if (shouldBlockSecurityKeyEvent(e)) {
       e.preventDefault();
       e.stopPropagation();
     }
