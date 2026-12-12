@@ -1,6 +1,8 @@
 import {
   ArrowDown,
   ArrowUp,
+  Bell,
+  BellOff,
   ChevronDown,
   ChevronRight,
   Crosshair,
@@ -11,11 +13,14 @@ import {
   Maximize2,
   MessageCircle,
   Minus,
+  Move,
   Network,
+  Palette,
   Phone,
   Plus,
   Radio,
   RefreshCw,
+  RotateCcw,
   Router,
   Ruler,
   Save,
@@ -30,8 +35,11 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   Customer,
+  CustomerStatus,
+  DiagramNodePosition,
   MikrotikSession,
   NetworkConnectionSummary,
+  NetworkDiagramConfig,
   PonArea,
   PonGroup,
   PonTjBox,
@@ -48,6 +56,8 @@ import {
 import { formatBytesCompact, formatDbm, formatDistanceMeters } from '../utils/network';
 import {
   buildNetworkTopologyGraph,
+  FIBER_CORE_COLORS,
+  resolveCoreColorInfo,
   type TopologyNode,
   type TopologyStatusFilter,
   type TopologyVisualStatus,
@@ -61,11 +71,30 @@ interface NetworkDiagramViewProps {
   areas?: PonArea[];
   tjBoxes?: PonTjBox[];
   mikrotikSessions: MikrotikSession[];
-  oltOnus: VsolOnuRecord[];
+  oltOnus?: VsolOnuRecord[];
+  networkDiagram?: NetworkDiagramConfig;
   networkSummary?: NetworkConnectionSummary;
   referenceDate: string;
   onSyncNow?: () => Promise<void>;
-  onCreatePon?: (payload: { name: string; description?: string }) => Promise<void>;
+  onSaveDiagramConfig?: (
+    patch: Partial<NetworkDiagramConfig>,
+    successMsg?: string
+  ) => Promise<void>;
+  onCreatePon?: (payload: {
+    name: string;
+    description?: string;
+    measuredPowerDbm?: number;
+    coreColor?: string;
+  }) => Promise<void>;
+  onUpdatePon?: (
+    id: string,
+    payload: {
+      name: string;
+      description?: string;
+      measuredPowerDbm?: number | null;
+      coreColor?: string | null;
+    }
+  ) => Promise<void>;
   onCreateTjBox?: (payload: {
     ponId: string;
     name: string;
@@ -74,6 +103,7 @@ interface NetworkDiagramViewProps {
     splitterRatio?: string;
     oltToTjMeters?: number;
     measuredPowerDbm?: number;
+    coreColor?: string;
   }) => Promise<void>;
   onUpdateTjBox?: (
     id: string,
@@ -85,9 +115,35 @@ interface NetworkDiagramViewProps {
       splitterRatio?: string | null;
       oltToTjMeters?: number | null;
       measuredPowerDbm?: number | null;
+      coreColor?: string | null;
     }
   ) => Promise<void>;
   onDeleteTjBox?: (id: string) => Promise<void>;
+  onUpdateCustomer?: (
+    id: string,
+    payload: {
+      custId: string;
+      name: string;
+      mobile: string;
+      packageName: string;
+      netBill: number;
+      balance: number;
+      expDate: string;
+      status: CustomerStatus;
+      ponId?: string;
+      area?: string;
+      tjNumber?: string;
+      oltToTjMeters?: number | null;
+      tjDistanceMeters?: number | null;
+      pppoeUsername?: string;
+      onuMac?: string;
+      manualPowerDbm?: number | null;
+      fiberCoreColor?: string | null;
+      linkDownSmsEnabled?: boolean;
+      lastPaymentDate?: string;
+      isNewConnection?: boolean;
+    }
+  ) => Promise<void>;
   onAssignCustomers?: (payload: {
     customerIds: string[];
     ponId: string;
@@ -95,21 +151,9 @@ interface NetworkDiagramViewProps {
     tjNumber?: string;
     oltToTjMeters?: number;
     tjDistanceMeters?: number;
+    manualPowerDbm?: number | null;
+    fiberCoreColor?: string | null;
   }) => Promise<void>;
-  onUpdateOnuLocation?: (
-    onuId: string,
-    payload: {
-      customerId?: string;
-      ponId?: string;
-      ponPort?: string;
-      area?: string;
-      tjNumber?: string;
-      oltToTjMeters?: number | null;
-      tjDistanceMeters?: number | null;
-      distanceMeters?: number | null;
-    }
-  ) => Promise<void>;
-  onOpenOltDashboard?: () => void;
   onOpenPonView?: () => void;
   onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
 }
@@ -166,17 +210,19 @@ export function NetworkDiagramView({
   areas = [],
   tjBoxes = [],
   mikrotikSessions,
-  oltOnus,
+  oltOnus = [],
+  networkDiagram,
   networkSummary,
   referenceDate,
   onSyncNow,
+  onSaveDiagramConfig,
   onCreatePon,
+  onUpdatePon,
   onCreateTjBox,
   onUpdateTjBox,
   onDeleteTjBox,
+  onUpdateCustomer,
   onAssignCustomers,
-  onUpdateOnuLocation,
-  onOpenOltDashboard,
   onOpenPonView,
   onOpenWhatsApp,
 }: NetworkDiagramViewProps) {
@@ -196,6 +242,12 @@ export function NetworkDiagramView({
   const [collapsedNodeIds, setCollapsedNodeIds] = useState<string[]>([]);
   const [expandedOverflowBranchIds, setExpandedOverflowBranchIds] = useState<string[]>([]);
   const [syncing, setSyncing] = useState(false);
+
+  // Manual Arrange / Drag-and-Drop layout state
+  const [arrangeMode, setArrangeMode] = useState(false);
+  const [draftPositions, setDraftPositions] = useState<Record<string, DiagramNodePosition>>({});
+  const [savingLayout, setSavingLayout] = useState(false);
+  const [coreLegendOpen, setCoreLegendOpen] = useState(false);
 
   // Camera pan/zoom state
   const [zoom, setZoom] = useState<number>(0.88);
@@ -221,17 +273,38 @@ export function NetworkDiagramView({
   const [tjRatio, setTjRatio] = useState('1:8');
   const [tjOltDist, setTjOltDist] = useState('');
   const [tjMeasuredPower, setTjMeasuredPower] = useState('');
+  const [tjCoreColor, setTjCoreColor] = useState('');
   const [tjSaving, setTjSaving] = useState(false);
   const [tjError, setTjError] = useState<string | null>(null);
 
-  // Quick ONU location/distance edit state inside Inspector
+  // OLT Root manual power & label edit state
+  const [oltEditOpen, setOltEditOpen] = useState(false);
+  const [oltLabelInput, setOltLabelInput] = useState(networkDiagram?.oltLabel || 'OLT-01');
+  const [oltPowerInput, setOltPowerInput] = useState(
+    networkDiagram?.oltPowerDbm !== undefined && networkDiagram?.oltPowerDbm !== null
+      ? String(networkDiagram.oltPowerDbm)
+      : ''
+  );
+  const [oltEditSaving, setOltEditSaving] = useState(false);
+
+  // PON manual power & core color edit state
+  const [ponEditOpen, setPonEditOpen] = useState(false);
+  const [ponNameEdit, setPonNameEdit] = useState('');
+  const [ponDescEdit, setPonDescEdit] = useState('');
+  const [ponPowerInput, setPonPowerInput] = useState('');
+  const [ponCoreColorInput, setPonCoreColorInput] = useState('');
+  const [ponEditSaving, setPonEditSaving] = useState(false);
+
+  // Quick customer fiber / power / core color / alert edit state inside Inspector
   const [onuEditOpen, setOnuEditOpen] = useState(false);
   const [editPonId, setEditPonId] = useState('');
   const [editArea, setEditArea] = useState('');
   const [editTjNumber, setEditTjNumber] = useState('');
   const [editOltToTj, setEditOltToTj] = useState('');
   const [editTjToUser, setEditTjToUser] = useState('');
-  const [editTotalDist, setEditTotalDist] = useState('');
+  const [editManualPowerDbm, setEditManualPowerDbm] = useState('');
+  const [editFiberCoreColor, setEditFiberCoreColor] = useState('');
+  const [editLinkDownSms, setEditLinkDownSms] = useState(false);
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
 
@@ -255,6 +328,18 @@ export function NetworkDiagramView({
   const [assignError, setAssignError] = useState<string | null>(null);
   const [tjUserSearch, setTjUserSearch] = useState('');
 
+  useEffect(() => {
+    setDraftPositions({});
+  }, [networkDiagram?.positions]);
+
+  const effectivePositions = useMemo(
+    () => ({
+      ...(networkDiagram?.positions || {}),
+      ...draftPositions,
+    }),
+    [draftPositions, networkDiagram?.positions]
+  );
+
   const areaOptions = useMemo(
     () => collectUniqueAreaOptions({ customers, areas, tjBoxes, pons }),
     [areas, customers, pons, tjBoxes]
@@ -269,6 +354,11 @@ export function NetworkDiagramView({
         tjBoxes,
         mikrotikSessions,
         oltOnus,
+        networkDiagram: {
+          oltLabel: networkDiagram?.oltLabel,
+          oltPowerDbm: networkDiagram?.oltPowerDbm,
+          positions: effectivePositions,
+        },
         networkSummary,
         referenceDate,
         ponFilter,
@@ -286,8 +376,11 @@ export function NetworkDiagramView({
       areas,
       collapsedNodeIds,
       customers,
+      effectivePositions,
       expandedOverflowBranchIds,
       mikrotikSessions,
+      networkDiagram?.oltLabel,
+      networkDiagram?.oltPowerDbm,
       networkSummary,
       oltOnus,
       ponFilter,
@@ -482,6 +575,98 @@ export function NetworkDiagramView({
     setSearchCursor((idx + 1) % graph.matchingNodeIds.length);
   }
 
+  // Node drag-to-arrange pointer state
+  const nodeDragRef = useRef<{
+    active: boolean;
+    moved: boolean;
+    nodeId: string;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  }>({
+    active: false,
+    moved: false,
+    nodeId: '',
+    startX: 0,
+    startY: 0,
+    origX: 0,
+    origY: 0,
+  });
+
+  function handleNodePointerDown(e: React.PointerEvent<HTMLDivElement>, node: TopologyNode) {
+    if (!arrangeMode || node.kind === 'more') return;
+    if ((e.target as HTMLElement).closest('[data-diagram-control="true"]')) return;
+    e.stopPropagation();
+    nodeDragRef.current = {
+      active: true,
+      moved: false,
+      nodeId: node.id,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: node.x,
+      origY: node.y,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  }
+
+  function handleNodePointerMove(e: React.PointerEvent<HTMLDivElement>, node: TopologyNode) {
+    if (!arrangeMode || !nodeDragRef.current.active || nodeDragRef.current.nodeId !== node.id) {
+      return;
+    }
+    e.stopPropagation();
+    const rawDx = e.clientX - nodeDragRef.current.startX;
+    const rawDy = e.clientY - nodeDragRef.current.startY;
+    if (!nodeDragRef.current.moved && Math.hypot(rawDx, rawDy) >= 4) {
+      nodeDragRef.current.moved = true;
+    }
+    if (!nodeDragRef.current.moved) return;
+    const nextX = Math.max(12, Math.round(nodeDragRef.current.origX + rawDx / zoom));
+    const nextY = Math.max(12, Math.round(nodeDragRef.current.origY + rawDy / zoom));
+    setDraftPositions((prev) => ({
+      ...prev,
+      [node.id]: { x: nextX, y: nextY },
+    }));
+  }
+
+  function handleNodePointerUp(e: React.PointerEvent<HTMLDivElement>, node: TopologyNode) {
+    if (!nodeDragRef.current.active || nodeDragRef.current.nodeId !== node.id) return;
+    e.stopPropagation();
+    const { moved, startX, startY, origX, origY } = nodeDragRef.current;
+    nodeDragRef.current.active = false;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (!moved) {
+      handleSelectNode(node);
+      return;
+    }
+    const nextX = Math.max(12, Math.round(origX + (e.clientX - startX) / zoom));
+    const nextY = Math.max(12, Math.round(origY + (e.clientY - startY) / zoom));
+    if (onSaveDiagramConfig) {
+      setSavingLayout(true);
+      void onSaveDiagramConfig({
+        positions: {
+          ...(networkDiagram?.positions || {}),
+          ...draftPositions,
+          [node.id]: { x: nextX, y: nextY },
+        },
+      }).finally(() => setSavingLayout(false));
+    }
+  }
+
+  async function handleResetLayout() {
+    if (!onSaveDiagramConfig) return;
+    setSavingLayout(true);
+    setDraftPositions({});
+    try {
+      await onSaveDiagramConfig({ positions: {} }, 'Diagram layout reset to automatic tree.');
+      setHasAutoFit(false);
+    } finally {
+      setSavingLayout(false);
+    }
+  }
+
   function handleSelectNode(node: TopologyNode) {
     if (node.kind === 'more' && node.moreData) {
       toggleOverflowBranch(node.moreData.branchId);
@@ -489,8 +674,28 @@ export function NetworkDiagramView({
     }
     setSelectedNodeId(node.id);
     setOnuEditOpen(false);
+    setOltEditOpen(false);
+    setPonEditOpen(false);
     setEditError(null);
     setTjUserSearch('');
+    if (node.kind === 'olt' && node.oltData) {
+      setOltLabelInput(node.oltData.label || networkDiagram?.oltLabel || 'OLT-01');
+      setOltPowerInput(
+        node.oltData.oltPowerDbm !== null && node.oltData.oltPowerDbm !== undefined
+          ? String(node.oltData.oltPowerDbm)
+          : ''
+      );
+    }
+    if (node.kind === 'pon' && node.ponData) {
+      setPonNameEdit(node.ponData.ponName || '');
+      setPonDescEdit(node.ponData.description || '');
+      setPonPowerInput(
+        node.ponData.measuredPowerDbm !== null && node.ponData.measuredPowerDbm !== undefined
+          ? String(node.ponData.measuredPowerDbm)
+          : ''
+      );
+      setPonCoreColorInput(node.ponData.coreColor || '');
+    }
     if (node.kind === 'onu' && node.onuData) {
       const o = node.onuData;
       setEditPonId(o.ponId || pons[0]?.id || '');
@@ -498,7 +703,15 @@ export function NetworkDiagramView({
       setEditTjNumber(o.tjLabel || '');
       setEditOltToTj(o.oltToTjMeters !== null ? String(o.oltToTjMeters) : '');
       setEditTjToUser(o.tjDistanceMeters !== null ? String(o.tjDistanceMeters) : '');
-      setEditTotalDist(o.totalOltToUserMeters !== null ? String(o.totalOltToUserMeters) : '');
+      setEditManualPowerDbm(
+        o.manualPowerDbm !== null && o.manualPowerDbm !== undefined
+          ? String(o.manualPowerDbm)
+          : o.onuRxDbm !== null && o.onuRxDbm !== undefined
+            ? String(o.onuRxDbm)
+            : ''
+      );
+      setEditFiberCoreColor(o.fiberCoreColor || '');
+      setEditLinkDownSms(Boolean(o.customer?.linkDownSmsEnabled));
     }
   }
 
@@ -518,6 +731,7 @@ export function NetworkDiagramView({
     setTjRatio('1:8');
     setTjOltDist('');
     setTjMeasuredPower('');
+    setTjCoreColor('');
     setTjError(null);
     setTjModalOpen(true);
   }
@@ -535,6 +749,7 @@ export function NetworkDiagramView({
         ? String(tj.measuredPowerDbm)
         : ''
     );
+    setTjCoreColor(tj.coreColor || '');
     setTjError(null);
     setTjModalOpen(true);
   }
@@ -571,6 +786,7 @@ export function NetworkDiagramView({
           splitterRatio: tjRatio.trim() || null,
           oltToTjMeters: validDist !== undefined ? validDist : null,
           measuredPowerDbm: validPower !== undefined ? validPower : null,
+          coreColor: tjCoreColor.trim() || null,
         });
       } else if (onCreateTjBox) {
         await onCreateTjBox({
@@ -581,6 +797,7 @@ export function NetworkDiagramView({
           ...(tjRatio.trim() ? { splitterRatio: tjRatio.trim() } : {}),
           ...(validDist !== undefined ? { oltToTjMeters: validDist } : {}),
           ...(validPower !== undefined ? { measuredPowerDbm: validPower } : {}),
+          ...(tjCoreColor.trim() ? { coreColor: tjCoreColor.trim() } : {}),
         });
       }
       setTjModalOpen(false);
@@ -591,34 +808,97 @@ export function NetworkDiagramView({
     }
   }
 
-  async function handleSaveOnuLocation(e: React.FormEvent) {
+  async function handleSaveOltManual(e: React.FormEvent) {
     e.preventDefault();
-    if (!selectedNode || selectedNode.kind !== 'onu' || !selectedNode.onuData?.ledgerRow) return;
-    if (!onUpdateOnuLocation) return;
+    if (!onSaveDiagramConfig) return;
+    const parsedPower = oltPowerInput.trim() ? Number(oltPowerInput.trim()) : Number.NaN;
+    const validPower =
+      Number.isFinite(parsedPower) && parsedPower >= -60 && parsedPower <= 20
+        ? Number(parsedPower.toFixed(2))
+        : null;
+    setOltEditSaving(true);
+    try {
+      await onSaveDiagramConfig(
+        {
+          oltLabel: oltLabelInput.trim() || 'OLT-01',
+          oltPowerDbm: validPower,
+        },
+        'OLT name & manual power saved.'
+      );
+      setOltEditOpen(false);
+    } finally {
+      setOltEditSaving(false);
+    }
+  }
 
-    const onu = selectedNode.onuData.ledgerRow.onu;
+  async function handleSavePonManual(e: React.FormEvent) {
+    e.preventDefault();
+    if (!onUpdatePon || !selectedNode?.ponData?.portalPonId) return;
+    const parsedPower = ponPowerInput.trim() ? Number(ponPowerInput.trim()) : Number.NaN;
+    const validPower =
+      Number.isFinite(parsedPower) && parsedPower >= -60 && parsedPower <= 20
+        ? Number(parsedPower.toFixed(2))
+        : null;
+    setPonEditSaving(true);
+    try {
+      await onUpdatePon(selectedNode.ponData.portalPonId, {
+        name: ponNameEdit.trim() || selectedNode.ponData.ponName,
+        description: ponDescEdit.trim(),
+        measuredPowerDbm: validPower,
+        coreColor: ponCoreColorInput.trim() || null,
+      });
+      setPonEditOpen(false);
+    } finally {
+      setPonEditSaving(false);
+    }
+  }
+
+  async function handleSaveCustomerFiber(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedNode || selectedNode.kind !== 'onu' || !selectedNode.onuData?.customer) return;
+    if (!onUpdateCustomer) return;
+
+    const c = selectedNode.onuData.customer;
     const parsedOltToTj = editOltToTj.trim() ? Number(editOltToTj.trim()) : null;
     const parsedTjToUser = editTjToUser.trim() ? Number(editTjToUser.trim()) : null;
-    const parsedTotal = editTotalDist.trim() ? Number(editTotalDist.trim()) : null;
+    const parsedPower = editManualPowerDbm.trim() ? Number(editManualPowerDbm.trim()) : null;
+    const validPower =
+      parsedPower !== null && Number.isFinite(parsedPower) && parsedPower >= -60 && parsedPower <= 20
+        ? Number(parsedPower.toFixed(2))
+        : null;
 
     setEditSaving(true);
     setEditError(null);
     try {
-      await onUpdateOnuLocation(onu.id, {
-        ...(selectedNode.onuData.customer
-          ? { customerId: selectedNode.onuData.customer.id }
-          : {}),
+      await onUpdateCustomer(c.id, {
+        custId: c.custId,
+        name: c.name,
+        mobile: c.mobile,
+        packageName: c.packageName,
+        netBill: c.netBill,
+        balance: c.balance,
+        expDate: c.expDate,
+        status: c.status,
         ponId: editPonId || '',
-        ponPort: onu.ponPort,
         area: editArea.trim() || '',
         tjNumber: formatTjLabel(editTjNumber) || '',
-        oltToTjMeters: parsedOltToTj !== null && Number.isFinite(parsedOltToTj) ? Math.round(parsedOltToTj) : null,
-        tjDistanceMeters: parsedTjToUser !== null && Number.isFinite(parsedTjToUser) ? Math.round(parsedTjToUser) : null,
-        distanceMeters: parsedTotal !== null && Number.isFinite(parsedTotal) ? Math.round(parsedTotal) : null,
+        oltToTjMeters:
+          parsedOltToTj !== null && Number.isFinite(parsedOltToTj)
+            ? Math.round(parsedOltToTj)
+            : null,
+        tjDistanceMeters:
+          parsedTjToUser !== null && Number.isFinite(parsedTjToUser)
+            ? Math.round(parsedTjToUser)
+            : null,
+        pppoeUsername: c.pppoeUsername,
+        onuMac: c.onuMac,
+        manualPowerDbm: validPower,
+        fiberCoreColor: editFiberCoreColor.trim() || null,
+        linkDownSmsEnabled: editLinkDownSms,
       });
       setOnuEditOpen(false);
     } catch (err) {
-      setEditError(err instanceof Error ? err.message : 'Failed to update ONU location.');
+      setEditError(err instanceof Error ? err.message : 'Failed to update customer fiber details.');
     } finally {
       setEditSaving(false);
     }
@@ -762,8 +1042,8 @@ export function NetworkDiagramView({
                   (n) => n.kind === 'pon' && ((n.ponData?.onlineOnus ?? 0) > 0 || (n.ponData?.totalOnus ?? 0) > 0)
                 ).length
               }
-              /{graph.stats.ponCount} Active PON · {graph.stats.tjCount} TJ/Splitters ·{' '}
-              {graph.stats.onuCount} ONUs
+              /{graph.stats.ponCount} PON · {graph.stats.tjCount} TJ/Splitters ·{' '}
+              {graph.stats.onuCount} Users
             </span>
           </div>
 
@@ -799,6 +1079,33 @@ export function NetworkDiagramView({
 
             <button
               type="button"
+              onClick={() => setArrangeMode((v) => !v)}
+              title="Toggle drag-and-drop manual node arrangement"
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-bold transition-colors ${
+                arrangeMode
+                  ? 'bg-amber-500 text-white border-amber-500 shadow-sm'
+                  : 'bg-white/85 dark:bg-slate-800/85 border-slate-200/80 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 hover:bg-white'
+              }`}
+            >
+              <Move className="h-3.5 w-3.5" />
+              <span>{arrangeMode ? (savingLayout ? 'Saving...' : 'Arrange ON') : 'Arrange Nodes'}</span>
+            </button>
+
+            {Object.keys(effectivePositions).length > 0 && onSaveDiagramConfig && (
+              <button
+                type="button"
+                disabled={savingLayout}
+                onClick={() => void handleResetLayout()}
+                title="Reset manual positions back to auto tree"
+                className="inline-flex items-center gap-1 rounded-xl bg-white/85 dark:bg-slate-800/85 border border-slate-200/80 dark:border-slate-700/80 px-2.5 py-1.5 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-white transition-colors disabled:opacity-60"
+              >
+                <RotateCcw className="h-3.5 w-3.5 text-slate-500" />
+                <span className="hidden lg:inline">Reset Layout</span>
+              </button>
+            )}
+
+            <button
+              type="button"
               onClick={() => setSearchOpen((v) => !v)}
               title="Search Node"
               className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-bold transition-colors ${
@@ -830,16 +1137,6 @@ export function NetworkDiagramView({
               >
                 <Plus className="h-3.5 w-3.5" />
                 Add TJ / Splitter
-              </button>
-            )}
-
-            {onOpenOltDashboard && (
-              <button
-                type="button"
-                onClick={onOpenOltDashboard}
-                className="hidden sm:inline-flex items-center gap-1 rounded-xl bg-emerald-600/12 border border-emerald-500/30 px-2.5 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-600/20"
-              >
-                OLT Ledger
               </button>
             )}
           </div>
@@ -1014,13 +1311,14 @@ export function NetworkDiagramView({
           return (
             <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-200/60 dark:border-slate-700/50">
               <span className="text-[11px] font-extrabold uppercase tracking-wide text-slate-500 dark:text-slate-400 mr-1">
-                OLT Ports ({activeCount}/{ponPortNodes.length} Active):
+                PON Branches ({activeCount}/{ponPortNodes.length} Active):
               </span>
               {ponPortNodes.map((pon) => {
                 const pd = pon.ponData!;
                 const isOnline = pd.onlineOnus > 0;
                 const hasAnyOnu = pd.totalOnus > 0;
                 const isFocused = ponFilter === pd.branchId || selectedNodeId === pon.id;
+                const ponColor = resolveCoreColorInfo(pd.coreColor);
                 return (
                   <button
                     key={`strip-${pon.id}`}
@@ -1036,8 +1334,8 @@ export function NetworkDiagramView({
                     }}
                     title={
                       hasAnyOnu
-                        ? `${pon.title}: ${pd.totalOnus} ONUs Connected (${pd.onlineOnus} Online)`
-                        : `${pon.title}: 0 ONUs Connected (Idle)`
+                        ? `${pon.title}: ${pd.totalOnus} Users Connected (${pd.onlineOnus} Online)`
+                        : `${pon.title}: 0 Users Connected`
                     }
                     className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-bold transition-all ${
                       isFocused
@@ -1049,7 +1347,12 @@ export function NetworkDiagramView({
                             : 'border-slate-200/90 dark:border-slate-700 bg-white/70 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400 hover:border-slate-400'
                     }`}
                   >
-                    {isOnline ? (
+                    {ponColor ? (
+                      <span
+                        className="h-2.5 w-2.5 rounded-full shrink-0 border border-white/80 dark:border-slate-900"
+                        style={{ backgroundColor: ponColor.hex }}
+                      />
+                    ) : isOnline ? (
                       <span className="relative flex h-2 w-2 shrink-0">
                         <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
                         <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
@@ -1063,7 +1366,7 @@ export function NetworkDiagramView({
                     )}
                     <span className="font-mono-num">{pd.ponPort || pd.ponName}</span>
                     <span className="font-mono-num opacity-85">
-                      · {pd.totalOnus > 0 ? `${pd.totalOnus} ONU` : '0 ONU'}
+                      · {pd.totalOnus} Users
                     </span>
                   </button>
                 );
@@ -1098,10 +1401,10 @@ export function NetworkDiagramView({
             <div className="absolute inset-x-0 top-6 z-10 flex justify-center px-4 pointer-events-none">
               <div className="pointer-events-auto rounded-2xl bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 px-4 py-3 text-center shadow-lg max-w-md">
                 <p className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                  No PON / TJ / ONU branches match your current filters.
+                  No PON / TJ / Customer branches match your current filters.
                 </p>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                  Reset PON/Area/Status filters or add a TJ Box / load OLT ONUs to see branches.
+                  Reset PON/Area/Status filters or add a TJ Box / assign customers to see branches.
                 </p>
                 <button
                   type="button"
@@ -1115,6 +1418,12 @@ export function NetworkDiagramView({
                   Reset Filters
                 </button>
               </div>
+            </div>
+          )}
+
+          {arrangeMode && (
+            <div className="pointer-events-none absolute top-3.5 left-1/2 -translate-x-1/2 z-20 rounded-full bg-amber-500/95 px-3.5 py-1 text-[11px] font-extrabold text-white shadow-lg">
+              Arrange Mode ON — Drag any node card to reposition &amp; auto-save
             </div>
           )}
 
@@ -1138,9 +1447,14 @@ export function NetworkDiagramView({
                 const hasHighlight = highlightedNodeIdSet.size > 0;
                 const isEdgeHighlighted =
                   highlightedNodeIdSet.has(edge.fromId) && highlightedNodeIdSet.has(edge.toId);
-                const strokeColor = getEdgeStrokeColor(edge.status, isEdgeHighlighted);
+                const strokeColor =
+                  edge.coreColor || getEdgeStrokeColor(edge.status, isEdgeHighlighted);
                 const midX = (edge.x1 + edge.x2) / 2;
                 const midY = (edge.y1 + edge.y2) / 2;
+                const edgeBadgeText =
+                  edge.label && edge.coreLabel && edge.label.startsWith(edge.coreLabel)
+                    ? edge.label
+                    : [edge.coreLabel, edge.label].filter(Boolean).join(' · ');
 
                 return (
                   <g
@@ -1152,23 +1466,23 @@ export function NetworkDiagramView({
                       d={edge.pathD}
                       fill="none"
                       stroke={strokeColor}
-                      strokeWidth={isEdgeHighlighted ? 3 : 2}
+                      strokeWidth={isEdgeHighlighted ? 3.5 : edge.coreColor ? 2.6 : 2}
                       strokeDasharray={edge.status === 'neutral' ? '5 4' : undefined}
                       strokeLinecap="round"
                     />
-                    {showCableLabels && edge.label && (
+                    {showCableLabels && edgeBadgeText && (
                       <g transform={`translate(${Math.round(midX)}, ${Math.round(midY)})`}>
                         <rect
-                          x={-22}
+                          x={-Math.max(24, edgeBadgeText.length * 3.6 + 8)}
                           y={-9}
-                          width={44}
+                          width={Math.max(48, edgeBadgeText.length * 7.2 + 16)}
                           height={18}
                           rx={6}
                           fill="#ffffff"
-                          fillOpacity={0.92}
+                          fillOpacity={0.94}
                           stroke={strokeColor}
-                          strokeOpacity={0.35}
-                          strokeWidth={1}
+                          strokeOpacity={0.55}
+                          strokeWidth={1.2}
                         />
                         <text
                           textAnchor="middle"
@@ -1177,7 +1491,7 @@ export function NetworkDiagramView({
                           fontWeight={700}
                           fill="#334155"
                         >
-                          {edge.label}
+                          {edgeBadgeText}
                         </text>
                       </g>
                     )}
@@ -1232,17 +1546,28 @@ export function NetworkDiagramView({
                             ? 'border-amber-300 dark:border-amber-600/70 shadow-sm'
                             : 'border-slate-200 dark:border-slate-700 shadow-xs';
 
+              const nodeCoreColor = resolveCoreColorInfo(
+                node.ponData?.coreColor || node.tjData?.coreColor || node.onuData?.fiberCoreColor
+              );
+
               return (
                 <div
                   key={node.id}
                   data-diagram-node="true"
+                  data-node-id={node.id}
                   role="button"
                   tabIndex={0}
                   onMouseEnter={() => setHoveredNodeId(node.id)}
                   onMouseLeave={() => setHoveredNodeId((prev) => (prev === node.id ? null : prev))}
+                  onPointerDown={(e) => handleNodePointerDown(e, node)}
+                  onPointerMove={(e) => handleNodePointerMove(e, node)}
+                  onPointerUp={(e) => handleNodePointerUp(e, node)}
+                  onPointerCancel={(e) => handleNodePointerUp(e, node)}
                   onClick={(e) => {
                     e.stopPropagation();
-                    handleSelectNode(node);
+                    if (!arrangeMode) {
+                      handleSelectNode(node);
+                    }
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
@@ -1256,7 +1581,9 @@ export function NetworkDiagramView({
                     width: node.width,
                     height: node.height,
                   }}
-                  className={`absolute flex items-center gap-2.5 rounded-2xl border bg-white/95 dark:bg-slate-900/95 px-2.5 py-2 text-left transition-all cursor-pointer hover:border-blue-500 ${cardBorderClass} ${
+                  className={`absolute flex items-center gap-2.5 rounded-2xl border bg-white/95 dark:bg-slate-900/95 px-2.5 py-2 text-left transition-all ${
+                    arrangeMode ? 'cursor-move' : 'cursor-pointer'
+                  } hover:border-blue-500 ${cardBorderClass} ${
                     isDimmed ? 'opacity-40' : 'opacity-100'
                   }`}
                 >
@@ -1285,6 +1612,13 @@ export function NetworkDiagramView({
                   {/* Node Title & Subline */}
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 min-w-0">
+                      {nodeCoreColor && (
+                        <span
+                          title={`Core: ${nodeCoreColor.shortLabel} ${nodeCoreColor.name}`}
+                          className="h-2.5 w-2.5 rounded-full shrink-0 border border-slate-300 dark:border-slate-700"
+                          style={{ backgroundColor: nodeCoreColor.hex }}
+                        />
+                      )}
                       <p className="text-xs font-extrabold text-slate-900 dark:text-white truncate leading-tight">
                         {node.title}
                       </p>
@@ -1413,9 +1747,9 @@ export function NetworkDiagramView({
                     key={`mini-${edge.id}`}
                     d={edge.pathD}
                     fill="none"
-                    stroke={getEdgeStrokeColor(edge.status, false)}
+                    stroke={edge.coreColor || getEdgeStrokeColor(edge.status, false)}
                     strokeWidth={Math.max(4, graph.bounds.width / 180)}
-                    strokeOpacity={0.75}
+                    strokeOpacity={0.78}
                   />
                 ))}
                 {graph.nodes.map((node) => (
@@ -1455,26 +1789,51 @@ export function NetworkDiagramView({
             </div>
           </div>
 
-          {/* Floating Bottom-Right Legend & Zoom Readout */}
+          {/* Floating Bottom-Right Legend & Core Color Guide + Zoom Readout */}
           <div
             data-diagram-control="true"
-            className="absolute bottom-3.5 right-3.5 z-20 flex items-center gap-2 rounded-2xl border border-slate-200/90 dark:border-slate-700/80 bg-white/95 dark:bg-slate-900/95 px-3 py-1.5 shadow-lg text-[10.5px] font-bold text-slate-600 dark:text-slate-300"
+            className="absolute bottom-3.5 right-3.5 z-20 flex flex-col items-end gap-2"
           >
-            <span className="inline-flex items-center gap-1">
-              <span className="h-2 w-2 rounded-full bg-emerald-500" />
-              Online
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="h-2 w-2 rounded-full bg-amber-500" />
-              Weak
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="h-2 w-2 rounded-full bg-rose-500" />
-              LOS/Crit
-            </span>
-            <span className="font-mono-num pl-1.5 border-l border-slate-200 dark:border-slate-700 text-slate-500">
-              {Math.round(zoom * 100)}%
-            </span>
+            {coreLegendOpen && (
+              <div className="rounded-2xl border border-slate-200/90 dark:border-slate-700/80 bg-white/95 dark:bg-slate-900/95 p-2.5 shadow-xl grid grid-cols-3 gap-1.5 text-[10px] font-bold text-slate-700 dark:text-slate-200">
+                {FIBER_CORE_COLORS.map((c) => (
+                  <span key={c.id} className="inline-flex items-center gap-1.5">
+                    <span
+                      className="h-2.5 w-2.5 rounded-full border border-slate-300 dark:border-slate-600 shrink-0"
+                      style={{ backgroundColor: c.hex }}
+                    />
+                    <span>
+                      {c.shortLabel} {c.name}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            )}
+            <div className="flex items-center gap-2 rounded-2xl border border-slate-200/90 dark:border-slate-700/80 bg-white/95 dark:bg-slate-900/95 px-3 py-1.5 shadow-lg text-[10.5px] font-bold text-slate-600 dark:text-slate-300">
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                Online
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-amber-500" />
+                Weak
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-rose-500" />
+                Offline/Crit
+              </span>
+              <button
+                type="button"
+                onClick={() => setCoreLegendOpen((v) => !v)}
+                className="inline-flex items-center gap-1 pl-1.5 border-l border-slate-200 dark:border-slate-700 text-indigo-700 dark:text-indigo-300 hover:underline"
+              >
+                <Palette className="h-3 w-3" />
+                Cores
+              </button>
+              <span className="font-mono-num pl-1.5 border-l border-slate-200 dark:border-slate-700 text-slate-500">
+                {Math.round(zoom * 100)}%
+              </span>
+            </div>
           </div>
         </div>
 
@@ -1522,14 +1881,14 @@ export function NetworkDiagramView({
               <div className="space-y-3">
                 <div className="grid grid-cols-2 gap-2.5 text-xs">
                   <div className="rounded-xl bg-slate-50 dark:bg-slate-800/80 p-3 border border-slate-200/80 dark:border-slate-700/70">
-                    <p className="text-[11px] font-semibold text-slate-500">Total ONUs</p>
+                    <p className="text-[11px] font-semibold text-slate-500">Total Users</p>
                     <p className="font-mono-num text-lg font-extrabold text-slate-900 dark:text-white">
                       {selectedNode.oltData.totalOnus}
                     </p>
                   </div>
                   <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/30 p-3 border border-emerald-200/80 dark:border-emerald-800/50">
                     <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-                      Online ONUs
+                      Online Users
                     </p>
                     <p className="font-mono-num text-lg font-extrabold text-emerald-700 dark:text-emerald-300">
                       {selectedNode.oltData.onlineOnus}
@@ -1537,7 +1896,7 @@ export function NetworkDiagramView({
                   </div>
                   <div className="rounded-xl bg-rose-50 dark:bg-rose-950/30 p-3 border border-rose-200/80 dark:border-rose-800/50">
                     <p className="text-[11px] font-semibold text-rose-700 dark:text-rose-300">
-                      Offline / LOS
+                      Offline
                     </p>
                     <p className="font-mono-num text-lg font-extrabold text-rose-700 dark:text-rose-300">
                       {selectedNode.oltData.offlineOrLos}
@@ -1545,10 +1904,13 @@ export function NetworkDiagramView({
                   </div>
                   <div className="rounded-xl bg-sky-50 dark:bg-sky-950/30 p-3 border border-sky-200/80 dark:border-sky-800/50">
                     <p className="text-[11px] font-semibold text-sky-700 dark:text-sky-300">
-                      PON / TJ Count
+                      Manual OLT Power
                     </p>
                     <p className="font-mono-num text-sm font-extrabold text-sky-700 dark:text-sky-300 mt-0.5">
-                      {selectedNode.oltData.ponCount} PON · {selectedNode.oltData.tjCount} TJ
+                      {selectedNode.oltData.oltPowerDbm !== null &&
+                      selectedNode.oltData.oltPowerDbm !== undefined
+                        ? formatDbm(selectedNode.oltData.oltPowerDbm)
+                        : 'Not Set'}
                     </p>
                   </div>
                 </div>
@@ -1563,16 +1925,70 @@ export function NetworkDiagramView({
                       Add PON
                     </button>
                   )}
-                  {onOpenOltDashboard && (
+                  {onSaveDiagramConfig && (
                     <button
                       type="button"
-                      onClick={onOpenOltDashboard}
-                      className="flex-1 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                      onClick={() => setOltEditOpen((v) => !v)}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
                     >
-                      OLT Dashboard
+                      <Edit3 className="h-3.5 w-3.5" />
+                      Edit OLT Power
                     </button>
                   )}
                 </div>
+                {oltEditOpen && onSaveDiagramConfig && (
+                  <form
+                    onSubmit={handleSaveOltManual}
+                    className="rounded-2xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 p-3 space-y-2.5 text-xs"
+                  >
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                          OLT Label
+                        </label>
+                        <input
+                          type="text"
+                          value={oltLabelInput}
+                          onChange={(e) => setOltLabelInput(e.target.value)}
+                          placeholder="OLT-01"
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-bold"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                          Manual Power (dBm)
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min={-60}
+                          max={20}
+                          value={oltPowerInput}
+                          onChange={(e) => setOltPowerInput(e.target.value)}
+                          placeholder="+4.50"
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-mono-num"
+                        />
+                      </div>
+                    </div>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setOltEditOpen(false)}
+                        className="flex-1 rounded-lg border border-slate-300 dark:border-slate-600 px-2.5 py-1.5 text-xs font-bold"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={oltEditSaving}
+                        className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-bold text-white"
+                      >
+                        <Save className="h-3 w-3" />
+                        {oltEditSaving ? 'Saving...' : 'Save OLT'}
+                      </button>
+                    </div>
+                  </form>
+                )}
               </div>
             )}
 
@@ -1601,24 +2017,37 @@ export function NetworkDiagramView({
                     {selectedNode.ponData.onlineOnus > 0
                       ? 'PON Port Active'
                       : selectedNode.ponData.totalOnus > 0
-                        ? 'PON Port Down / LOS'
-                        : 'PON Port Idle'}
+                        ? 'PON Offline'
+                        : 'PON Port Ready'}
                   </span>
                   <span className="font-mono-num">
-                    {selectedNode.ponData.totalOnus} ONU{selectedNode.ponData.totalOnus === 1 ? '' : 's'} Connected
+                    {selectedNode.ponData.totalOnus} User{selectedNode.ponData.totalOnus === 1 ? '' : 's'}
                   </span>
                 </div>
                 <div className="grid grid-cols-2 gap-2.5 text-xs">
                   <div className="rounded-xl bg-slate-50 dark:bg-slate-800/80 p-3 border border-slate-200/80 dark:border-slate-700/70">
-                    <p className="text-[11px] font-semibold text-slate-500">ONUs Active / Total</p>
+                    <p className="text-[11px] font-semibold text-slate-500">Users Online / Total</p>
                     <p className="font-mono-num text-base font-extrabold text-slate-900 dark:text-white">
                       {selectedNode.ponData.onlineOnus}/{selectedNode.ponData.totalOnus} Online
                     </p>
                   </div>
                   <div className="rounded-xl bg-slate-50 dark:bg-slate-800/80 p-3 border border-slate-200/80 dark:border-slate-700/70">
-                    <p className="text-[11px] font-semibold text-slate-500">Avg ONU Rx</p>
-                    <p className="font-mono-num text-base font-extrabold text-slate-900 dark:text-white">
-                      {formatDbm(selectedNode.ponData.avgOnuRxDbm)}
+                    <p className="text-[11px] font-semibold text-slate-500">PON Power / Core</p>
+                    <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5 mt-0.5">
+                      {resolveCoreColorInfo(selectedNode.ponData.coreColor) && (
+                        <span
+                          className="h-3 w-3 rounded-full shrink-0 border border-slate-300"
+                          style={{
+                            backgroundColor: resolveCoreColorInfo(selectedNode.ponData.coreColor)!.hex,
+                          }}
+                        />
+                      )}
+                      <span>
+                        {selectedNode.ponData.measuredPowerDbm !== null &&
+                        selectedNode.ponData.measuredPowerDbm !== undefined
+                          ? formatDbm(selectedNode.ponData.measuredPowerDbm)
+                          : formatDbm(selectedNode.ponData.avgOnuRxDbm)}
+                      </span>
                     </p>
                   </div>
                 </div>
@@ -1651,6 +2080,16 @@ export function NetworkDiagramView({
                       Add TJ in PON
                     </button>
                   )}
+                  {onUpdatePon && selectedNode.ponData.portalPonId && (
+                    <button
+                      type="button"
+                      onClick={() => setPonEditOpen((v) => !v)}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 px-3 py-2 text-xs font-bold"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                      Power &amp; Core
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() =>
@@ -1662,9 +2101,68 @@ export function NetworkDiagramView({
                     }
                     className="flex-1 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
                   >
-                    {ponFilter === selectedNode.ponData.branchId ? 'Show All PONs' : 'Focus This PON'}
+                    {ponFilter === selectedNode.ponData.branchId ? 'Show All PONs' : 'Focus PON'}
                   </button>
                 </div>
+
+                {ponEditOpen && onUpdatePon && selectedNode.ponData.portalPonId && (
+                  <form
+                    onSubmit={handleSavePonManual}
+                    className="rounded-2xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 p-3 space-y-2.5 text-xs"
+                  >
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                          PON Power (dBm)
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min={-60}
+                          max={20}
+                          value={ponPowerInput}
+                          onChange={(e) => setPonPowerInput(e.target.value)}
+                          placeholder="+3.20"
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-mono-num"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                          Feeder Core Color
+                        </label>
+                        <select
+                          value={ponCoreColorInput}
+                          onChange={(e) => setPonCoreColorInput(e.target.value)}
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-bold"
+                        >
+                          <option value="">Default Auto</option>
+                          {FIBER_CORE_COLORS.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.shortLabel} · {c.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setPonEditOpen(false)}
+                        className="flex-1 rounded-lg border border-slate-300 dark:border-slate-600 px-2.5 py-1.5 text-xs font-bold"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={ponEditSaving}
+                        className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-bold text-white"
+                      >
+                        <Save className="h-3 w-3" />
+                        {ponEditSaving ? 'Saving...' : 'Save PON'}
+                      </button>
+                    </div>
+                  </form>
+                )}
               </div>
             )}
 
@@ -1674,7 +2172,7 @@ export function NetworkDiagramView({
                 <div className="rounded-xl bg-violet-50/70 dark:bg-violet-950/30 border border-violet-200 dark:border-violet-800/50 p-3 space-y-2 text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-bold text-violet-800 dark:text-violet-300">
-                      Optical Power Readiness
+                      Optical Power &amp; Core Color
                     </span>
                     <span
                       className={`rounded-full border px-2 py-0.5 text-[10px] font-extrabold ${getSignalBadgeClass(
@@ -1692,13 +2190,11 @@ export function NetworkDiagramView({
                       </p>
                     </div>
                     <div>
-                      <p className="text-[10.5px] text-slate-500">Best / Avg ONU Rx</p>
+                      <p className="text-[10.5px] text-slate-500">Manual TJ Power</p>
                       <p className="font-mono-num font-extrabold text-slate-900 dark:text-white">
                         {formatDbm(
-                          selectedNode.tjData.bestOnuRxDbm ?? selectedNode.tjData.measuredPowerDbm
+                          selectedNode.tjData.measuredPowerDbm ?? selectedNode.tjData.bestOnuRxDbm
                         )}
-                        {selectedNode.tjData.avgOnuRxDbm !== null &&
-                          ` (Avg ${formatDbm(selectedNode.tjData.avgOnuRxDbm)})`}
                       </p>
                     </div>
                     <div>
@@ -1709,10 +2205,22 @@ export function NetworkDiagramView({
                       </p>
                     </div>
                     <div>
-                      <p className="text-[10.5px] text-slate-500">Splitter / Users</p>
-                      <p className="font-mono-num font-bold text-slate-800 dark:text-slate-100">
-                        {selectedNode.tjData.splitterRatio || 'Standard'} ·{' '}
-                        {selectedNode.tjData.onlineOnus}/{selectedNode.tjData.totalOnus} Online
+                      <p className="text-[10.5px] text-slate-500">Splitter · Core</p>
+                      <p className="font-mono-num font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                        {resolveCoreColorInfo(selectedNode.tjData.coreColor) && (
+                          <span
+                            className="h-2.5 w-2.5 rounded-full shrink-0 border border-slate-300"
+                            style={{
+                              backgroundColor: resolveCoreColorInfo(selectedNode.tjData.coreColor)!.hex,
+                            }}
+                          />
+                        )}
+                        <span>
+                          {selectedNode.tjData.splitterRatio || 'Standard'}
+                          {resolveCoreColorInfo(selectedNode.tjData.coreColor)
+                            ? ` · ${resolveCoreColorInfo(selectedNode.tjData.coreColor)!.name}`
+                            : ''}
+                        </span>
                       </p>
                     </div>
                   </div>
@@ -1944,9 +2452,11 @@ export function NetworkDiagramView({
                 {/* Optical & Session Telemetry */}
                 <div className="grid grid-cols-2 gap-2.5">
                   <div className="rounded-xl bg-slate-50 dark:bg-slate-800/80 p-2.5 border border-slate-200/80 dark:border-slate-700/70">
-                    <p className="text-[10.5px] font-semibold text-slate-500">ONU Rx Power</p>
+                    <p className="text-[10.5px] font-semibold text-slate-500">Manual Power (dBm)</p>
                     <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white mt-0.5">
-                      {formatDbm(selectedNode.onuData.onuRxDbm)}
+                      {formatDbm(
+                        selectedNode.onuData.manualPowerDbm ?? selectedNode.onuData.onuRxDbm
+                      )}
                     </p>
                     <span
                       className={`mt-1 inline-block rounded-full border px-2 py-0.5 text-[10px] font-bold ${getSignalBadgeClass(
@@ -1957,26 +2467,71 @@ export function NetworkDiagramView({
                     </span>
                   </div>
                   <div className="rounded-xl bg-slate-50 dark:bg-slate-800/80 p-2.5 border border-slate-200/80 dark:border-slate-700/70">
-                    <p className="text-[10.5px] font-semibold text-slate-500">Laser (OLT Rx)</p>
-                    <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white mt-0.5">
-                      {formatDbm(selectedNode.onuData.oltRxDbm)}
-                    </p>
-                    <p className="font-mono-num text-[10px] text-slate-500 mt-1 truncate">
-                      {selectedNode.onuData.macOrSn || 'No MAC/SN'}
-                    </p>
+                    <p className="text-[10.5px] font-semibold text-slate-500">Fiber Core Color</p>
+                    {(() => {
+                      const coreInfo = resolveCoreColorInfo(selectedNode.onuData.fiberCoreColor);
+                      return (
+                        <div className="mt-1 flex items-center gap-1.5">
+                          <span
+                            className="h-3.5 w-3.5 rounded-full border border-slate-300 dark:border-slate-600 shrink-0"
+                            style={{ backgroundColor: coreInfo ? coreInfo.hex : '#94a3b8' }}
+                          />
+                          <span className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
+                            {coreInfo ? `${coreInfo.shortLabel} · ${coreInfo.name}` : 'Auto / Default'}
+                          </span>
+                        </div>
+                      );
+                    })()}
+                    {selectedNode.onuData.customer && onUpdateCustomer && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const c = selectedNode.onuData!.customer!;
+                          const nextVal = !c.linkDownSmsEnabled;
+                          setEditLinkDownSms(nextVal);
+                          void onUpdateCustomer(c.id, {
+                            custId: c.custId,
+                            name: c.name,
+                            mobile: c.mobile,
+                            packageName: c.packageName,
+                            netBill: c.netBill,
+                            balance: c.balance,
+                            expDate: c.expDate,
+                            status: c.status,
+                            linkDownSmsEnabled: nextVal,
+                          });
+                        }}
+                        className={`mt-1.5 inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold border ${
+                          selectedNode.onuData.customer.linkDownSmsEnabled
+                            ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-500'
+                        }`}
+                      >
+                        {selectedNode.onuData.customer.linkDownSmsEnabled ? (
+                          <Bell className="h-3 w-3" />
+                        ) : (
+                          <BellOff className="h-3 w-3" />
+                        )}
+                        {selectedNode.onuData.customer.linkDownSmsEnabled
+                          ? 'Link-Down Alert ON'
+                          : 'Link-Down Alert OFF'}
+                      </button>
+                    )}
                   </div>
                   <div className="rounded-xl bg-slate-50 dark:bg-slate-800/80 p-2.5 border border-slate-200/80 dark:border-slate-700/70">
-                    <p className="text-[10.5px] font-semibold text-slate-500">PPPoE & Uptime</p>
+                    <p className="text-[10.5px] font-semibold text-slate-500">MikroTik Status &amp; Time</p>
                     <p className="font-mono-num text-[11px] font-bold text-slate-900 dark:text-white mt-0.5 flex items-center gap-1">
                       <Wifi className="h-3 w-3 text-emerald-500" />
                       {selectedNode.onuData.pppoeOnline === true
-                        ? 'PPPoE Online'
+                        ? 'Online'
                         : selectedNode.onuData.pppoeOnline === false
-                          ? 'PPPoE Offline'
+                          ? 'Offline'
                           : 'Unlinked'}
                     </p>
                     <p className="font-mono-num text-[10px] text-slate-500 mt-0.5">
-                      Up: {selectedNode.onuData.uptime || '—'}
+                      {selectedNode.onuData.pppoeOnline === false
+                        ? `Down: ${selectedNode.onuData.lastLog || '—'}`
+                        : `Up: ${selectedNode.onuData.uptime || '—'}`}
                     </p>
                   </div>
                   <div className="rounded-xl bg-slate-50 dark:bg-slate-800/80 p-2.5 border border-slate-200/80 dark:border-slate-700/70">
@@ -2056,8 +2611,8 @@ export function NetworkDiagramView({
                   </div>
                 )}
 
-                {/* Edit ONU PON / TJ / Area / Distance */}
-                {selectedNode.onuData.ledgerRow && onUpdateOnuLocation && (
+                {/* Edit Customer PON / TJ / Area / Distance / Manual Power / Fiber Core Color */}
+                {selectedNode.onuData.customer && onUpdateCustomer && (
                   <div className="pt-1">
                     {!onuEditOpen ? (
                       <button
@@ -2066,11 +2621,11 @@ export function NetworkDiagramView({
                         className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 px-3 py-2 text-xs font-bold"
                       >
                         <Edit3 className="h-3.5 w-3.5" />
-                        Update PON / TJ / Area / Distance
+                        Edit Fiber / Power / Core / Location
                       </button>
                     ) : (
                       <form
-                        onSubmit={handleSaveOnuLocation}
+                        onSubmit={handleSaveCustomerFiber}
                         className="rounded-2xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 p-3 space-y-2.5"
                       >
                         <div className="grid grid-cols-2 gap-2">
@@ -2145,7 +2700,41 @@ export function NetworkDiagramView({
                             className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-semibold"
                           />
                         </div>
-                        <div className="grid grid-cols-3 gap-1.5">
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                              Manual Power (dBm)
+                            </label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min={-60}
+                              max={20}
+                              value={editManualPowerDbm}
+                              onChange={(e) => setEditManualPowerDbm(e.target.value)}
+                              placeholder="-19.50"
+                              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-mono-num"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                              Fiber Core Color
+                            </label>
+                            <select
+                              value={editFiberCoreColor}
+                              onChange={(e) => setEditFiberCoreColor(e.target.value)}
+                              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-semibold"
+                            >
+                              <option value="">Default Auto</option>
+                              {FIBER_CORE_COLORS.map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  {c.shortLabel} · {c.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
                           <div>
                             <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
                               OLT→TJ (m)
@@ -2170,19 +2759,16 @@ export function NetworkDiagramView({
                               className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-mono-num"
                             />
                           </div>
-                          <div>
-                            <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
-                              Total (m)
-                            </label>
-                            <input
-                              type="number"
-                              min={0}
-                              value={editTotalDist}
-                              onChange={(e) => setEditTotalDist(e.target.value)}
-                              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-mono-num"
-                            />
-                          </div>
                         </div>
+                        <label className="flex items-center gap-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-[11px] font-bold text-slate-800 dark:text-slate-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={editLinkDownSms}
+                            onChange={(e) => setEditLinkDownSms(e.target.checked)}
+                            className="h-3.5 w-3.5 accent-emerald-600 rounded"
+                          />
+                          Link-Down SMS/Alert for this customer
+                        </label>
                         {editError && (
                           <p className="text-[11px] font-bold text-rose-600">{editError}</p>
                         )}
@@ -2345,7 +2931,7 @@ export function NetworkDiagramView({
                     min={0}
                     value={tjOltDist}
                     onChange={(e) => setTjOltDist(e.target.value)}
-                    placeholder="Auto from OLT API"
+                    placeholder="Manual distance (m)"
                     className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-mono-num"
                   />
                 </div>
@@ -2363,6 +2949,47 @@ export function NetworkDiagramView({
                     placeholder="-18.50"
                     className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-mono-num"
                   />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1.5">
+                  Fiber Core Color (TIA-598)
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setTjCoreColor('')}
+                    className={`rounded-lg border px-2 py-1 text-[11px] font-bold ${
+                      !tjCoreColor
+                        ? 'border-blue-500 bg-blue-500/15 text-blue-700 dark:text-blue-300'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-500'
+                    }`}
+                  >
+                    Auto
+                  </button>
+                  {FIBER_CORE_COLORS.map((c) => {
+                    const active = tjCoreColor.toLowerCase() === c.id;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => setTjCoreColor(c.id)}
+                        title={`${c.shortLabel} ${c.name}`}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10.5px] font-bold ${
+                          active
+                            ? 'border-blue-600 ring-2 ring-blue-500/35 bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        <span
+                          className="h-2.5 w-2.5 rounded-full border border-slate-300 dark:border-slate-600"
+                          style={{ backgroundColor: c.hex }}
+                        />
+                        {c.shortLabel}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 

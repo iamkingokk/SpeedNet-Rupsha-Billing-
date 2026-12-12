@@ -4,134 +4,138 @@ import type {
   VsolOnuRecord,
 } from '../types/portal';
 import {
+  classifyOpticalSignal,
   formatBpsRate,
   formatBytesCompact,
   formatDbm,
   formatDistanceMeters,
   getCustomerNetworkTelemetry,
 } from '../utils/network';
+import { resolveCoreColorInfo } from '../utils/networkTopology';
 
 interface CustomerTelemetryInlineProps {
   customer: Customer;
   mikrotikSessions: MikrotikSession[];
-  oltOnus: VsolOnuRecord[];
+  oltOnus?: VsolOnuRecord[];
 }
 
 export function CustomerTelemetryInline({
   customer,
   mikrotikSessions,
-  oltOnus,
+  oltOnus = [],
 }: CustomerTelemetryInlineProps) {
   const tel = getCustomerNetworkTelemetry(customer, mikrotikSessions, oltOnus);
+  const manualPowerDbm =
+    customer.manualPowerDbm !== undefined &&
+    customer.manualPowerDbm !== null &&
+    Number.isFinite(customer.manualPowerDbm)
+      ? customer.manualPowerDbm
+      : null;
+  const manualSignal = classifyOpticalSignal(manualPowerDbm);
+  const coreInfo = resolveCoreColorInfo(customer.fiberCoreColor);
   const hasDistanceData =
     tel.totalOltDistanceMeters !== null || tel.tjDistanceMeters !== null;
-  if (!tel.hasMikrotikMatch && !tel.hasOltMatch && !hasDistanceData) {
+
+  if (
+    !tel.hasMikrotikMatch &&
+    !hasDistanceData &&
+    manualPowerDbm === null &&
+    !coreInfo
+  ) {
     return null;
   }
 
   const signalColor =
-    tel.signalHealth.level === 'good'
+    manualSignal.level === 'good'
       ? 'text-emerald-700 dark:text-emerald-300'
-      : tel.signalHealth.level === 'weak'
+      : manualSignal.level === 'weak'
         ? 'text-amber-700 dark:text-amber-300'
-        : tel.signalHealth.level === 'critical' || tel.signalHealth.level === 'high'
+        : manualSignal.level === 'critical' || manualSignal.level === 'high'
           ? 'text-rose-600 dark:text-rose-400'
           : 'text-slate-600 dark:text-slate-400';
 
   const ulRate = formatBpsRate(tel.uploadRateBps);
   const dlRate = formatBpsRate(tel.downloadRateBps);
-  const effectiveMac = tel.onuMac || tel.callerId;
 
   return (
     <div className="mt-1 space-y-0.5 text-[11px] leading-snug text-slate-600 dark:text-slate-400">
-      <p className="truncate sm:whitespace-normal">
-        {tel.online !== null && (
-          <span
-            className={`font-bold ${
-              tel.online
-                ? 'text-emerald-700 dark:text-emerald-300'
-                : 'text-rose-600 dark:text-rose-400'
-            }`}
-          >
-            {tel.online ? '● Online' : '○ Offline'}
-          </span>
-        )}
-        {tel.online === true && tel.uptime && (
-          <span className="font-mono-num text-emerald-700/90 dark:text-emerald-300/90 font-semibold">
-            {` · Up ${tel.uptime}`}
-          </span>
-        )}
-        {tel.online === false && tel.downtime && (
-          <span className="font-mono-num text-rose-600/90 dark:text-rose-400/90 font-semibold">
-            {` · Down ${tel.downtime}`}
-          </span>
-        )}
-        {(tel.uploadBytes !== null || tel.downloadBytes !== null) && (
-          <span className="font-mono-num font-semibold text-sky-700 dark:text-sky-300">
-            {' · '}
-            {`↑ ${formatBytesCompact(tel.uploadBytes)}`}
-            {ulRate ? ` (${ulRate})` : ''}
-            {' / '}
-            {`↓ ${formatBytesCompact(tel.downloadBytes)}`}
-            {dlRate ? ` (${dlRate})` : ''}
-          </span>
-        )}
-      </p>
-
-      {(tel.hasOltMatch || effectiveMac || hasDistanceData || tel.tjNumber) && (
+      {(tel.hasMikrotikMatch || tel.online !== null) && (
         <p className="truncate sm:whitespace-normal">
-          {effectiveMac && (
-            <span className="font-mono-num text-slate-600 dark:text-slate-300 font-semibold">
-              MAC {effectiveMac}
+          {tel.online !== null && (
+            <span
+              className={`font-bold ${
+                tel.online
+                  ? 'text-emerald-700 dark:text-emerald-300'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {tel.online ? '● Online' : '○ Offline'}
             </span>
           )}
-          {tel.hasOltMatch && tel.onuRxDbm !== null && (
-            <>
-              {effectiveMac ? ' · ' : ''}
-              <span className={`font-mono-num font-bold ${signalColor}`}>
-                ONU {formatDbm(tel.onuRxDbm)}
-              </span>
-            </>
+          {tel.online === true && tel.uptime && (
+            <span className="font-mono-num text-emerald-700/90 dark:text-emerald-300/90 font-semibold">
+              {` · Up ${tel.uptime}`}
+            </span>
           )}
-          {tel.hasOltMatch && tel.oltRxDbm !== null && (
-            <>
+          {tel.online === false && tel.downtime && (
+            <span className="font-mono-num text-rose-600/90 dark:text-rose-400/90 font-semibold">
+              {` · Down ${tel.downtime}`}
+            </span>
+          )}
+          {tel.ipAddress && (
+            <span className="font-mono-num font-semibold text-slate-700 dark:text-slate-300">
+              {` · IP ${tel.ipAddress}`}
+            </span>
+          )}
+          {(tel.uploadBytes !== null || tel.downloadBytes !== null) && (
+            <span className="font-mono-num font-semibold text-sky-700 dark:text-sky-300">
               {' · '}
-              <span className="font-mono-num font-semibold text-slate-700 dark:text-slate-300">
-                Laser {formatDbm(tel.oltRxDbm)}
-              </span>
-            </>
+              {`↑ ${formatBytesCompact(tel.uploadBytes)}`}
+              {ulRate ? ` (${ulRate})` : ''}
+              {' / '}
+              {`↓ ${formatBytesCompact(tel.downloadBytes)}`}
+              {dlRate ? ` (${dlRate})` : ''}
+            </span>
           )}
-          {tel.hasOltMatch && tel.ponPort && (
-            <span className="font-mono-num text-slate-600 dark:text-slate-400">
-              {` · ${tel.ponPort}${tel.onuId ? ` #${tel.onuId}` : ''}`}
+        </p>
+      )}
+
+      {(manualPowerDbm !== null || coreInfo || hasDistanceData || tel.tjNumber) && (
+        <p className="truncate sm:whitespace-normal flex flex-wrap items-center gap-x-1.5">
+          {manualPowerDbm !== null && (
+            <span className={`font-mono-num font-bold ${signalColor}`}>
+              Power {formatDbm(manualPowerDbm)}
+            </span>
+          )}
+          {coreInfo && (
+            <span className="inline-flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-300">
+              {manualPowerDbm !== null ? '· ' : ''}
+              <span
+                className="inline-block h-2 w-2 rounded-full border border-slate-400/60"
+                style={{ backgroundColor: coreInfo.hex }}
+              />
+              {coreInfo.shortLabel} ({coreInfo.name})
             </span>
           )}
           {tel.totalOltDistanceMeters !== null && (
-            <>
-              {' · '}
-              <span
-                title={`OLT থেকে এই ইউজার ${formatDistanceMeters(tel.totalOltDistanceMeters)} দূরে`}
-                className="font-mono-num font-bold text-sky-700 dark:text-sky-300"
-              >
-                {formatDistanceMeters(tel.totalOltDistanceMeters)} from OLT
-              </span>
-            </>
+            <span className="font-mono-num font-bold text-sky-700 dark:text-sky-300">
+              {(manualPowerDbm !== null || coreInfo) ? '· ' : ''}
+              {formatDistanceMeters(tel.totalOltDistanceMeters)}
+            </span>
           )}
           {(tel.tjNumber || tel.oltToTjMeters !== null || tel.tjDistanceMeters !== null) && (
-            <>
-              {' · '}
-              <span className="font-mono-num font-semibold text-indigo-700 dark:text-indigo-300">
-                {[
-                  tel.tjNumber || 'TJ',
-                  tel.oltToTjMeters !== null ? `OLT→TJ ${formatDistanceMeters(tel.oltToTjMeters)}` : null,
-                  tel.tjDistanceMeters !== null
-                    ? `+${formatDistanceMeters(tel.tjDistanceMeters)}`
-                    : null,
-                ]
-                  .filter(Boolean)
-                  .join(' · ')}
-              </span>
-            </>
+            <span className="font-mono-num font-semibold text-indigo-700 dark:text-indigo-300">
+              {(manualPowerDbm !== null || coreInfo || tel.totalOltDistanceMeters !== null) ? '· ' : ''}
+              {[
+                tel.tjNumber || 'TJ',
+                tel.oltToTjMeters !== null ? `OLT→TJ ${formatDistanceMeters(tel.oltToTjMeters)}` : null,
+                tel.tjDistanceMeters !== null
+                  ? `+${formatDistanceMeters(tel.tjDistanceMeters)}`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </span>
           )}
         </p>
       )}

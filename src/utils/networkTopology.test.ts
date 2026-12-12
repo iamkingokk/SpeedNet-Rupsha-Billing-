@@ -401,3 +401,103 @@ test('buildNetworkTopologyGraph renders every OLT PON port with active signals a
   assert.ok(gpon16);
   assert.equal(gpon16.badge, 'IDLE');
 });
+
+test('buildNetworkTopologyGraph builds standalone manual diagram with custom positions, manual dBm power, and fiber core colors', () => {
+  const pons: PonGroup[] = [
+    {
+      id: 'pon-1',
+      name: 'PON-1',
+      measuredPowerDbm: 2.5,
+      coreColor: 'blue',
+      createdAt: '2026-12-01T00:00:00Z',
+    },
+  ];
+  const tjBoxes: PonTjBox[] = [
+    {
+      id: 'tj-1',
+      ponId: 'pon-1',
+      name: 'TJ-01',
+      area: 'Bazar Road',
+      splitterRatio: '1:8',
+      oltToTjMeters: 300,
+      measuredPowerDbm: -17.2,
+      coreColor: 'orange',
+      createdAt: '2026-12-01T00:00:00Z',
+    },
+  ];
+  const customers: Customer[] = [
+    {
+      id: 'c1',
+      custId: '15099',
+      name: 'Hasan Mia',
+      mobile: '01711999999',
+      packageName: '30M',
+      netBill: 600,
+      balance: 0,
+      expDate: '2026-12-25',
+      status: 'Active',
+      ponId: 'pon-1',
+      area: 'Bazar Road',
+      tjNumber: 'TJ-01',
+      tjDistanceMeters: 80,
+      manualPowerDbm: -20.5,
+      fiberCoreColor: 'green',
+      pppoeUsername: 'hasan15099',
+      updatedAt: '2026-12-01T00:00:00Z',
+    },
+  ];
+
+  const graph = buildNetworkTopologyGraph({
+    customers,
+    pons,
+    tjBoxes,
+    oltOnus: [],
+    mikrotikSessions: [{ id: 'mk-1', username: 'hasan15099', online: true, uptime: '2h15m' }],
+    networkDiagram: {
+      oltLabel: 'SpeedNet OLT-01',
+      oltPowerDbm: 4.2,
+      positions: {
+        'pon::pon-1': { x: 460, y: 150 },
+      },
+    },
+    referenceDate: '2026-12-10',
+  });
+
+  const oltNode = graph.nodes.find((n) => n.kind === 'olt');
+  assert.ok(oltNode);
+  assert.equal(oltNode.title, 'SpeedNet OLT-01');
+  assert.ok(oltNode.subtitle.includes('4.20 dBm'));
+
+  const ponNode = graph.nodes.find((n) => n.kind === 'pon' && n.ponData?.portalPonId === 'pon-1');
+  assert.ok(ponNode);
+  assert.equal(ponNode.x, 460);
+  assert.equal(ponNode.y, 150);
+  assert.equal(ponNode.ponData?.coreColor, 'blue');
+  assert.ok(ponNode.meta?.includes('2.50 dBm'));
+  assert.ok(ponNode.meta?.includes('C1 Blue'));
+
+  const oltToPonEdge = graph.edges.find((e) => e.fromId === oltNode.id && e.toId === ponNode.id);
+  assert.ok(oltToPonEdge);
+  assert.equal(oltToPonEdge.coreColor, '#2563eb');
+  assert.equal(oltToPonEdge.coreLabel, 'C1');
+
+  const tjNode = graph.nodes.find((n) => n.kind === 'tj' && n.tjData?.tjBoxId === 'tj-1');
+  assert.ok(tjNode);
+  assert.equal(tjNode.tjData?.coreColor, 'orange');
+  assert.ok(tjNode.meta?.includes('C2 Orange'));
+
+  const ponToTjEdge = graph.edges.find((e) => e.fromId === ponNode.id && e.toId === tjNode.id);
+  assert.ok(ponToTjEdge);
+  assert.equal(ponToTjEdge.coreColor, '#f97316');
+  assert.equal(ponToTjEdge.coreLabel, 'C2');
+
+  const custNode = graph.nodes.find((n) => n.kind === 'onu' && n.onuData?.customer?.id === 'c1');
+  assert.ok(custNode);
+  assert.equal(custNode.onuData?.fiberCoreColor, 'green');
+  assert.ok(custNode.meta?.includes('-20.50 dBm'));
+
+  const tjToCustEdge = graph.edges.find((e) => e.fromId === tjNode.id && e.toId === custNode.id);
+  assert.ok(tjToCustEdge);
+  assert.equal(tjToCustEdge.coreColor, '#16a34a');
+  assert.equal(tjToCustEdge.coreLabel, 'C3');
+});

@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Bell,
+  BellOff,
   Check,
   CheckCircle2,
   Clock,
@@ -25,8 +27,13 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from '../api/client';
-import { formatBpsRate, formatDowntimeDuration } from '../utils/network';
+import {
+  findMatchingCustomerForSession,
+  formatBpsRate,
+  formatDowntimeDuration,
+} from '../utils/network';
 import type {
+  Customer,
   MikrotikConnectionMode,
   MikrotikPollingIntervalSec,
   MikrotikRouterInfo,
@@ -36,9 +43,10 @@ import type {
 } from '../types/portal';
 
 export interface MikrotikViewProps {
+  customers?: Customer[];
+  onToggleCustomerLinkDownAlert?: (customerId: string, enabled: boolean) => Promise<void>;
   onSessionsChange: (sessions: MikrotikSession[]) => void;
   onNetworkUpdated?: () => void;
-  onOpenOltDashboard?: () => void;
 }
 
 type ScriptTabKey = 'ppp' | 'netwatch' | 'syslog' | 'api' | 'json';
@@ -74,9 +82,10 @@ function formatDateTimeShort(iso?: string | null): string {
 }
 
 export const MikrotikView: React.FC<MikrotikViewProps> = ({
+  customers = [],
+  onToggleCustomerLinkDownAlert,
   onSessionsChange,
   onNetworkUpdated,
-  onOpenOltDashboard,
 }) => {
   const [status, setStatus] = useState<MikrotikStatusSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
@@ -123,9 +132,10 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
   const [scriptModalOpen, setScriptModalOpen] = useState(false);
   const [activeScriptTab, setActiveScriptTab] = useState<ScriptTabKey>('ppp');
   const [netwatchTargetIp, setNetwatchTargetIp] = useState('192.168.10.2');
-  const [netwatchLabel, setNetwatchLabel] = useState('OLT-POP-1');
+  const [netwatchLabel, setNetwatchLabel] = useState('POP-1');
   const [jsonInput, setJsonInput] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [togglingAlertCustId, setTogglingAlertCustId] = useState<string | null>(null);
 
   // Table search
   const [search, setSearch] = useState('');
@@ -422,7 +432,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
   const routerOsScripts = useMemo(() => {
     const cleanUser = username.trim() || 'speednet-api';
     const cleanHost = netwatchTargetIp.trim() || '192.168.10.2';
-    const cleanLabel = (netwatchLabel.trim() || 'OLT-POP-1').replace(/"/g, '');
+    const cleanLabel = (netwatchLabel.trim() || 'POP-1').replace(/"/g, '');
     const topicList = syslogTopics.length > 0 ? syslogTopics.join(',') : 'info,error,warning,pppoe,critical';
     const apiSvcName = useSsl ? 'api-ssl' : 'api';
 
@@ -434,7 +444,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
 # (Optional) Apply to PPPoE custom profiles e.g. 10Mbps / 20Mbps:
 # /ppp profile set [find name!="default-encryption"] on-up="..." on-down="..."`;
 
-    const netwatchScript = `# 2) Instant POP / OLT Downtime Alert via /tool netwatch (Monitors ${cleanLabel})
+    const netwatchScript = `# 2) Instant Router / POP Downtime Alert via /tool netwatch (Monitors ${cleanLabel})
 /tool netwatch add host=${cleanHost} interval=10s timeout=2s comment="SpeedNet ${cleanLabel}" \\
   up-script=":do { /tool fetch url=\\"${webhookUrl}&event=netwatch-up&host=${cleanHost}&target=${encodeURIComponent(cleanLabel)}\\" keep-result=no; } on-error={}" \\
   down-script=":do { /tool fetch url=\\"${webhookUrl}&event=netwatch-down&host=${cleanHost}&target=${encodeURIComponent(cleanLabel)}\\" keep-result=no; } on-error={}"`;
@@ -459,14 +469,16 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
     const q = search.trim().toLowerCase();
     const list = status?.sessions || [];
     if (!q) return list;
-    return list.filter(
-      (s) =>
+    return list.filter((s) => {
+      const matchedCust = findMatchingCustomerForSession(s, customers);
+      return (
         s.username.toLowerCase().includes(q) ||
         (s.ipAddress || '').toLowerCase().includes(q) ||
-        (s.callerId || '').toLowerCase().includes(q) ||
-        (s.profile || '').toLowerCase().includes(q)
-    );
-  }, [search, status?.sessions]);
+        (matchedCust?.name || '').toLowerCase().includes(q) ||
+        (matchedCust?.custId || '').toLowerCase().includes(q)
+      );
+    });
+  }, [customers, search, status?.sessions]);
 
   const onlineCount = (status?.sessions || []).filter((s) => s.online).length;
   const offlineCount = (status?.sessions || []).filter((s) => !s.online).length;
@@ -498,15 +510,6 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {onOpenOltDashboard && (
-              <button
-                type="button"
-                onClick={onOpenOltDashboard}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white px-3.5 py-2 text-xs font-bold shadow-sm transition-colors"
-              >
-                Open OLT Dashboard →
-              </button>
-            )}
             <button
               type="button"
               onClick={() => void handleClearSessions()}
@@ -839,7 +842,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
           <div className="flex items-start gap-2 rounded-xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/80 dark:border-sky-800/60 px-3.5 py-2.5 text-xs text-sky-900 dark:text-sky-200">
             <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5 text-sky-600 dark:text-sky-400" />
             <span>
-              <strong>Security & Correlation:</strong> রাউটার পাসওয়ার্ড ও Webhook টোকেন ব্রাউজারে এনক্রিপ্টেড থাকে এবং কখনোই সাধারণ ব্যবহারকারীর কাছে এক্সপোজ হয় না। প্রতিটি PPPoE সেশনের Caller-ID MAC স্বয়ংক্রিয়ভাবে OLT ONU MAC-এর সাথে ম্যাচ হয়।
+              <strong>Security &amp; Live Sync:</strong> রাউটার পাসওয়ার্ড ও Webhook টোকেন এনক্রিপ্টেড থাকে। MikroTik থেকে প্রতিটি PPPoE ইউজারের কেবল Online/Offline, Uptime/Downtime, Remote Address এবং Upload/Download লাইভ সিঙ্ক হয়।
             </span>
           </div>
         </div>
@@ -949,7 +952,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                   className="mt-0.5 h-4 w-4 rounded accent-emerald-600"
                 />
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
-                  Router / OLT / POP Downtime Alert{' '}
+                  Router / POP Downtime Alert{' '}
                   <span className="block text-[11px] text-slate-500 dark:text-slate-400">
                     (Netwatch Up / Down Push)
                   </span>
@@ -1262,7 +1265,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search PPPoE user / MAC / IP..."
+                placeholder="Search PPPoE user / Customer / IP..."
                 className="glass-input rounded-xl pl-8 pr-3 py-1.5 text-xs outline-none w-56"
               />
             </div>
@@ -1287,11 +1290,9 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
             <table className="w-full text-xs text-left">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-700 text-[11px] uppercase text-slate-500 dark:text-slate-400">
-                  <th className="py-2.5 px-3">PPPoE ID</th>
+                  <th className="py-2.5 px-3">PPPoE ID · Customer</th>
                   <th className="py-2.5 px-3">Status</th>
-                  <th className="py-2.5 px-3">IP Address</th>
-                  <th className="py-2.5 px-3">Caller-ID / MAC</th>
-                  <th className="py-2.5 px-3">Profile / Rate</th>
+                  <th className="py-2.5 px-3">Remote Address</th>
                   <th className="py-2.5 px-3">Upload / Download</th>
                   <th className="py-2.5 px-3">Uptime / Downtime</th>
                 </tr>
@@ -1306,13 +1307,53 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                     !s.online
                       ? s.downtime || formatDowntimeDuration(s.offlineSince, s.lastLog)
                       : undefined;
+                  const matchedCustomer = findMatchingCustomerForSession(s, customers);
+                  const alertOn = Boolean(matchedCustomer?.linkDownSmsEnabled);
                   return (
                   <tr
-                    key={`${s.username}-${s.callerId || s.ipAddress || ''}`}
+                    key={`${s.username}-${s.ipAddress || s.id}`}
                     className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
                   >
-                    <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 dark:text-white">
-                      {s.username}
+                    <td className="py-2.5 px-3">
+                      <div className="flex items-center gap-2">
+                        <div className="min-w-0">
+                          <p className="font-mono font-semibold text-slate-900 dark:text-white">
+                            {s.username}
+                          </p>
+                          {matchedCustomer && (
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                              {matchedCustomer.name} ({matchedCustomer.custId})
+                            </p>
+                          )}
+                        </div>
+                        {matchedCustomer && onToggleCustomerLinkDownAlert && (
+                          <button
+                            type="button"
+                            disabled={togglingAlertCustId === matchedCustomer.id}
+                            onClick={async () => {
+                              setTogglingAlertCustId(matchedCustomer.id);
+                              try {
+                                await onToggleCustomerLinkDownAlert(matchedCustomer.id, !alertOn);
+                              } finally {
+                                setTogglingAlertCustId(null);
+                              }
+                            }}
+                            title={
+                              alertOn
+                                ? 'Link-Down Alert ON (Click to turn OFF)'
+                                : 'Link-Down Alert OFF (Click to turn ON)'
+                            }
+                            aria-label={`Toggle Link-Down Alert for ${matchedCustomer.name}`}
+                            className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition-colors ${
+                              alertOn
+                                ? 'border-amber-400 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                : 'border-slate-200 dark:border-slate-700 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                            }`}
+                          >
+                            {alertOn ? <Bell className="h-3.5 w-3.5" /> : <BellOff className="h-3.5 w-3.5" />}
+                          </button>
+                        )}
+                      </div>
                     </td>
                     <td className="py-2.5 px-3">
                       <span
@@ -1332,12 +1373,6 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                     </td>
                     <td className="py-2.5 px-3 font-mono text-slate-700 dark:text-slate-200">
                       {s.ipAddress || '--'}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-slate-600 dark:text-slate-300">
-                      {s.callerId || '--'}
-                    </td>
-                    <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300">
-                      {s.profile || '--'}
                     </td>
                     <td className="py-2.5 px-3 font-mono text-slate-600 dark:text-slate-300">
                       <span className="text-sky-700 dark:text-sky-300">
@@ -1403,7 +1438,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
               {(
                 [
                   { id: 'ppp', label: '1. /ppp profile (on-up / on-down)' },
-                  { id: 'netwatch', label: '2. /tool netwatch (POP / OLT)' },
+                  { id: 'netwatch', label: '2. /tool netwatch (POP / Router)' },
                   { id: 'syslog', label: '3. /system logging (Syslog)' },
                   { id: 'api', label: '4. /user & /ip service (API)' },
                   { id: 'json', label: 'JSON Import' },
@@ -1450,7 +1485,7 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                      Monitored OLT / POP IP
+                      Monitored Router / POP IP
                     </label>
                     <input
                       type="text"
@@ -1462,20 +1497,20 @@ export const MikrotikView: React.FC<MikrotikViewProps> = ({
                   </div>
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                      POP / OLT Node Name
+                      POP / Router Node Name
                     </label>
                     <input
                       type="text"
                       value={netwatchLabel}
                       onChange={(e) => setNetwatchLabel(e.target.value)}
-                      placeholder="OLT-POP-1"
+                      placeholder="POP-1"
                       className="w-full glass-input rounded-xl px-3 py-2 text-xs outline-none"
                     />
                   </div>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <p className="text-xs text-slate-600 dark:text-slate-300">
-                    যেকোনো POP বা OLT রাউটার আনরিচেবল হলে তাৎক্ষণিক ডাউনটাইম পুশ অ্যালার্ট পাঠাবে:
+                    যেকোনো POP বা রাউটার আনরিচেবল হলে তাৎক্ষণিক ডাউনটাইম পুশ অ্যালার্ট পাঠাবে:
                   </p>
                   <button
                     type="button"

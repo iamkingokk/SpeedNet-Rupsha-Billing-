@@ -106,12 +106,20 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
         tjNumber: '1',
         oltToTjMeters: 365,
         tjDistanceMeters: 55,
+        manualPowerDbm: -19.456,
+        fiberCoreColor: 'blue',
+        linkDownSmsEnabled: true,
         onuMac: 'e0-67-b3-11-22-33',
         updatedAt: '2026-12-01T00:00:00Z',
       },
     ],
     receipts: [],
     employees: [],
+    networkDiagram: {
+      oltLabel: 'Main OLT-01',
+      oltPowerDbm: 4.5,
+      positions: { 'pon::pon-1': { x: 420, y: 120 } },
+    },
     oltOnus: [
       {
         id: 'onu-1',
@@ -140,17 +148,19 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
   assert.equal(clean.customers[0].ponId, undefined);
   assert.equal(clean.customers[0].tjNumber, 'TJ-1');
   assert.equal(clean.customers[0].onuMac, 'E0:67:B3:11:22:33');
-  // ONU normalized
-  assert.equal(clean.oltOnus?.[0].tjNumber, 'TJ-1');
-  assert.equal(clean.oltOnus?.[0].distanceMeters, 420);
+  assert.equal(clean.customers[0].manualPowerDbm, -19.46);
+  assert.equal(clean.customers[0].fiberCoreColor, 'blue');
+  assert.equal(clean.customers[0].linkDownSmsEnabled, true);
 
-  // Portable backup strips secret configs while keeping all 8 datasets
+  // Portable backup strips secret configs & oltOnus while preserving networkDiagram and TJ boxes
   const portable = buildSanitizedPortableDatabase(dirtyDb);
   assert.equal(portable.appsScriptUrl, undefined);
   assert.equal(portable.mikrotikConfig, undefined);
   assert.equal(portable.oltConfig, undefined);
   assert.equal(portable.tjBoxes?.length, 2);
-  assert.equal(portable.oltOnus?.length, 1);
+  assert.equal(portable.oltOnus, undefined);
+  assert.equal(portable.networkDiagram?.oltLabel, 'Main OLT-01');
+  assert.equal(portable.networkDiagram?.positions['pon::pon-1']?.x, 420);
 });
 
 test('google-apps-script/Code.gs v2.0 template includes all 8 structured database tabs and new columns', () => {

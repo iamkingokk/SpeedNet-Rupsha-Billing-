@@ -5,10 +5,8 @@ export type NavSection =
   | 'paidCustomers'
   | 'customers'
   | 'pon'
-  | 'oltDashboard'
   | 'networkDiagram'
   | 'mikrotik'
-  | 'olt'
   | 'dataUpload'
   | 'appsScript'
   | 'discord'
@@ -21,10 +19,8 @@ export interface SectionPermissions {
   paidCustomers: boolean;
   customers: boolean;
   pon: boolean;
-  oltDashboard: boolean;
   networkDiagram: boolean;
   mikrotik: boolean;
-  olt: boolean;
   dataUpload: boolean;
   appsScript: boolean;
   discord: boolean;
@@ -35,6 +31,10 @@ export interface PonGroup {
   id: string;
   name: string;
   description?: string;
+  /** Optional manual optical power reading (dBm) for this PON feeder */
+  measuredPowerDbm?: number;
+  /** Fiber core color key (e.g. 'blue', 'orange', '#2563eb') */
+  coreColor?: string;
   createdAt: string;
 }
 
@@ -60,6 +60,8 @@ export interface PonTjBox {
   oltToTjMeters?: number;
   /** Optional optical power meter reading (dBm) measured at the TJ splitter */
   measuredPowerDbm?: number;
+  /** Fiber core color key for trunk feeding this TJ / splitter */
+  coreColor?: string;
   createdAt: string;
 }
 
@@ -96,11 +98,17 @@ export interface Customer {
   oltToTjMeters?: number;
   /** Distance from TJ Box to customer ONU in meters */
   tjDistanceMeters?: number;
+  /** Manual optical power reading (dBm) entered on the diagram or customer form */
+  manualPowerDbm?: number;
+  /** Fiber core color key assigned to the customer's drop cable */
+  fiberCoreColor?: string;
+  /** Send Admin SMS/Alert notification whenever this specific customer's link goes down */
+  linkDownSmsEnabled?: boolean;
   /** Optional MikroTik PPPoE username (populated from Username column on upload) */
   pppoeUsername?: string;
-  /** Optional VSOL ONU MAC address or GPON SN */
+  /** Optional ONU MAC address or GPON SN */
   onuMac?: string;
-  /** Optional last logout / disconnect timestamp from CSV/OLT */
+  /** Optional last logout / disconnect timestamp from CSV/MikroTik */
   lastLogout?: string;
   lastPaymentDate?: string;
   lastInvoiceNo?: string;
@@ -396,13 +404,31 @@ export interface PushDevicePublic {
   lastUsedAt: string;
 }
 
+export type LinkDownAlertScope = 'all' | 'specific' | 'off';
+
 export interface AutoPushConfig {
   enabled: boolean;
   notifyConnectionDown: boolean;
+  linkDownScope: LinkDownAlertScope;
   notifyConnectionOnline: boolean;
   notifyHighDb: boolean;
   includeWeakDb: boolean;
   highLossThresholdDbm: number;
+  smsGatewayUrl?: string;
+  smsAdminMobile?: string;
+  smsRelayDiscord?: boolean;
+}
+
+export interface DiagramNodePosition {
+  x: number;
+  y: number;
+}
+
+export interface NetworkDiagramConfig {
+  oltLabel?: string;
+  oltPowerDbm?: number | null;
+  positions: Record<string, DiagramNodePosition>;
+  updatedAt?: string;
 }
 
 export interface AdminBroadcastRecord {
@@ -449,6 +475,8 @@ export interface PortalDataSnapshot {
   oltOnus?: VsolOnuRecord[];
   networkEvents?: NetworkNotificationEventItem[];
   broadcasts?: AdminBroadcastRecord[];
+  autoPushConfig?: AutoPushConfig;
+  networkDiagram?: NetworkDiagramConfig;
   networkSummary?: NetworkConnectionSummary;
   referenceDate: string;
 }

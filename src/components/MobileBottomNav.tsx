@@ -29,10 +29,8 @@ export function MobileBottomNav({
   const isDrawerSection =
     activeSection === 'customers' ||
     activeSection === 'pon' ||
-    activeSection === 'oltDashboard' ||
     activeSection === 'networkDiagram' ||
     activeSection === 'mikrotik' ||
-    activeSection === 'olt' ||
     activeSection === 'dataUpload' ||
     activeSection === 'appsScript' ||
     activeSection === 'discord' ||

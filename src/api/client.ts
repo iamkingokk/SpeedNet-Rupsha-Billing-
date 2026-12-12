@@ -13,9 +13,8 @@ import type {
   MikrotikStatusSnapshot,
   MikrotikSyslogTopic,
   NetworkConnectionSummary,
+  NetworkDiagramConfig,
   NetworkNotificationEventItem,
-  OltConnectionMode,
-  OltVendor,
   PaymentMethod,
   PaymentReceipt,
   PonArea,
@@ -25,8 +24,6 @@ import type {
   PushDevicePublic,
   SectionPermissions,
   UploadPreviewRow,
-  VsolOltStatusSnapshot,
-  VsolOnuRecord,
 } from '../types/portal';
 
 // In-memory Bearer token fallback alongside HttpOnly session cookie
@@ -378,7 +375,6 @@ export const api = {
         pons: number;
         areas: number;
         tjBoxes: number;
-        oltOnus: number;
         mikrotikSessions: number;
       };
     }>('/api/database/status'),
@@ -554,6 +550,9 @@ export const api = {
     tjNumber?: string;
     oltToTjMeters?: number;
     tjDistanceMeters?: number;
+    manualPowerDbm?: number | null;
+    fiberCoreColor?: string;
+    linkDownSmsEnabled?: boolean;
     pppoeUsername?: string;
     onuMac?: string;
     lastPaymentDate?: string;
@@ -578,8 +577,11 @@ export const api = {
       ponId?: string;
       area?: string;
       tjNumber?: string;
-      oltToTjMeters?: number;
-      tjDistanceMeters?: number;
+      oltToTjMeters?: number | null;
+      tjDistanceMeters?: number | null;
+      manualPowerDbm?: number | null;
+      fiberCoreColor?: string | null;
+      linkDownSmsEnabled?: boolean;
       pppoeUsername?: string;
       onuMac?: string;
       lastPaymentDate?: string;
@@ -591,18 +593,40 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  updateCustomerLinkDownAlert: (id: string, enabled: boolean) =>
+    apiFetch<{ ok: boolean; customer: Customer }>(
+      `/api/customers/${encodeURIComponent(id)}/link-down-alert`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ enabled }),
+      }
+    ),
+
   deleteCustomer: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/customers/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
 
-  createPon: (payload: { name: string; description?: string }) =>
+  createPon: (payload: {
+    name: string;
+    description?: string;
+    measuredPowerDbm?: number;
+    coreColor?: string;
+  }) =>
     apiFetch<{ pon: PonGroup }>('/api/pons', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  updatePon: (id: string, payload: { name: string; description?: string }) =>
+  updatePon: (
+    id: string,
+    payload: {
+      name: string;
+      description?: string;
+      measuredPowerDbm?: number | null;
+      coreColor?: string | null;
+    }
+  ) =>
     apiFetch<{ pon: PonGroup }>(`/api/pons/${encodeURIComponent(id)}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
@@ -622,6 +646,7 @@ export const api = {
     splitterRatio?: string;
     oltToTjMeters?: number;
     measuredPowerDbm?: number;
+    coreColor?: string;
   }) =>
     apiFetch<{ tjBox: PonTjBox }>('/api/tjs', {
       method: 'POST',
@@ -638,6 +663,7 @@ export const api = {
       splitterRatio?: string | null;
       oltToTjMeters?: number | null;
       measuredPowerDbm?: number | null;
+      coreColor?: string | null;
     }
   ) =>
     apiFetch<{ tjBox: PonTjBox; customers?: Customer[] }>(`/api/tjs/${encodeURIComponent(id)}`, {
@@ -677,9 +703,17 @@ export const api = {
     tjNumber?: string;
     oltToTjMeters?: number;
     tjDistanceMeters?: number;
+    manualPowerDbm?: number | null;
+    fiberCoreColor?: string | null;
   }) =>
     apiFetch<{ updatedCount: number; customers: Customer[] }>('/api/pon/assign-customers', {
       method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  saveDiagramConfig: (payload: Partial<NetworkDiagramConfig>) =>
+    apiFetch<{ ok: boolean; networkDiagram: NetworkDiagramConfig }>('/api/diagram/config', {
+      method: 'PUT',
       body: JSON.stringify(payload),
     }),
 
@@ -832,195 +866,14 @@ export const api = {
       }
     ),
 
-  getOltStatus: () => apiFetch<VsolOltStatusSnapshot>('/api/olt/status'),
-
-  createOltDevice: (payload: {
-    clientOwner: string;
-    name: string;
-    ipHost: string;
-    vendor: OltVendor;
-    snmpCommunity: string;
-    snmpPort: number;
-    snmpProfile: string;
-    webTelnetUser: string;
-    webPassword?: string;
-    webProtocol?: 'both' | 'http' | 'https';
-    httpPort: number;
-    httpsPort?: number | null;
-    telnetPort?: number;
-    enabled: boolean;
-    mode?: OltConnectionMode;
-    opticalEndpointPath?: string;
-    ponPortCount?: number;
-  }) =>
-    apiFetch<{ ok: boolean; deviceId?: string; message: string; snapshot: VsolOltStatusSnapshot }>(
-      '/api/olt/devices',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
-
-  testOltConnection: (payload: {
-    deviceId?: string;
-    clientOwner?: string;
-    name?: string;
-    ipHost: string;
-    vendor: OltVendor;
-    snmpCommunity?: string;
-    snmpPort?: number;
-    snmpProfile?: string;
-    webTelnetUser?: string;
-    webPassword?: string;
-    webProtocol?: 'both' | 'http' | 'https';
-    httpPort?: number;
-    httpsPort?: number | null;
-    telnetPort?: number;
-    mode?: OltConnectionMode;
-    opticalEndpointPath?: string;
-    ponPortCount?: number;
-  }) =>
-    apiFetch<{
-      ok: boolean;
-      sysName?: string;
-      sysDescr?: string;
-      message: string;
-    }>('/api/olt/test', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  updateOltDevice: (
-    id: string,
-    payload: {
-      clientOwner?: string;
-      name?: string;
-      ipHost?: string;
-      vendor?: OltVendor;
-      snmpCommunity?: string;
-      snmpPort?: number;
-      snmpProfile?: string;
-      webTelnetUser?: string;
-      webPassword?: string;
-      webProtocol?: 'both' | 'http' | 'https';
-      httpPort?: number;
-      httpsPort?: number | null;
-      telnetPort?: number;
-      enabled?: boolean;
-      mode?: OltConnectionMode;
-      opticalEndpointPath?: string;
-      ponPortCount?: number | null;
-    }
-  ) =>
-    apiFetch<{ ok: boolean; deviceId?: string; message: string; snapshot: VsolOltStatusSnapshot }>(
-      `/api/olt/devices/${encodeURIComponent(id)}`,
-      {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      }
-    ),
-
-  deleteOltDevice: (id: string) =>
-    apiFetch<{ ok: boolean; message: string; snapshot: VsolOltStatusSnapshot }>(
-      `/api/olt/devices/${encodeURIComponent(id)}`,
-      { method: 'DELETE' }
-    ),
-
-  testOltDevice: (id: string) =>
-    apiFetch<{
-      ok: boolean;
-      sysName?: string;
-      sysDescr?: string;
-      message: string;
-      snapshot: VsolOltStatusSnapshot;
-    }>(`/api/olt/devices/${encodeURIComponent(id)}/test`, {
-      method: 'POST',
-    }),
-
-  syncOltDevice: (id: string) =>
-    apiFetch<{
-      ok: boolean;
-      count: number;
-      matchedPppoeCount?: number;
-      message: string;
-      snapshot: VsolOltStatusSnapshot;
-    }>(`/api/olt/devices/${encodeURIComponent(id)}/sync`, {
-      method: 'POST',
-    }),
-
-  rotateOltDeviceSecret: (id: string) =>
-    apiFetch<{ ok: boolean; ingestSecret: string; snapshot: VsolOltStatusSnapshot }>(
-      `/api/olt/devices/${encodeURIComponent(id)}/rotate-secret`,
-      { method: 'POST' }
-    ),
-
-  saveOltConfig: (payload: {
-    apiUrl: string;
-    oltModel?: string;
-    username: string;
-    password?: string;
-    opticalEndpointPath?: string;
-    mode: OltConnectionMode;
-    autoSyncEnabled: boolean;
-  }) =>
-    apiFetch<{ ok: boolean; message: string; snapshot: VsolOltStatusSnapshot }>('/api/olt/config', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  clearOltConfig: () =>
-    apiFetch<{ ok: boolean; snapshot: VsolOltStatusSnapshot }>('/api/olt/config', {
-      method: 'DELETE',
-    }),
-
-  rotateOltSecret: () =>
-    apiFetch<{ ok: boolean; ingestSecret: string; snapshot: VsolOltStatusSnapshot }>(
-      '/api/olt/rotate-secret',
-      { method: 'POST' }
-    ),
-
-  syncOltNow: () =>
-    apiFetch<{
-      ok: boolean;
-      count: number;
-      matchedPppoeCount?: number;
-      message: string;
-      snapshot: VsolOltStatusSnapshot;
-    }>('/api/olt/sync', { method: 'POST' }),
-
-  loadOltDemoPreview: () =>
-    apiFetch<{ ok: boolean; message: string; snapshot: VsolOltStatusSnapshot }>(
-      '/api/olt/demo-preview',
-      { method: 'POST' }
-    ),
-
-  clearOltOnus: () =>
-    apiFetch<{ ok: boolean; snapshot: VsolOltStatusSnapshot }>('/api/olt/onus', {
-      method: 'DELETE',
-    }),
-
-  ingestOltPayload: (payload: unknown, oltId?: string) =>
-    apiFetch<{
-      ok: boolean;
-      count: number;
-      matchedPppoeCount?: number;
-      message: string;
-      snapshot: VsolOltStatusSnapshot;
-    }>('/api/olt/ingest', {
-      method: 'POST',
-      body: JSON.stringify({ onus: payload, ...(oltId ? { oltId } : {}) }),
-    }),
-
   syncNetworkDashboardNow: () =>
     apiFetch<{
       ok: boolean;
       mikrotikSynced: boolean;
-      oltSynced: boolean;
       errors: string[];
       message: string;
       customers: Customer[];
       mikrotikSessions: MikrotikSession[];
-      oltOnus: VsolOnuRecord[];
       networkEvents?: NetworkNotificationEventItem[];
       networkSummary: NetworkConnectionSummary;
     }>('/api/network/sync-now', { method: 'POST' }),
@@ -1030,31 +883,13 @@ export const api = {
       ok: boolean;
       message: string;
       mikrotikSessions: MikrotikSession[];
-      oltOnus: VsolOnuRecord[];
       networkSummary: NetworkConnectionSummary;
     }>('/api/network/demo-preview', { method: 'POST' }),
 
-  updateOltOnuLocation: (
-    onuId: string,
-    payload: {
-      customerId?: string;
-      ponId?: string;
-      ponPort?: string;
-      area?: string;
-      tjNumber?: string;
-      oltToTjMeters?: number | null;
-      tjDistanceMeters?: number | null;
-      distanceMeters?: number | null;
-    }
-  ) =>
-    apiFetch<{
-      ok: boolean;
-      message: string;
-      oltOnus: VsolOnuRecord[];
-      customers: Customer[];
-    }>(`/api/olt/onus/${encodeURIComponent(onuId)}/location`, {
-      method: 'PUT',
-      body: JSON.stringify(payload),
+  sendTestLinkDownAlert: (customerId?: string) =>
+    apiFetch<{ ok: boolean; message: string }>('/api/notifications/test-link-down', {
+      method: 'POST',
+      body: JSON.stringify(customerId ? { customerId } : {}),
     }),
 
   // Admin Broadcast Push & Device Subscription APIs

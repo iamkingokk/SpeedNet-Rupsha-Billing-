@@ -55,13 +55,7 @@ const SHEET_TABS = [
     name: 'TJ_Splitters',
     bengali: 'TJ বক্স ও স্প্লিটার (1:4 / 1:8)',
     columns:
-      'id, ponId, name, area, parentTjId, splitterRatio, oltToTjMeters, measuredPowerDbm, createdAt',
-  },
-  {
-    name: 'OLT_ONUs',
-    bengali: 'OLT ONU অপটিক্যাল ও দূরত্ব ডাটা',
-    columns:
-      'id, ponPort, onuId, onuName, macOrSn, status, onuRxDbm, oltRxDbm, txPowerDbm, distanceMeters, tjNumber, oltToTjMeters, tjDistanceMeters, tempC, description, custId, pppoeUsername, powerStatus, uptime, lastLog, uploadBytes, downloadBytes, lastUpdatedAt',
+      'id, ponId, name, area, parentTjId, splitterRatio, oltToTjMeters, measuredPowerDbm, coreColor, createdAt',
   },
   {
     name: 'Portal_Meta',
@@ -75,7 +69,7 @@ const SETUP_STEPS = [
     step: '01',
     title: 'Create a Google Sheet',
     bengali: 'নতুন Google Sheet খুলুন',
-    desc: 'Open Google Sheets and create a blank spreadsheet named "SpeedNet Rupsha Billing DB". All 8 tabs are auto-created.',
+    desc: 'Open Google Sheets and create a blank spreadsheet named "SpeedNet Rupsha Billing DB". All 7 tabs are auto-created.',
   },
   {
     step: '02',
@@ -517,7 +511,7 @@ export function AppsScriptView({
             { label: 'PONs', val: dbStatus?.counts.pons ?? 0, cls: 'text-indigo-700 dark:text-indigo-400' },
             { label: 'Areas', val: dbStatus?.counts.areas ?? 0, cls: 'text-emerald-700 dark:text-emerald-400' },
             { label: 'TJ / Splitters', val: dbStatus?.counts.tjBoxes ?? 0, cls: 'text-fuchsia-700 dark:text-fuchsia-400' },
-            { label: 'OLT ONUs', val: dbStatus?.counts.oltOnus ?? 0, cls: 'text-amber-700 dark:text-amber-400' },
+            { label: 'MikroTik Sessions', val: dbStatus?.counts.mikrotikSessions ?? 0, cls: 'text-amber-700 dark:text-amber-400' },
           ].map((stat) => (
             <div
               key={stat.label}
@@ -582,7 +576,7 @@ export function AppsScriptView({
               <span className="hidden sm:inline">Auto-Created Google Sheet Tabs (স্বয়ংক্রিয় শিট স্ট্রাকচার)</span>
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-              Code.gs v2.0 auto-initializes these 8 structured tabs when connected.
+              Code.gs v2.0 auto-initializes these 7 structured tabs when connected.
             </p>
           </div>
         </div>

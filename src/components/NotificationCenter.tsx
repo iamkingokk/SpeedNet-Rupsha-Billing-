@@ -1,6 +1,5 @@
 import {
   Activity,
-  AlertTriangle,
   Bell,
   BellOff,
   BellRing,
@@ -10,6 +9,8 @@ import {
   ChevronUp,
   Edit3,
   Megaphone,
+  MessageSquare,
+  Network,
   Radio,
   Send,
   Smartphone,
@@ -22,7 +23,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../api/client';
 import type {
@@ -32,6 +33,8 @@ import type {
   BroadcastTargetMode,
   Customer,
   EmployeePublic,
+  LinkDownAlertScope,
+  MikrotikSession,
   PushDevicePublic,
   VsolOnuRecord,
 } from '../types/portal';
@@ -63,8 +66,10 @@ interface NotificationCenterProps {
   onMarkAllRead: () => void;
   onClearEvents: () => void;
   onAddLocalEvent: (event: NetworkNotificationEvent) => void;
-  oltOnus: VsolOnuRecord[];
+  oltOnus?: VsolOnuRecord[];
+  mikrotikSessions?: MikrotikSession[];
   customers: Customer[];
+  onToggleCustomerLinkDownAlert?: (customerId: string, enabled: boolean) => Promise<void>;
   broadcasts: AdminBroadcastRecord[];
   pushDevices: PushDevicePublic[];
   registeredDevicesCount: number;
@@ -81,13 +86,12 @@ interface NotificationCenterProps {
     count: number
   ) => void;
   onDeleteBroadcast: (broadcastId: string) => Promise<void>;
-  onOpenOltDashboard?: () => void;
+  onOpenMikrotik?: () => void;
+  onOpenDiagram?: () => void;
   /** Optional external open/close control (e.g. from MobileBottomNav Alerts button) */
   externalOpen?: boolean;
   onExternalOpenChange?: (open: boolean) => void;
 }
-
-const THRESHOLD_OPTIONS = [-25, -26, -27, -28];
 
 const QUICK_BROADCAST_TEMPLATES: Array<{
   id: string;
@@ -100,8 +104,8 @@ const QUICK_BROADCAST_TEMPLATES: Array<{
   {
     id: 'down',
     label: '🔴 Connection Down',
-    title: 'Connection Down Alert — Fiber / LOS',
-    body: 'একজন গ্রাহকের কানেকশন বন্ধ হয়েছে (LOS / Offline)। দ্রুত লাইন ও TJ বক্স চেক করুন।',
+    title: 'Connection Down Alert — Link Offline',
+    body: 'একজন গ্রাহকের কানেকশন বন্ধ হয়েছে (Link Down / Offline)। দ্রুত লাইন ও TJ বক্স চেক করুন।',
     priority: 'urgent',
     networkKind: 'down',
   },
@@ -115,10 +119,10 @@ const QUICK_BROADCAST_TEMPLATES: Array<{
   },
   {
     id: 'db',
-    label: '⚠️ High / Critical dB',
-    title: 'High / Critical Optical dB Alert',
-    body: 'গ্রাহকের ONU সিগন্যাল লস (High dB) পাওয়া গেছে। ফাইবার প্যাচকর্ড ও স্প্লিটার চেক করুন।',
-    priority: 'urgent',
+    label: '⚠️ Fiber Check Notice',
+    title: 'Fiber Maintenance / Signal Check',
+    body: 'গ্রাহকের ফাইবার লাইন ও স্প্লিটার চেক করা প্রয়োজন।',
+    priority: 'warning',
     networkKind: 'db',
   },
   {
@@ -201,8 +205,10 @@ export function NotificationCenter({
   onMarkAllRead,
   onClearEvents,
   onAddLocalEvent,
-  oltOnus,
+  oltOnus = [],
+  mikrotikSessions = [],
   customers,
+  onToggleCustomerLinkDownAlert,
   broadcasts,
   pushDevices,
   registeredDevicesCount,
@@ -211,7 +217,8 @@ export function NotificationCenter({
   onPushDevicesChanged,
   onBroadcastSent,
   onDeleteBroadcast,
-  onOpenOltDashboard,
+  onOpenMikrotik,
+  onOpenDiagram,
   externalOpen,
   onExternalOpenChange,
 }: NotificationCenterProps) {
@@ -233,6 +240,20 @@ export function NotificationCenter({
   const [pushBusy, setPushBusy] = useState(false);
   const [autoPushSaving, setAutoPushSaving] = useState(false);
   const [testCounter, setTestCounter] = useState(0);
+
+  // SMS & Link-Down alert configuration draft state
+  const [smsGatewayDraft, setSmsGatewayDraft] = useState(autoPushConfig.smsGatewayUrl || '');
+  const [smsAdminMobileDraft, setSmsAdminMobileDraft] = useState(
+    autoPushConfig.smsAdminMobile || ''
+  );
+  const [smsCustSearch, setSmsCustSearch] = useState('');
+  const [togglingSmsCustId, setTogglingSmsCustId] = useState<string | null>(null);
+  const [testingLinkDown, setTestingLinkDown] = useState(false);
+
+  useEffect(() => {
+    setSmsGatewayDraft(autoPushConfig.smsGatewayUrl || '');
+    setSmsAdminMobileDraft(autoPushConfig.smsAdminMobile || '');
+  }, [autoPushConfig.smsAdminMobile, autoPushConfig.smsGatewayUrl]);
 
   // Admin broadcast composer state
   const [bcTitle, setBcTitle] = useState('');
@@ -258,15 +279,37 @@ export function NotificationCenter({
     () =>
       buildActiveNetworkAlertsList({
         oltOnus,
+        mikrotikSessions,
         customers,
         highLossThresholdDbm: prefs.highLossThresholdDbm,
         includeWeakDb: prefs.includeWeakDb,
       }),
-    [customers, oltOnus, prefs.highLossThresholdDbm, prefs.includeWeakDb]
+    [customers, mikrotikSessions, oltOnus, prefs.highLossThresholdDbm, prefs.includeWeakDb]
   );
 
   const sortedCustomerChoices = useMemo(
     () => [...customers].sort((a, b) => a.name.localeCompare(b.name)).slice(0, 200),
+    [customers]
+  );
+
+  const specificAlertCustomers = useMemo(() => {
+    const q = smsCustSearch.trim().toLowerCase();
+    const list = customers.filter((c) => {
+      if (!q) return true;
+      return (
+        c.name.toLowerCase().includes(q) ||
+        c.custId.toLowerCase().includes(q) ||
+        (c.pppoeUsername || '').toLowerCase().includes(q) ||
+        c.mobile.toLowerCase().includes(q)
+      );
+    });
+    return [...list]
+      .sort((a, b) => Number(Boolean(b.linkDownSmsEnabled)) - Number(Boolean(a.linkDownSmsEnabled)))
+      .slice(0, 60);
+  }, [customers, smsCustSearch]);
+
+  const smsAlertEnabledCount = useMemo(
+    () => customers.filter((c) => Boolean(c.linkDownSmsEnabled)).length,
     [customers]
   );
 
@@ -359,7 +402,7 @@ export function NotificationCenter({
         if (isWebPushSupported()) {
           const regRes = await registerThisDeviceForWebPush();
           pushNote = regRes.ok
-            ? ' অ্যাপ বন্ধ থাকলেও Admin ও Auto OLT নোটিফিকেশন সরাসরি ফোনে/পিসিতে আসবে!'
+            ? ' অ্যাপ বন্ধ থাকলেও Admin ও MikroTik Link-Down নোটিফিকেশন সরাসরি ফোনে/পিসিতে আসবে!'
             : ` (ব্যাকগ্রাউন্ড Push: ${regRes.message || 'চালু হয়নি'})`;
         }
 
@@ -369,7 +412,7 @@ export function NotificationCenter({
           type: 'connection_online',
           severity: 'success',
           title: 'SpeedNet Rupsha Alerts Active',
-          body: 'এখন থেকে Admin ব্রডকাস্ট ও OLT/MikroTik অটো এলার্ট সরাসরি আপনার ফোনে/পিসিতে আসবে।',
+          body: 'এখন থেকে Admin ব্রডকাস্ট ও MikroTik অটো Link-Down এলার্ট সরাসরি আপনার ফোনে/পিসিতে আসবে।',
           customerName: 'SpeedNet Alert System',
           statusLabel: 'Alerts Enabled',
           timestamp: new Date().toISOString(),
@@ -433,6 +476,7 @@ export function NotificationCenter({
         ...(patch.notifyConnectionDown !== undefined
           ? { notifyConnectionDown: patch.notifyConnectionDown }
           : {}),
+        ...(patch.linkDownScope !== undefined ? { linkDownScope: patch.linkDownScope } : {}),
         ...(patch.notifyConnectionOnline !== undefined
           ? { notifyConnectionOnline: patch.notifyConnectionOnline }
           : {}),
@@ -449,6 +493,28 @@ export function NotificationCenter({
     }
   }
 
+  async function handleSaveSmsSettings() {
+    setStatusMsg(null);
+    await handleUpdateServerAutoPush({
+      smsGatewayUrl: smsGatewayDraft.trim(),
+      smsAdminMobile: smsAdminMobileDraft.trim(),
+    });
+    setStatusMsg('✅ Link-Down SMS ও Gateway সেটিংস সেভ হয়েছে।');
+  }
+
+  async function handleTestLinkDownSmsAlert() {
+    setTestingLinkDown(true);
+    setStatusMsg(null);
+    try {
+      const res = await api.sendTestLinkDownAlert(selectedCustomerId || undefined);
+      setStatusMsg(`✅ ${res.message}`);
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Test Link-Down Alert পাঠানো যায়নি।');
+    } finally {
+      setTestingLinkDown(false);
+    }
+  }
+
   function applyQuickTemplate(tpl: (typeof QUICK_BROADCAST_TEMPLATES)[number]) {
     const picked = selectedCustomerId
       ? customers.find((c) => c.id === selectedCustomerId)
@@ -457,23 +523,17 @@ export function NotificationCenter({
     if (picked && tpl.networkKind) {
       const idStr = picked.pppoeUsername || picked.custId;
       const locStr = [picked.area, picked.tjNumber].filter(Boolean).join(' · ');
-      const matchedOnu = oltOnus.find(
-        (o) =>
-          (o.pppoeUsername &&
-            picked.pppoeUsername &&
-            o.pppoeUsername.toLowerCase() === picked.pppoeUsername.toLowerCase()) ||
-          (o.custId && o.custId.toLowerCase() === picked.custId.toLowerCase())
-      );
       const dbmPart =
-        matchedOnu && matchedOnu.onuRxDbm !== null
-          ? ` · ONU Rx: ${matchedOnu.onuRxDbm.toFixed(2)} dBm`
+        picked.manualPowerDbm !== undefined &&
+        picked.manualPowerDbm !== null &&
+        Number.isFinite(picked.manualPowerDbm)
+          ? ` · Power: ${picked.manualPowerDbm.toFixed(2)} dBm`
           : '';
-      const ponPart = matchedOnu?.ponPort ? ` · ${matchedOnu.ponPort}` : '';
 
       if (tpl.networkKind === 'down') {
         setBcTitle(`Connection Down — ${picked.name}`);
         setBcBody(
-          `${picked.name} (${idStr})${ponPart}${locStr ? ` · ${locStr}` : ''}${dbmPart} · লাইন ডাউন / অফলাইন হয়েছে। দ্রুত চেক করুন।`
+          `${picked.name} (${idStr})${locStr ? ` · ${locStr}` : ''}${dbmPart} · লাইন ডাউন / অফলাইন হয়েছে। দ্রুত চেক করুন।`
         );
         setBcPriority('urgent');
         return;
@@ -481,17 +541,17 @@ export function NotificationCenter({
       if (tpl.networkKind === 'online') {
         setBcTitle(`Back Online — ${picked.name}`);
         setBcBody(
-          `${picked.name} (${idStr})${ponPart}${locStr ? ` · ${locStr}` : ''}${dbmPart} · কানেকশন আবার অনলাইন হয়েছে।`
+          `${picked.name} (${idStr})${locStr ? ` · ${locStr}` : ''}${dbmPart} · কানেকশন আবার অনলাইন হয়েছে।`
         );
         setBcPriority('info');
         return;
       }
       if (tpl.networkKind === 'db') {
-        setBcTitle(`High dB Alert — ${picked.name}`);
+        setBcTitle(`Fiber Check — ${picked.name}`);
         setBcBody(
-          `${picked.name} (${idStr})${ponPart}${locStr ? ` · ${locStr}` : ''}${dbmPart} · হাই/ক্রিটিক্যাল অপটিক্যাল dB লস — ফাইবার ও TJ চেক করুন।`
+          `${picked.name} (${idStr})${locStr ? ` · ${locStr}` : ''}${dbmPart} · ফাইবার ও TJ চেক করুন।`
         );
-        setBcPriority('urgent');
+        setBcPriority('warning');
         return;
       }
     }
@@ -624,11 +684,11 @@ export function NotificationCenter({
         return `${idx + 1}. ${a.customerName}${idTag}${loc ? ` [${loc}]` : ''} — ${a.statusLabel}`;
       });
       if (activeAlerts.length > 6) {
-        lines.push(`...আরো ${activeAlerts.length - 6}টি ইস্যু OLT Dashboard-এ দেখুন।`);
+        lines.push(`...আরো ${activeAlerts.length - 6}টি ইস্যু MikroTik API পেজে দেখুন।`);
       }
 
       await dispatchBroadcastPayload({
-        title: `🚨 Active Issues (${activeAlerts.length}): ${headerParts.join(' · ') || 'OLT Alerts'}`,
+        title: `🚨 Active Issues (${activeAlerts.length}): ${headerParts.join(' · ') || 'Link Alerts'}`,
         body: lines.join('\n'),
         priority: 'urgent',
         targetMode: 'all',
@@ -700,27 +760,11 @@ export function NotificationCenter({
         type: 'connection_down',
         severity: 'critical',
         title: 'Connection Down — Abu Bakkar',
-        body: 'bakkar15000@sp · EPON0/1 · TJ-01 · LOS / Fiber Down · -31.40 dBm',
+        body: 'bakkar15000@sp · TJ-01 · PPPoE Offline',
         customerName: 'Abu Bakkar',
         pppoeUsername: 'bakkar15000@sp',
-        ponPort: 'EPON0/1',
         tjLabel: 'TJ-01',
-        onuRxDbm: -31.4,
-        statusLabel: 'LOS / Fiber Down',
-        timestamp: nowIso,
-      },
-      {
-        id: `test::db::${Date.now()}`,
-        type: 'db_high',
-        severity: 'critical',
-        title: 'High dB Alert — Abu Bakkar',
-        body: 'bakkar15000@sp · EPON0/1 · TJ-01 · ONU Rx: -29.20 dBm (High dB Loss)',
-        customerName: 'Abu Bakkar',
-        pppoeUsername: 'bakkar15000@sp',
-        ponPort: 'EPON0/1',
-        tjLabel: 'TJ-01',
-        onuRxDbm: -29.2,
-        statusLabel: '-29.20 dBm',
+        statusLabel: 'PPPoE Offline',
         timestamp: nowIso,
       },
       {
@@ -728,12 +772,10 @@ export function NotificationCenter({
         type: 'connection_online',
         severity: 'success',
         title: 'Back Online — Abu Bakkar',
-        body: 'bakkar15000@sp · EPON0/1 · TJ-01 · ONU Online · -19.45 dBm',
+        body: 'bakkar15000@sp · TJ-01 · IP 10.10.2.15 · PPPoE Online',
         customerName: 'Abu Bakkar',
         pppoeUsername: 'bakkar15000@sp',
-        ponPort: 'EPON0/1',
         tjLabel: 'TJ-01',
-        onuRxDbm: -19.45,
         statusLabel: 'Online',
         timestamp: nowIso,
       },
@@ -847,8 +889,8 @@ export function NotificationCenter({
                     </h2>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                       {isAdmin
-                        ? 'অটো ও ম্যানুয়াল Push · Live Log · Active Issues'
-                        : 'Admin নোটিশ · কানেকশন বন্ধ · অনলাইন · হাই dB'}
+                        ? 'অটো ও ম্যানুয়াল Push · Link-Down SMS · Live Log'
+                        : 'Admin নোটিশ · কানেকশন বন্ধ · অনলাইন এলার্ট'}
                     </p>
                   </div>
                 </div>
@@ -1051,12 +1093,12 @@ export function NotificationCenter({
                             </div>
                           </div>
 
-                          {/* Server Auto-Push Rules for All Staff Phones */}
+                          {/* Server Auto-Push Rules & Link-Down SMS Settings */}
                           {showAutoSettings && (
-                            <div className="pt-2.5 border-t border-indigo-200/70 dark:border-indigo-900/50 space-y-2">
+                            <div className="pt-2.5 border-t border-indigo-200/70 dark:border-indigo-900/50 space-y-2.5">
                               <div className="flex items-center justify-between gap-2">
                                 <span className="text-[11px] font-extrabold text-slate-800 dark:text-slate-200">
-                                  অটো ফোনে Push (সব কর্মচারীর ফোনে অটো যাবে)
+                                  অটো ফোনে Push ও Link-Down SMS
                                 </span>
                                 <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 cursor-pointer">
                                   <input
@@ -1072,11 +1114,168 @@ export function NotificationCenter({
                                 </label>
                               </div>
 
+                              {/* Link-Down Alert Scope Selector: All / Specific / Off */}
+                              <div className="rounded-xl bg-white/95 dark:bg-slate-900/85 border border-amber-200 dark:border-amber-900/60 p-2.5 space-y-2">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[11px] font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                                    <MessageSquare className="h-3.5 w-3.5 text-amber-600" />
+                                    Link-Down Alert &amp; SMS Scope
+                                  </span>
+                                  <span className="font-mono-num text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                                    {smsAlertEnabledCount} Specific ON
+                                  </span>
+                                </div>
+                                <div className="grid grid-cols-3 gap-1.5">
+                                  {(
+                                    [
+                                      { id: 'all', label: 'All Users Down' },
+                                      { id: 'specific', label: 'Specific Users' },
+                                      { id: 'off', label: 'Off' },
+                                    ] as Array<{ id: LinkDownAlertScope; label: string }>
+                                  ).map((opt) => (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      disabled={autoPushSaving}
+                                      onClick={() =>
+                                        void handleUpdateServerAutoPush({
+                                          linkDownScope: opt.id,
+                                          notifyConnectionDown: opt.id !== 'off',
+                                        })
+                                      }
+                                      className={`rounded-lg px-2 py-1.5 text-[10.5px] font-extrabold transition-colors touch-manipulation ${
+                                        autoPushConfig.linkDownScope === opt.id
+                                          ? opt.id === 'off'
+                                            ? 'bg-slate-700 text-white'
+                                            : 'bg-amber-600 text-white shadow-xs'
+                                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                                      }`}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  ))}
+                                </div>
+                                <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
+                                  {autoPushConfig.linkDownScope === 'all'
+                                    ? 'যেকোনো গ্রাহকের লিংক বন্ধ হলেই এলার্ট/SMS আসবে।'
+                                    : autoPushConfig.linkDownScope === 'specific'
+                                      ? 'কেবল নিচের নির্দিষ্ট (ON) গ্রাহকদের লিংক বন্ধ হলেই এলার্ট/SMS আসবে।'
+                                      : 'লিংক-ডাউন এলার্ট বন্ধ রয়েছে।'}
+                                </p>
+
+                                {autoPushConfig.linkDownScope === 'specific' && (
+                                  <div className="space-y-1.5 pt-1 border-t border-slate-100 dark:border-slate-800">
+                                    <input
+                                      type="search"
+                                      value={smsCustSearch}
+                                      onChange={(e) => setSmsCustSearch(e.target.value)}
+                                      placeholder="কাস্টমার নাম / PPPoE / ID খুঁজুন..."
+                                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-[11px] text-slate-900 dark:text-white outline-none"
+                                    />
+                                    <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
+                                      {specificAlertCustomers.map((c) => {
+                                        const isOn = Boolean(c.linkDownSmsEnabled);
+                                        return (
+                                          <div
+                                            key={c.id}
+                                            className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/70 px-2 py-1 text-[11px]"
+                                          >
+                                            <div className="min-w-0">
+                                              <p className="font-bold text-slate-800 dark:text-slate-100 truncate">
+                                                {c.name}
+                                              </p>
+                                              <p className="font-mono-num text-[10px] text-slate-500 truncate">
+                                                {c.pppoeUsername || c.custId} · {c.mobile}
+                                              </p>
+                                            </div>
+                                            {onToggleCustomerLinkDownAlert && (
+                                              <button
+                                                type="button"
+                                                disabled={togglingSmsCustId === c.id}
+                                                onClick={async () => {
+                                                  setTogglingSmsCustId(c.id);
+                                                  try {
+                                                    await onToggleCustomerLinkDownAlert(c.id, !isOn);
+                                                  } finally {
+                                                    setTogglingSmsCustId(null);
+                                                  }
+                                                }}
+                                                className={`shrink-0 rounded-md px-2 py-1 text-[10px] font-extrabold ${
+                                                  isOn
+                                                    ? 'bg-amber-600 text-white'
+                                                    : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                                                }`}
+                                              >
+                                                {isOn ? 'ON' : 'OFF'}
+                                              </button>
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+
+                                {/* SMS Gateway & Admin Mobile Settings */}
+                                <div className="space-y-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-800">
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                    <input
+                                      type="tel"
+                                      value={smsAdminMobileDraft}
+                                      onChange={(e) => setSmsAdminMobileDraft(e.target.value)}
+                                      placeholder="Admin SMS Mobile (017...)"
+                                      aria-label="Admin SMS Mobile"
+                                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-[11px] font-mono-num text-slate-900 dark:text-white outline-none"
+                                    />
+                                    <label className="inline-flex items-center gap-1.5 rounded-lg bg-slate-50 dark:bg-slate-800/70 px-2.5 py-1.5 text-[10.5px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        disabled={autoPushSaving}
+                                        checked={Boolean(autoPushConfig.smsRelayDiscord)}
+                                        onChange={(e) =>
+                                          void handleUpdateServerAutoPush({
+                                            smsRelayDiscord: e.target.checked,
+                                          })
+                                        }
+                                        className="h-3.5 w-3.5 accent-indigo-600 rounded"
+                                      />
+                                      Discord-এও লিংক-ডাউন পাঠাও
+                                    </label>
+                                  </div>
+                                  <input
+                                    type="url"
+                                    value={smsGatewayDraft}
+                                    onChange={(e) => setSmsGatewayDraft(e.target.value)}
+                                    placeholder="SMS Gateway URL (e.g. https://sms.example/send?to={mobile}&msg={message})"
+                                    aria-label="SMS Gateway URL"
+                                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-[11px] font-mono text-slate-900 dark:text-white outline-none"
+                                  />
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={autoPushSaving}
+                                      onClick={() => void handleSaveSmsSettings()}
+                                      className="rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-2.5 py-1.5 text-[10.5px] font-extrabold text-white"
+                                    >
+                                      Save SMS Settings
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={testingLinkDown}
+                                      onClick={() => void handleTestLinkDownSmsAlert()}
+                                      className="rounded-lg border border-amber-400 bg-amber-500/12 hover:bg-amber-500/20 disabled:opacity-60 px-2.5 py-1.5 text-[10.5px] font-extrabold text-amber-800 dark:text-amber-300"
+                                    >
+                                      {testingLinkDown ? 'Testing...' : 'Test Link-Down Alert'}
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+
                               <div className="grid grid-cols-1 gap-1.5">
                                 <label className="flex items-center justify-between gap-2 rounded-xl bg-white/90 dark:bg-slate-900/80 px-2.5 py-2 text-[11px] font-bold text-slate-800 dark:text-slate-100 cursor-pointer">
                                   <span className="flex items-center gap-1.5">
                                     <WifiOff className="h-3.5 w-3.5 text-rose-600" />
-                                    Connection Down / LOS (Auto Push)
+                                    Connection Down (Auto Push)
                                   </span>
                                   <input
                                     type="checkbox"
@@ -1085,6 +1284,11 @@ export function NotificationCenter({
                                     onChange={(e) =>
                                       void handleUpdateServerAutoPush({
                                         notifyConnectionDown: e.target.checked,
+                                        linkDownScope: e.target.checked
+                                          ? autoPushConfig.linkDownScope === 'off'
+                                            ? 'all'
+                                            : autoPushConfig.linkDownScope
+                                          : 'off',
                                       })
                                     }
                                     className="h-4 w-4 accent-emerald-600 rounded"
@@ -1108,68 +1312,6 @@ export function NotificationCenter({
                                     className="h-4 w-4 accent-emerald-600 rounded"
                                   />
                                 </label>
-
-                                <div className="rounded-xl bg-white/90 dark:bg-slate-900/80 px-2.5 py-2 space-y-1.5">
-                                  <label className="flex items-center justify-between gap-2 text-[11px] font-bold text-slate-800 dark:text-slate-100 cursor-pointer">
-                                    <span className="flex items-center gap-1.5">
-                                      <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
-                                      High / Critical Optical dB (Auto Push)
-                                    </span>
-                                    <input
-                                      type="checkbox"
-                                      disabled={autoPushSaving || !autoPushConfig.enabled}
-                                      checked={autoPushConfig.notifyHighDb}
-                                      onChange={(e) =>
-                                        void handleUpdateServerAutoPush({
-                                          notifyHighDb: e.target.checked,
-                                        })
-                                      }
-                                      className="h-4 w-4 accent-emerald-600 rounded"
-                                    />
-                                  </label>
-                                  {autoPushConfig.notifyHighDb && (
-                                    <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-slate-100 dark:border-slate-800">
-                                      <div className="flex items-center gap-1">
-                                        <span className="text-[10px] font-bold text-slate-500">
-                                          Threshold:
-                                        </span>
-                                        {THRESHOLD_OPTIONS.map((t) => (
-                                          <button
-                                            key={t}
-                                            type="button"
-                                            disabled={autoPushSaving}
-                                            onClick={() =>
-                                              void handleUpdateServerAutoPush({
-                                                highLossThresholdDbm: t,
-                                              })
-                                            }
-                                            className={`rounded-md px-1.5 py-0.5 font-mono-num text-[10px] font-bold ${
-                                              autoPushConfig.highLossThresholdDbm === t
-                                                ? 'bg-amber-500 text-white'
-                                                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                                            }`}
-                                          >
-                                            {t} dBm
-                                          </button>
-                                        ))}
-                                      </div>
-                                      <label className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">
-                                        <input
-                                          type="checkbox"
-                                          disabled={autoPushSaving}
-                                          checked={autoPushConfig.includeWeakDb}
-                                          onChange={(e) =>
-                                            void handleUpdateServerAutoPush({
-                                              includeWeakDb: e.target.checked,
-                                            })
-                                          }
-                                          className="h-3.5 w-3.5 accent-amber-500 rounded"
-                                        />
-                                        Weak (-25)
-                                      </label>
-                                    </div>
-                                  )}
-                                </div>
                               </div>
                             </div>
                           )}
@@ -1532,7 +1674,7 @@ export function NotificationCenter({
                       >
                         <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
                           <Zap className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                          অটো এলার্ট সেটিংস (Down · Online · High dB)
+                          অটো এলার্ট ও Link-Down Scope
                         </span>
                         {showAutoSettings ? (
                           <ChevronUp className="h-4 w-4 text-slate-400" />
@@ -1563,12 +1705,50 @@ export function NotificationCenter({
                                 if (isAdmin) {
                                   void handleUpdateServerAutoPush({
                                     notifyConnectionDown: e.target.checked,
+                                    linkDownScope: e.target.checked
+                                      ? autoPushConfig.linkDownScope === 'off'
+                                        ? 'all'
+                                        : autoPushConfig.linkDownScope
+                                      : 'off',
                                   });
                                 }
                               }}
                               className="h-4 w-4 accent-emerald-600 rounded"
                             />
                           </label>
+
+                          {isAdmin && (
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {(
+                                [
+                                  { id: 'all', label: 'All Down' },
+                                  { id: 'specific', label: `Specific (${smsAlertEnabledCount})` },
+                                  { id: 'off', label: 'Off' },
+                                ] as Array<{ id: LinkDownAlertScope; label: string }>
+                              ).map((opt) => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  disabled={autoPushSaving}
+                                  onClick={() =>
+                                    void handleUpdateServerAutoPush({
+                                      linkDownScope: opt.id,
+                                      notifyConnectionDown: opt.id !== 'off',
+                                    })
+                                  }
+                                  className={`rounded-lg px-2 py-1.5 text-[10.5px] font-extrabold transition-colors ${
+                                    autoPushConfig.linkDownScope === opt.id
+                                      ? opt.id === 'off'
+                                        ? 'bg-slate-700 text-white'
+                                        : 'bg-amber-600 text-white'
+                                      : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                          )}
 
                           <label className="flex items-center justify-between gap-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2 cursor-pointer">
                             <div className="flex items-center gap-2.5 min-w-0">
@@ -1599,82 +1779,6 @@ export function NotificationCenter({
                               className="h-4 w-4 accent-emerald-600 rounded"
                             />
                           </label>
-
-                          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2 space-y-2">
-                            <label className="flex items-center justify-between gap-3 cursor-pointer">
-                              <div className="flex items-center gap-2.5 min-w-0">
-                                <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
-                                <div className="min-w-0">
-                                  <p className="text-xs font-bold text-slate-900 dark:text-white">
-                                    High / Critical Optical dB
-                                  </p>
-                                  <p className="text-[10.5px] text-slate-500 truncate">
-                                    কার dB হাই হচ্ছে (&gt; -8 বা ≤ {prefs.highLossThresholdDbm} dBm)
-                                  </p>
-                                </div>
-                              </div>
-                              <input
-                                type="checkbox"
-                                checked={isAdmin ? autoPushConfig.notifyHighDb : prefs.notifyHighDb}
-                                onChange={(e) => {
-                                  onUpdatePrefs({ ...prefs, notifyHighDb: e.target.checked });
-                                  if (isAdmin) {
-                                    void handleUpdateServerAutoPush({
-                                      notifyHighDb: e.target.checked,
-                                    });
-                                  }
-                                }}
-                                className="h-4 w-4 accent-emerald-600 rounded"
-                              />
-                            </label>
-
-                            {(isAdmin ? autoPushConfig.notifyHighDb : prefs.notifyHighDb) && (
-                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-100 dark:border-slate-800">
-                                <div className="flex items-center gap-1">
-                                  <span className="text-[10px] font-bold text-slate-500">
-                                    Alert at:
-                                  </span>
-                                  {THRESHOLD_OPTIONS.map((t) => (
-                                    <button
-                                      key={t}
-                                      type="button"
-                                      onClick={() => {
-                                        onUpdatePrefs({ ...prefs, highLossThresholdDbm: t });
-                                        if (isAdmin) {
-                                          void handleUpdateServerAutoPush({
-                                            highLossThresholdDbm: t,
-                                          });
-                                        }
-                                      }}
-                                      className={`rounded-md px-1.5 py-0.5 font-mono-num text-[10px] font-bold ${
-                                        prefs.highLossThresholdDbm === t
-                                          ? 'bg-amber-500 text-white'
-                                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                                      }`}
-                                    >
-                                      {t} dBm
-                                    </button>
-                                  ))}
-                                </div>
-                                <label className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">
-                                  <input
-                                    type="checkbox"
-                                    checked={prefs.includeWeakDb}
-                                    onChange={(e) => {
-                                      onUpdatePrefs({ ...prefs, includeWeakDb: e.target.checked });
-                                      if (isAdmin) {
-                                        void handleUpdateServerAutoPush({
-                                          includeWeakDb: e.target.checked,
-                                        });
-                                      }
-                                    }}
-                                    className="h-3.5 w-3.5 accent-amber-500 rounded"
-                                  />
-                                  Weak (-25)
-                                </label>
-                              </div>
-                            )}
-                          </div>
                         </div>
                       )}
                     </div>
@@ -1687,12 +1791,12 @@ export function NotificationCenter({
                           <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
                             {activeTab === 'events'
                               ? 'কোনো নতুন লাইভ ইভেন্ট এখনো আসেনি'
-                              : 'এই মুহূর্তে কোনো ক্রিটিক্যাল/অফলাইন ইস্যু নেই'}
+                              : 'এই মুহূর্তে কোনো অফলাইন/লিংক-ডাউন ইস্যু নেই'}
                           </p>
                           <p className="text-[11px] text-slate-500 mt-1">
                             {activeTab === 'events'
-                              ? 'Test Popup বা OLT/MikroTik লাইভ সিঙ্ক হলে এখানে এলার্ট দেখাবে।'
-                              : 'সব ONU সিগন্যাল ও কানেকশন স্বাভাবিক রয়েছে।'}
+                              ? 'Test Popup বা MikroTik লাইভ সিঙ্ক হলে এখানে এলার্ট দেখাবে।'
+                              : 'সব PPPoE কানেকশন স্বাভাবিক রয়েছে।'}
                           </p>
                         </div>
                       ) : (
@@ -1838,18 +1942,35 @@ export function NotificationCenter({
                       ? 'Sending Active Issues...'
                       : `Send All ${activeAlerts.length} Issues to Staff Phones`}
                   </button>
-                ) : onOpenOltDashboard ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOpen(false);
-                      onOpenOltDashboard();
-                    }}
-                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 py-3 text-sm sm:text-xs font-extrabold text-white shadow-sm touch-manipulation"
-                  >
-                    <Radio className="h-4 w-4" />
-                    Open OLT Dashboard
-                  </button>
+                ) : (onOpenDiagram || onOpenMikrotik) ? (
+                  <div className="flex items-center gap-2">
+                    {onOpenDiagram && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpen(false);
+                          onOpenDiagram();
+                        }}
+                        className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 py-3 text-sm sm:text-xs font-extrabold text-white shadow-sm touch-manipulation"
+                      >
+                        <Network className="h-4 w-4" />
+                        Network Diagram
+                      </button>
+                    )}
+                    {onOpenMikrotik && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpen(false);
+                          onOpenMikrotik();
+                        }}
+                        className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-sky-600 hover:bg-sky-700 py-3 text-sm sm:text-xs font-extrabold text-white shadow-sm touch-manipulation"
+                      >
+                        <Radio className="h-4 w-4" />
+                        MikroTik API
+                      </button>
+                    )}
+                  </div>
                 ) : null}
               </div>
             </div>

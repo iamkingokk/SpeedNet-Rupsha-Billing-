@@ -20,7 +20,6 @@ import type {
   PonArea,
   PonGroup,
   PonTjBox,
-  VsolOnuRecord,
 } from '../types/portal';
 import {
   buildCustomerReminderMessage,
@@ -32,7 +31,8 @@ import {
   isCustomerPaid,
   sanitizePhoneForTel,
 } from '../utils/billing';
-import { buildOltDashboardSummary, formatDbm, formatDistanceMeters } from '../utils/network';
+import { formatDbm, formatDistanceMeters } from '../utils/network';
+import { FIBER_CORE_COLORS, resolveCoreColorInfo } from '../utils/networkTopology';
 import {
   collectUniqueAreaOptions,
   collectUniqueTjOptions,
@@ -54,11 +54,23 @@ interface PonViewProps {
   tjBoxes?: PonTjBox[];
   customers: Customer[];
   mikrotikSessions?: MikrotikSession[];
-  oltOnus?: VsolOnuRecord[];
   referenceDate: string;
   loading?: boolean;
-  onCreatePon: (payload: { name: string; description?: string }) => Promise<void>;
-  onUpdatePon: (id: string, payload: { name: string; description?: string }) => Promise<void>;
+  onCreatePon: (payload: {
+    name: string;
+    description?: string;
+    measuredPowerDbm?: number;
+    coreColor?: string;
+  }) => Promise<void>;
+  onUpdatePon: (
+    id: string,
+    payload: {
+      name: string;
+      description?: string;
+      measuredPowerDbm?: number | null;
+      coreColor?: string | null;
+    }
+  ) => Promise<void>;
   onDeletePon: (id: string) => Promise<void>;
   onCreateArea: (payload: { ponId: string; name: string }) => Promise<void>;
   onUpdateArea: (id: string, payload: { ponId: string; name: string }) => Promise<void>;
@@ -71,6 +83,7 @@ interface PonViewProps {
     splitterRatio?: string;
     oltToTjMeters?: number;
     measuredPowerDbm?: number;
+    coreColor?: string;
   }) => Promise<void>;
   onUpdateTjBox?: (
     id: string,
@@ -82,6 +95,7 @@ interface PonViewProps {
       splitterRatio?: string | null;
       oltToTjMeters?: number | null;
       measuredPowerDbm?: number | null;
+      coreColor?: string | null;
     }
   ) => Promise<void>;
   onDeleteTjBox?: (id: string) => Promise<void>;
@@ -102,8 +116,6 @@ export function PonView({
   areas,
   tjBoxes = [],
   customers,
-  mikrotikSessions = [],
-  oltOnus = [],
   referenceDate,
   loading = false,
   onCreatePon,
@@ -134,6 +146,8 @@ export function PonView({
   const [editingPon, setEditingPon] = useState<PonGroup | null>(null);
   const [ponName, setPonName] = useState('');
   const [ponDesc, setPonDesc] = useState('');
+  const [ponPower, setPonPower] = useState('');
+  const [ponCoreColor, setPonCoreColor] = useState('');
   const [ponSaving, setPonSaving] = useState(false);
   const [ponError, setPonError] = useState<string | null>(null);
 
@@ -144,6 +158,7 @@ export function PonView({
   const [tjName, setTjName] = useState('');
   const [tjArea, setTjArea] = useState('');
   const [tjMeasuredPower, setTjMeasuredPower] = useState('');
+  const [tjCoreColor, setTjCoreColor] = useState('');
   const [tjSaving, setTjSaving] = useState(false);
   const [tjError, setTjError] = useState<string | null>(null);
 
@@ -205,34 +220,7 @@ export function PonView({
     }));
   }, [activePonSummary, effectivePonId, overview.ponSummaries]);
 
-  const oltSummary = useMemo(
-    () =>
-      buildOltDashboardSummary({
-        onus: oltOnus,
-        mikrotikSessions,
-        customers,
-        pons,
-        areas,
-        tjBoxes,
-        referenceDate,
-      }),
-    [areas, customers, mikrotikSessions, oltOnus, pons, referenceDate, tjBoxes]
-  );
-
-  const tjOpticalByPonAndName = useMemo(() => {
-    const byPonAndName = new Map<string, (typeof oltSummary.tjBreakdown)[number]>();
-    const byNameOnly = new Map<string, (typeof oltSummary.tjBreakdown)[number]>();
-    for (const tb of oltSummary.tjBreakdown) {
-      const normName = tb.tjLabel.trim().toLowerCase();
-      if (tb.portalPonId) {
-        byPonAndName.set(`${tb.portalPonId}::${normName}`, tb);
-      }
-      if (!byNameOnly.has(normName)) {
-        byNameOnly.set(normName, tb);
-      }
-    }
-    return { byPonAndName, byNameOnly };
-  }, [oltSummary]);
+  // Compute manual optical signal state from saved power values
 
   const allTjSummaries = useMemo(
     () =>
@@ -292,21 +280,8 @@ export function PonView({
     return m;
   }, [visibleTjSummaries]);
 
-  function getTjOpticalStats(ponId: string, tjName: string, fallbackPower?: number | null) {
-    const key = `${ponId}::${tjName.trim().toLowerCase()}`;
-    const stat =
-      tjOpticalByPonAndName.byPonAndName.get(key) ||
-      tjOpticalByPonAndName.byNameOnly.get(tjName.trim().toLowerCase());
-    if (stat) {
-      return {
-        dbm: stat.bestOnuRxDbm ?? stat.avgOnuRxDbm ?? fallbackPower ?? null,
-        avgDbm: stat.avgOnuRxDbm,
-        level: stat.signalHealth.level,
-        label: stat.signalHealth.label,
-        avgDist: stat.avgOltDistanceMeters,
-      };
-    }
-    if (fallbackPower !== null && fallbackPower !== undefined) {
+  function getTjOpticalStats(_ponId: string, _tjName: string, fallbackPower?: number | null) {
+    if (fallbackPower !== null && fallbackPower !== undefined && Number.isFinite(fallbackPower)) {
       return {
         dbm: fallbackPower,
         avgDbm: fallbackPower,
@@ -319,11 +294,13 @@ export function PonView({
                 ? ('weak' as const)
                 : ('critical' as const),
         label:
-          fallbackPower >= -24.9
-            ? 'Good (Meter)'
-            : fallbackPower >= -27.9
-              ? 'Weak (Meter)'
-              : 'Critical (Meter)',
+          fallbackPower > -8
+            ? 'High'
+            : fallbackPower >= -24.9
+              ? 'Good'
+              : fallbackPower >= -27.9
+                ? 'Weak'
+                : 'Critical',
         avgDist: null,
       };
     }
@@ -389,6 +366,7 @@ export function PonView({
     setTjName(presetTjName || '');
     setTjArea(selectedAreaName !== 'all' ? selectedAreaName : '');
     setTjMeasuredPower('');
+    setTjCoreColor('');
     setTjError(null);
     setTjModalOpen(true);
   }
@@ -403,6 +381,7 @@ export function PonView({
         ? String(tj.measuredPowerDbm)
         : ''
     );
+    setTjCoreColor(tj.coreColor || '');
     setTjError(null);
     setTjModalOpen(true);
   }
@@ -433,6 +412,7 @@ export function PonView({
           name: formatted,
           area: tjArea.trim(),
           measuredPowerDbm: validPower,
+          coreColor: tjCoreColor.trim() || null,
         });
       } else if (onCreateTjBox) {
         await onCreateTjBox({
@@ -440,6 +420,7 @@ export function PonView({
           name: formatted,
           area: tjArea.trim(),
           ...(validPower !== null ? { measuredPowerDbm: validPower } : {}),
+          ...(tjCoreColor.trim() ? { coreColor: tjCoreColor.trim() } : {}),
         });
       }
       setTjModalOpen(false);
@@ -455,6 +436,8 @@ export function PonView({
     const nextNum = pons.length + 1;
     setPonName(`PON-${nextNum}`);
     setPonDesc('');
+    setPonPower('');
+    setPonCoreColor('');
     setPonError(null);
     setPonModalOpen(true);
   }
@@ -463,6 +446,12 @@ export function PonView({
     setEditingPon(pon);
     setPonName(pon.name);
     setPonDesc(pon.description || '');
+    setPonPower(
+      pon.measuredPowerDbm !== undefined && pon.measuredPowerDbm !== null
+        ? String(pon.measuredPowerDbm)
+        : ''
+    );
+    setPonCoreColor(pon.coreColor || '');
     setPonError(null);
     setPonModalOpen(true);
   }
@@ -475,17 +464,26 @@ export function PonView({
       setPonError('PON name is required.');
       return;
     }
+    const parsedPower = ponPower.trim() ? Number(ponPower.trim()) : Number.NaN;
+    const validPower =
+      Number.isFinite(parsedPower) && parsedPower >= -60 && parsedPower <= 15
+        ? Number(parsedPower.toFixed(2))
+        : null;
     setPonSaving(true);
     try {
       if (editingPon) {
         await onUpdatePon(editingPon.id, {
           name: trimmed,
           description: ponDesc.trim(),
+          measuredPowerDbm: validPower,
+          coreColor: ponCoreColor.trim() || null,
         });
       } else {
         await onCreatePon({
           name: trimmed,
           description: ponDesc.trim(),
+          ...(validPower !== null ? { measuredPowerDbm: validPower } : {}),
+          ...(ponCoreColor.trim() ? { coreColor: ponCoreColor.trim() } : {}),
         });
       }
       setPonModalOpen(false);
@@ -1179,8 +1177,8 @@ export function PonView({
                           </p>
                           <p className="font-mono-num text-[10.5px] font-semibold text-slate-500 dark:text-slate-400 truncate">
                             {oltDistVal !== null
-                              ? `OLT API Dist: ${formatDistanceMeters(oltDistVal)}`
-                              : 'OLT API sync pending'}
+                              ? `OLT → TJ: ${formatDistanceMeters(oltDistVal)}`
+                              : 'Distance not set'}
                           </p>
                         </button>
 
@@ -1792,6 +1790,58 @@ export function PonView({
                 />
               </div>
 
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="pon-power-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Manual Power (dBm)
+                  </label>
+                  <input
+                    id="pon-power-input"
+                    type="number"
+                    step="0.01"
+                    min={-60}
+                    max={15}
+                    value={ponPower}
+                    onChange={(e) => setPonPower(e.target.value)}
+                    placeholder="e.g. 4.50"
+                    className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono-num"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="pon-core-color-select"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Feeder Core Color
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="h-6 w-6 rounded-md border border-slate-300 dark:border-slate-700 shrink-0"
+                      style={{
+                        backgroundColor:
+                          resolveCoreColorInfo(ponCoreColor)?.hex || 'transparent',
+                      }}
+                    />
+                    <select
+                      id="pon-core-color-select"
+                      value={ponCoreColor}
+                      onChange={(e) => setPonCoreColor(e.target.value)}
+                      className="glass-input w-full rounded-xl px-3 py-2.5 text-xs sm:text-sm"
+                    >
+                      <option value="">Default Auto</option>
+                      {FIBER_CORE_COLORS.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.shortLabel} · {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </div>
+
               {ponError && (
                 <p role="alert" className="text-xs font-semibold text-rose-600 dark:text-rose-400">
                   {ponError}
@@ -1910,28 +1960,60 @@ export function PonView({
                 />
               </div>
 
-              <div>
-                <label
-                  htmlFor="tj-olt-power-input"
-                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                >
-                  Optical Power in this TJ (dBm · Optional)
-                </label>
-                <input
-                  id="tj-olt-power-input"
-                  type="number"
-                  step="0.01"
-                  min={-60}
-                  max={15}
-                  value={tjMeasuredPower}
-                  onChange={(e) => setTjMeasuredPower(e.target.value)}
-                  placeholder="e.g. -19.50 (auto-synced from OLT API)"
-                  className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono-num"
-                />
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                  OLT থেকে Distance অটোমেটিক OLT API থেকে আসবে — শুধু PON, TJ ও Area সেভ করুন।
-                </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="tj-olt-power-input"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Optical Power (dBm)
+                  </label>
+                  <input
+                    id="tj-olt-power-input"
+                    type="number"
+                    step="0.01"
+                    min={-60}
+                    max={15}
+                    value={tjMeasuredPower}
+                    onChange={(e) => setTjMeasuredPower(e.target.value)}
+                    placeholder="e.g. -19.50"
+                    className="glass-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono-num"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="tj-core-color-select"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Fiber Core Color
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="h-6 w-6 rounded-md border border-slate-300 dark:border-slate-700 shrink-0"
+                      style={{
+                        backgroundColor:
+                          resolveCoreColorInfo(tjCoreColor)?.hex || 'transparent',
+                      }}
+                    />
+                    <select
+                      id="tj-core-color-select"
+                      value={tjCoreColor}
+                      onChange={(e) => setTjCoreColor(e.target.value)}
+                      className="glass-input w-full rounded-xl px-3 py-2.5 text-xs sm:text-sm"
+                    >
+                      <option value="">Default Auto</option>
+                      {FIBER_CORE_COLORS.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.shortLabel} · {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
               </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Network Diagram পেজ থেকে ড্র্যাগ-অ্যান্ড-ড্রপ ও লাইভ পাওয়ার/কোর কালার এডিট করা যাবে।
+              </p>
 
               {tjError && (
                 <p role="alert" className="text-xs font-semibold text-rose-600 dark:text-rose-400">

@@ -51,26 +51,16 @@ import {
 } from './sheetsStorage.js';
 import {
   buildDemoMikrotikSessions,
-  buildDemoVsolOnus,
   buildMikrotikPublicSnapshot,
   buildNetworkConnectionSummary,
-  buildOltHttpBaseUrl,
-  buildVsolOltPublicSnapshot,
-  correlateOltOnusWithMikrotikAndCustomers,
   DEFAULT_SYSLOG_TOPICS,
   generateIngestToken,
-  mergeIncomingVsolOnus,
-  parseOltPonPortCount,
-  pollStoredOltDevice,
   pullMikrotikSessionsByConfig,
-  pullVsolOltOnus,
   reconcileMikrotikSessionHistory,
-  resolveStoredOlts,
   syncCustomerStatusesFromMikrotik,
   validateExternalHardwareUrl,
   verifyConstantTimeSecret,
   type StoredMikrotikConfig,
-  type StoredOltDevice,
 } from './networkApi.js';
 import {
   buildSingleWebhookSessionUpdate,
@@ -81,19 +71,7 @@ import {
   parseMikrotikSyslogPacket,
   syslogMatchesTopics,
 } from './mikrotikSyslog.js';
-import {
-  normalizeOltVendor,
-  sanitizeOltHostInput,
-  testOltSnmpConnection,
-  validateOltHostTarget,
-} from './oltSnmp.js';
-import {
-  buildOltWebOriginCandidates,
-  normalizeOltWebProtocol,
-  pollOltViaTelnetFallback,
-  pollOltViaWebHttpFallback,
-  probeTcpPort,
-} from './oltWebTelnet.js';
+import { sanitizeOltHostInput, validateOltHostTarget } from './oltSnmp.js';
 import {
   createTransportHandshake,
   decryptTransportPayload,
@@ -119,11 +97,13 @@ import type {
   Customer,
   EmployeePublic,
   EmployeeRole,
+  LinkDownAlertScope,
   MikrotikConnectionMode,
   MikrotikLiveLogItem,
   MikrotikPollingIntervalSec,
   MikrotikSyslogTopic,
   NavSection,
+  NetworkDiagramConfig,
   PaymentMethod,
   PaymentReceipt,
   PonArea,
@@ -144,7 +124,6 @@ import {
 import {
   normalizeMacAddress,
   parseMikrotikSessionsPayload,
-  parseVsolOltOnuPayload,
 } from '../src/utils/network.js';
 import {
   detectNetworkTransitionEvents,
@@ -287,31 +266,12 @@ function syncEnvAdminOverrides(database: PortalDatabase): boolean {
       };
       changed = true;
     }
-    if (typeof emp.permissions?.olt !== 'boolean') {
-      emp.permissions = {
-        ...emp.permissions,
-        olt: emp.role === 'Admin' || emp.role === 'Support',
-      };
-      changed = true;
-    }
-    if (typeof emp.permissions?.oltDashboard !== 'boolean') {
-      emp.permissions = {
-        ...emp.permissions,
-        oltDashboard:
-          emp.role === 'Admin' ||
-          emp.role === 'Support' ||
-          Boolean(emp.permissions?.olt) ||
-          Boolean(emp.permissions?.mikrotik),
-      };
-      changed = true;
-    }
     if (typeof emp.permissions?.networkDiagram !== 'boolean') {
       emp.permissions = {
         ...emp.permissions,
         networkDiagram:
           emp.role === 'Admin' ||
           emp.role === 'Support' ||
-          Boolean(emp.permissions?.oltDashboard) ||
           Boolean(emp.permissions?.pon),
       };
       changed = true;
@@ -333,20 +293,12 @@ function syncEnvAdminOverrides(database: PortalDatabase): boolean {
       admin.permissions.pon = true;
       changed = true;
     }
-    if (!admin.permissions.oltDashboard) {
-      admin.permissions.oltDashboard = true;
-      changed = true;
-    }
     if (!admin.permissions.networkDiagram) {
       admin.permissions.networkDiagram = true;
       changed = true;
     }
     if (!admin.permissions.mikrotik) {
       admin.permissions.mikrotik = true;
-      changed = true;
-    }
-    if (!admin.permissions.olt) {
-      admin.permissions.olt = true;
       changed = true;
     }
     if (envMobileRaw) {
@@ -474,22 +426,8 @@ function loadDatabase(): PortalDatabase {
     const { raw, database: parsed, repairs } = loaded;
     lastIntegrityRepairs = repairs;
     const hadNonIsoDate = raw.includes('GMT+');
-    const hasLegacyDemoOnus =
-      Boolean(parsed.oltConfig?.isDemoPreview) &&
-      Array.isArray(parsed.oltOnus) &&
-      parsed.oltOnus.length > 0 &&
-      parsed.oltOnus.every(
-        (o) =>
-          o.id.startsWith('onu-demo-') &&
-          o.tjNumber === undefined &&
-          o.oltToTjMeters === undefined &&
-          o.tjDistanceMeters === undefined
-      );
-    if (hasLegacyDemoOnus) {
-      parsed.oltOnus = buildDemoVsolOnus(parsed.customers);
-    }
     const envChanged = syncEnvAdminOverrides(parsed);
-    if (envChanged || hadNonIsoDate || hasLegacyDemoOnus || recovered || repairs.length > 0) {
+    if (envChanged || hadNonIsoDate || recovered || repairs.length > 0) {
       saveDatabase(parsed);
     } else if (fs.existsSync(DB_FILE)) {
       lastLocalSavedAt = fs.statSync(DB_FILE).mtime.toISOString();
@@ -589,10 +527,6 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
     const hasConfiguredEmployee = remote.employees.some(
       (e) => e.active && Boolean(String(e.pinHash || '').trim())
     );
-    const mergedRemoteOnus =
-      Array.isArray(remote.oltOnus) && remote.oltOnus.length > 0
-        ? remote.oltOnus
-        : db.oltOnus || [];
 
     // If the deployed Apps Script is still an older v1 version (without v2 columns like PPPoE Username),
     // preserve any already-populated v2 fields from local memory so a v1 read never wipes them silently.
@@ -624,16 +558,14 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
       discordWebhook: db.discordWebhook,
       discordExpiredWebhook: db.discordExpiredWebhook,
       mikrotikConfig: db.mikrotikConfig,
-      oltConfig: db.oltConfig,
-      olts: db.olts,
       mikrotikSessions: db.mikrotikSessions || [],
-      oltOnus: mergedRemoteOnus,
       customers: mergedCustomers,
       receipts: Array.isArray(remote.receipts) ? remote.receipts : [],
       employees: remote.employees,
       pons: Array.isArray(remote.pons) ? remote.pons : db.pons || createDefaultPonGroups(),
       areas: Array.isArray(remote.areas) ? remote.areas : db.areas || [],
       tjBoxes: Array.isArray(remote.tjBoxes) ? remote.tjBoxes : db.tjBoxes || [],
+      networkDiagram: remote.networkDiagram || db.networkDiagram,
       pushVapidKeys: remote.pushVapidKeys || db.pushVapidKeys,
       pushSubscriptions:
         Array.isArray(remote.pushSubscriptions) && remote.pushSubscriptions.length > 0
@@ -906,10 +838,8 @@ function sanitizePermissions(input: unknown): SectionPermissions {
     paidCustomers: Boolean(obj.paidCustomers),
     customers: Boolean(obj.customers),
     pon: Boolean(obj.pon),
-    oltDashboard: Boolean(obj.oltDashboard),
     networkDiagram: Boolean(obj.networkDiagram),
     mikrotik: Boolean(obj.mikrotik),
-    olt: Boolean(obj.olt),
     dataUpload: Boolean(obj.dataUpload),
     appsScript: Boolean(obj.appsScript),
     discord: Boolean(obj.discord),
@@ -926,14 +856,24 @@ const DEFAULT_AUTO_PUSH_CONFIG: AutoPushConfig = {
   enabled: true,
   notifyConnectionDown: true,
   notifyConnectionOnline: true,
-  notifyHighDb: true,
+  notifyHighDb: false,
   includeWeakDb: false,
   highLossThresholdDbm: -28,
+  linkDownScope: 'all',
+  smsGatewayUrl: '',
+  smsAdminMobile: '',
+  smsRelayDiscord: false,
 };
 
 function getResolvedAutoPushConfig(): AutoPushConfig {
   const saved = db.autoPushConfig;
   if (!saved) return { ...DEFAULT_AUTO_PUSH_CONFIG };
+  const linkDownScope: LinkDownAlertScope =
+    saved.linkDownScope === 'specific' ||
+    saved.linkDownScope === 'off' ||
+    saved.linkDownScope === 'all'
+      ? saved.linkDownScope
+      : 'all';
   return {
     enabled: typeof saved.enabled === 'boolean' ? saved.enabled : DEFAULT_AUTO_PUSH_CONFIG.enabled,
     notifyConnectionDown:
@@ -958,12 +898,15 @@ function getResolvedAutoPushConfig(): AutoPushConfig {
       saved.highLossThresholdDbm >= -35
         ? saved.highLossThresholdDbm
         : DEFAULT_AUTO_PUSH_CONFIG.highLossThresholdDbm,
+    linkDownScope,
+    smsGatewayUrl: typeof saved.smsGatewayUrl === 'string' ? saved.smsGatewayUrl : '',
+    smsAdminMobile: typeof saved.smsAdminMobile === 'string' ? saved.smsAdminMobile : '',
+    smsRelayDiscord: Boolean(saved.smsRelayDiscord),
   };
 }
 
 let lastScheduledNetworkSyncAt = 0;
 let lastMikrotikPollAt = 0;
-let lastOltPollAt = 0;
 let recentNetworkEvents: NetworkNotificationEvent[] = [];
 let recentMikrotikLogs: MikrotikLiveLogItem[] = [];
 
@@ -1053,7 +996,6 @@ function handleIncomingSyslogPacket(parsed: ReturnType<typeof parseMikrotikSyslo
     db.mikrotikSessions = nextSessions;
     recordServerNetworkTransitions({ prevSessions, nextSessions });
     syncCustomerStatusesFromMikrotik(db.customers, nextSessions, getLocalISODate());
-    applyLiveOltMikrotikCorrelation();
     saveDatabase(db);
   }
 }
@@ -1121,11 +1063,9 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
 
   if (eligible.length >= 5) {
     const downCount = eligible.filter((e) => e.type === 'connection_down').length;
-    const dbCount = eligible.filter((e) => e.type === 'db_high').length;
     const onlineCount = eligible.filter((e) => e.type === 'connection_online').length;
     const parts = [
-      downCount > 0 ? `${downCount} Down` : null,
-      dbCount > 0 ? `${dbCount} High dB` : null,
+      downCount > 0 ? `${downCount} Link Down` : null,
       onlineCount > 0 ? `${onlineCount} Online` : null,
     ].filter(Boolean);
     const sampleNames = eligible
@@ -1135,9 +1075,9 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
     pushesToSend.push({
       id: `auto-batch-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
       title: `🚨 ${eligible.length} Network Alerts (${parts.join(' · ')})`,
-      body: `${sampleNames}${eligible.length > 4 ? ` +${eligible.length - 4} more` : ''} — OLT Dashboard চেক করুন।`,
-      priority: downCount > 0 || dbCount > 0 ? 'urgent' : 'info',
-      severity: downCount > 0 || dbCount > 0 ? 'critical' : 'success',
+      body: `${sampleNames}${eligible.length > 4 ? ` +${eligible.length - 4} more` : ''} — MikroTik লাইভ স্ট্যাটাস চেক করুন।`,
+      priority: downCount > 0 ? 'urgent' : 'info',
+      severity: downCount > 0 ? 'critical' : 'success',
     });
   } else {
     for (const ev of eligible) {
@@ -1161,7 +1101,7 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
       tag: `broadcast-${item.id}`,
       severity: item.severity,
       priority: item.priority,
-      url: '/#oltDashboard',
+      url: '/#mikrotik',
       broadcastId: item.id,
       sentByName: 'Auto Network Alert',
       timestamp: nowIso,
@@ -1191,6 +1131,72 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
     });
   }
 
+  // Relay Link-Down alerts to Discord Webhook if enabled
+  const downAlerts = eligible.filter((e) => e.type === 'connection_down');
+  if (autoCfg.smsRelayDiscord && downAlerts.length > 0) {
+    const discordResolved = getResolvedDiscordWebhook(db.discordWebhook);
+    if (discordResolved.url) {
+      const lines = downAlerts
+        .slice(0, 12)
+        .map((e) => `• **${e.customerName}** (${e.pppoeUsername || 'PPPoE'}): ${e.body}`);
+      await fetch(discordResolved.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          content: `🚨 **Link-Down Alert (${downAlerts.length})**\n${lines.join('\n')}`,
+        }),
+        signal: AbortSignal.timeout(6000),
+      }).catch(() => {});
+    }
+  }
+
+  // Dispatch external HTTP SMS Gateway if configured & link-down events fired
+  if (autoCfg.smsGatewayUrl && autoCfg.smsAdminMobile && downAlerts.length > 0) {
+    const summarySms =
+      downAlerts.length === 1
+        ? `SpeedNet Alert: ${downAlerts[0].customerName} (${downAlerts[0].pppoeUsername || ''}) LINK DOWN`
+        : `SpeedNet Alert: ${downAlerts.length} users LINK DOWN (${downAlerts
+            .slice(0, 3)
+            .map((d) => d.customerName)
+            .join(', ')})`;
+    const hasTemplate =
+      autoCfg.smsGatewayUrl.includes('{to}') ||
+      autoCfg.smsGatewayUrl.includes('{mobile}') ||
+      autoCfg.smsGatewayUrl.includes('{message}') ||
+      autoCfg.smsGatewayUrl.includes('{text}');
+    const targetCandidateUrl = hasTemplate
+      ? autoCfg.smsGatewayUrl
+          .replace(/\{to\}|\{mobile\}/g, encodeURIComponent(autoCfg.smsAdminMobile))
+          .replace(/\{message\}|\{text\}/g, encodeURIComponent(summarySms))
+      : autoCfg.smsGatewayUrl;
+    const validSmsCheck = await validateExternalHardwareUrl(targetCandidateUrl, {
+      allowPrivateLan: ALLOW_PRIVATE_LAN,
+    });
+    if (validSmsCheck.ok) {
+      const finalUrl = validSmsCheck.url.toString();
+      if (hasTemplate) {
+        await fetch(finalUrl, { method: 'GET', signal: AbortSignal.timeout(6000) }).catch(() => {});
+      } else {
+        await fetch(finalUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            to: autoCfg.smsAdminMobile,
+            mobile: autoCfg.smsAdminMobile,
+            message: summarySms,
+            events: downAlerts.slice(0, 10).map((e) => ({
+              customerName: e.customerName,
+              pppoeUsername: e.pppoeUsername || '',
+              statusLabel: e.statusLabel,
+              timestamp: e.timestamp,
+            })),
+          }),
+          signal: AbortSignal.timeout(6000),
+        }).catch(() => {});
+      }
+    }
+  }
+
   if (expiredIds.size > 0) {
     db.pushSubscriptions = subs.filter((s) => !expiredIds.has(s.id));
   }
@@ -1200,25 +1206,24 @@ async function dispatchAutoNetworkPushEvents(freshEvents: NetworkNotificationEve
 }
 
 function recordServerNetworkTransitions(params: {
-  prevOnus?: typeof db.oltOnus;
-  nextOnus?: typeof db.oltOnus;
   prevSessions?: typeof db.mikrotikSessions;
   nextSessions?: typeof db.mikrotikSessions;
 }): void {
   const autoCfg = getResolvedAutoPushConfig();
   const detected = detectNetworkTransitionEvents({
-    prevOnus: params.prevOnus || [],
-    nextOnus: params.nextOnus || [],
+    prevOnus: [],
+    nextOnus: [],
     prevSessions: params.prevSessions || [],
     nextSessions: params.nextSessions || [],
     customers: db.customers,
     prefs: {
       enabled: true,
-      notifyConnectionDown: true,
-      notifyConnectionOnline: true,
-      notifyHighDb: true,
-      includeWeakDb: true,
+      notifyConnectionDown: autoCfg.notifyConnectionDown,
+      notifyConnectionOnline: autoCfg.notifyConnectionOnline,
+      notifyHighDb: false,
+      includeWeakDb: false,
       highLossThresholdDbm: autoCfg.highLossThresholdDbm,
+      linkDownScope: autoCfg.linkDownScope || 'all',
       soundEnabled: true,
     },
   });
@@ -1228,58 +1233,10 @@ function recordServerNetworkTransitions(params: {
   if (fresh.length === 0) return;
   recentNetworkEvents = [...fresh, ...recentNetworkEvents].slice(0, 100);
 
-  // Automatically trigger Web Push to ALL registered employee phones & PCs
+  // Automatically trigger Web Push / Discord / SMS to registered Admin & staff
   void dispatchAutoNetworkPushEvents(fresh).catch((err) => {
     console.warn('[Auto Network Push] Warning:', err instanceof Error ? err.message : String(err));
   });
-}
-
-function ensureOltsInitialized(): StoredOltDevice[] {
-  if (!Array.isArray(db.olts)) {
-    db.olts = resolveStoredOlts(db.oltConfig, undefined);
-  }
-  return db.olts;
-}
-
-function syncLegacyOltConfigFromList(): void {
-  const olts = ensureOltsInitialized();
-  const primary = olts.find((o) => o.enabled) || olts[0];
-  if (!primary) {
-    delete db.oltConfig;
-    return;
-  }
-  const cleanName = primary.name
-    .replace(new RegExp(`^(?:${primary.vendor}\\s*·\\s*)+`, 'i'), '')
-    .trim();
-  db.oltConfig = {
-    apiUrl: primary.ipHost ? buildOltHttpBaseUrl(primary) : '',
-    oltModel: cleanName ? `${primary.vendor} · ${cleanName}` : primary.vendor,
-    username: primary.webTelnetUser || '',
-    password: primary.webPassword || '',
-    opticalEndpointPath: primary.opticalEndpointPath || '/api/olt/onus',
-    mode: primary.mode === 'push' ? 'push' : 'api',
-    autoSyncEnabled: Boolean(primary.enabled),
-    ingestSecret: primary.ingestSecret,
-    lastSyncAt: primary.lastSyncAt,
-    lastError: primary.lastError,
-    isDemoPreview: primary.isDemoPreview,
-  };
-}
-
-function applyLiveOltMikrotikCorrelation(): {
-  matchedPppoeCount: number;
-  customersChanged: boolean;
-} {
-  const res = correlateOltOnusWithMikrotikAndCustomers({
-    onus: db.oltOnus || [],
-    mikrotikSessions: db.mikrotikSessions || [],
-    customers: db.customers,
-  });
-  db.oltOnus = res.onus;
-  return {
-    matchedPppoeCount: res.matchedPppoeCount,
-    customersChanged: res.customersChanged,
-  };
 }
 
 export async function runScheduledNetworkSync(force = false): Promise<{
@@ -1307,107 +1264,65 @@ export async function runScheduledNetworkSync(force = false): Promise<{
       (force || now - lastMikrotikPollAt >= mkPollMs)
   );
 
-  const olts = ensureOltsInitialized();
-  const pollableOlts = olts.filter(
-    (o) => o.enabled && o.mode !== 'push' && Boolean(o.ipHost?.trim())
-  );
-  const oltEnabled = Boolean(pollableOlts.length > 0 && (force || now - lastOltPollAt >= 30_000));
-
-  if (!mkEnabled && !oltEnabled) {
+  if (!mkEnabled) {
     return { mikrotikSynced: false, oltSynced: false, errors: [] };
   }
 
   networkSyncInFlight = true;
   lastScheduledNetworkSyncAt = now;
   let mikrotikSynced = false;
-  let oltSynced = false;
   let customersChanged = false;
   const errors: string[] = [];
 
   try {
     const today = getLocalISODate();
-    if (mkEnabled) {
-      lastMikrotikPollAt = Date.now();
-      const effectiveCfg: StoredMikrotikConfig = {
-        ...(mkCfg || {}),
-        apiUrl: mkApiUrl,
-        username: (mkCfg?.username || process.env.MIKROTIK_USERNAME || '').trim(),
-        password: String(mkCfg?.password || process.env.MIKROTIK_PASSWORD || ''),
-        routerName: mkCfg?.routerName || 'SpeedNet Core MikroTik',
-        mode: mkMode,
-        autoSyncEnabled: mkCfg?.autoSyncEnabled !== false,
-        ingestSecret: mkCfg?.ingestSecret || process.env.MIKROTIK_INGEST_SECRET || '',
-      };
-      const mkRes = await pullMikrotikSessionsByConfig({
-        ...effectiveCfg,
-        password: String(effectiveCfg.password || ''),
-        allowPrivateLan: ALLOW_PRIVATE_LAN,
-      });
-      if (mkRes.ok) {
-        const nowIso = new Date().toISOString();
-        const prevSessions = db.mikrotikSessions || [];
-        const nextSessions = reconcileMikrotikSessionHistory(prevSessions, mkRes.sessions, nowIso);
-        db.mikrotikSessions = nextSessions;
-        recordServerNetworkTransitions({ prevSessions, nextSessions });
-        if (db.mikrotikConfig) {
-          db.mikrotikConfig.lastSyncAt = nowIso;
-          db.mikrotikConfig.lastError = undefined;
-          db.mikrotikConfig.isDemoPreview = false;
-          if (mkRes.latencyMs !== undefined) {
-            db.mikrotikConfig.lastPingMs = mkRes.latencyMs;
-          }
-          if (mkRes.routerInfo) {
-            db.mikrotikConfig.routerInfo = mkRes.routerInfo;
-          }
+    lastMikrotikPollAt = Date.now();
+    const effectiveCfg: StoredMikrotikConfig = {
+      ...(mkCfg || {}),
+      apiUrl: mkApiUrl,
+      username: (mkCfg?.username || process.env.MIKROTIK_USERNAME || '').trim(),
+      password: String(mkCfg?.password || process.env.MIKROTIK_PASSWORD || ''),
+      routerName: mkCfg?.routerName || 'SpeedNet Core MikroTik',
+      mode: mkMode,
+      autoSyncEnabled: mkCfg?.autoSyncEnabled !== false,
+      ingestSecret: mkCfg?.ingestSecret || process.env.MIKROTIK_INGEST_SECRET || '',
+    };
+    const mkRes = await pullMikrotikSessionsByConfig({
+      ...effectiveCfg,
+      password: String(effectiveCfg.password || ''),
+      allowPrivateLan: ALLOW_PRIVATE_LAN,
+    });
+    if (mkRes.ok) {
+      const nowIso = new Date().toISOString();
+      const prevSessions = db.mikrotikSessions || [];
+      const nextSessions = reconcileMikrotikSessionHistory(prevSessions, mkRes.sessions, nowIso);
+      db.mikrotikSessions = nextSessions;
+      recordServerNetworkTransitions({ prevSessions, nextSessions });
+      if (db.mikrotikConfig) {
+        db.mikrotikConfig.lastSyncAt = nowIso;
+        db.mikrotikConfig.lastError = undefined;
+        db.mikrotikConfig.isDemoPreview = false;
+        if (mkRes.latencyMs !== undefined) {
+          db.mikrotikConfig.lastPingMs = mkRes.latencyMs;
         }
-        if (syncCustomerStatusesFromMikrotik(db.customers, nextSessions, today)) {
-          customersChanged = true;
-        }
-        mikrotikSynced = true;
-      } else {
-        errors.push(mkRes.error);
-        if (db.mikrotikConfig) {
-          db.mikrotikConfig.lastError = mkRes.error;
+        if (mkRes.routerInfo) {
+          db.mikrotikConfig.routerInfo = mkRes.routerInfo;
         }
       }
-    }
-
-    if (oltEnabled) {
-      lastOltPollAt = Date.now();
-      for (const device of pollableOlts) {
-        const oltRes = await pollStoredOltDevice(device, {
-          allowPrivateLan: ALLOW_PRIVATE_LAN,
-        });
-        if (oltRes.ok) {
-          const prevOnus = db.oltOnus || [];
-          const mergedOnus = mergeIncomingVsolOnus(prevOnus, oltRes.onus, device.id);
-          db.oltOnus = mergedOnus;
-          recordServerNetworkTransitions({ prevOnus, nextOnus: mergedOnus });
-          device.lastSyncAt = new Date().toISOString();
-          device.lastError = undefined;
-          device.isDemoPreview = false;
-          if (oltRes.sysName) device.sysName = oltRes.sysName;
-          if (oltRes.sysDescr) device.sysDescr = oltRes.sysDescr;
-          if (oltRes.ponPorts && oltRes.ponPorts.length > 0) {
-            device.ponPorts = oltRes.ponPorts;
-          }
-          oltSynced = true;
-        } else {
-          errors.push(oltRes.error);
-          device.lastError = oltRes.error;
-        }
+      if (syncCustomerStatusesFromMikrotik(db.customers, nextSessions, today)) {
+        customersChanged = true;
       }
-      syncLegacyOltConfigFromList();
-    }
-
-    if (mikrotikSynced || oltSynced) {
-      const corr = applyLiveOltMikrotikCorrelation();
-      if (corr.customersChanged) customersChanged = true;
+      mikrotikSynced = true;
+    } else {
+      errors.push(mkRes.error);
+      if (db.mikrotikConfig) {
+        db.mikrotikConfig.lastError = mkRes.error;
+      }
     }
 
     if (customersChanged) {
       await persistDatabase(db);
-    } else if (mikrotikSynced || oltSynced || errors.length > 0) {
+    } else if (mikrotikSynced || errors.length > 0) {
       saveDatabase(db);
     }
   } catch (err) {
@@ -1416,7 +1331,7 @@ export async function runScheduledNetworkSync(force = false): Promise<{
     networkSyncInFlight = false;
   }
 
-  return { mikrotikSynced, oltSynced, errors };
+  return { mikrotikSynced, oltSynced: false, errors };
 }
 
 export async function runScheduledDiscordCheck(): Promise<void> {
@@ -1972,7 +1887,6 @@ export function createApiApp(): express.Express {
     const canSeeCustomers =
       canSeeFinancials ||
       emp.permissions.pon ||
-      emp.permissions.oltDashboard ||
       emp.permissions.networkDiagram;
     const canSeeReceipts =
       emp.permissions.dashboard || emp.permissions.accounts || emp.permissions.paidCustomers;
@@ -1981,10 +1895,8 @@ export function createApiApp(): express.Express {
       emp.permissions.dashboard ||
       emp.permissions.customers ||
       emp.permissions.pon ||
-      emp.permissions.oltDashboard ||
       emp.permissions.networkDiagram ||
-      emp.permissions.mikrotik ||
-      emp.permissions.olt;
+      emp.permissions.mikrotik;
 
     const scopedCustomers = !canSeeCustomers
       ? []
@@ -2007,17 +1919,14 @@ export function createApiApp(): express.Express {
       pons: canSeePon ? db.pons || [] : [],
       areas: canSeePon ? db.areas || [] : [],
       tjBoxes: canSeePon ? db.tjBoxes || [] : [],
+      networkDiagram: canSeePon ? db.networkDiagram || { positions: {} } : undefined,
       mikrotikSessions: canSeeTelemetry ? db.mikrotikSessions || [] : [],
-      oltOnus: canSeeTelemetry ? db.oltOnus || [] : [],
+      oltOnus: [],
       networkEvents: canSeeTelemetry ? recentNetworkEvents.slice(0, 50) : [],
       broadcasts: getVisibleBroadcastsForEmployee(emp),
+      autoPushConfig: getResolvedAutoPushConfig(),
       networkSummary: canSeeTelemetry
-        ? buildNetworkConnectionSummary(
-            db.mikrotikConfig,
-            db.oltConfig,
-            ensureOltsInitialized(),
-            db.oltOnus || []
-          )
+        ? buildNetworkConnectionSummary(db.mikrotikConfig, undefined, [], [])
         : undefined,
       referenceDate: getLocalISODate(),
     });
@@ -2060,7 +1969,7 @@ export function createApiApp(): express.Express {
         pons: (db.pons || []).length,
         areas: (db.areas || []).length,
         tjBoxes: (db.tjBoxes || []).length,
-        oltOnus: (db.oltOnus || []).length,
+        mikrotikSessions: (db.mikrotikSessions || []).length,
       },
       lastSheetsReadError,
       lastSheetsWriteError,
@@ -2114,7 +2023,6 @@ export function createApiApp(): express.Express {
         pons: (db.pons || []).length,
         areas: (db.areas || []).length,
         tjBoxes: (db.tjBoxes || []).length,
-        oltOnus: (db.oltOnus || []).length,
         mikrotikSessions: (db.mikrotikSessions || []).length,
       },
     });
@@ -2234,10 +2142,7 @@ export function createApiApp(): express.Express {
             pons: Array.isArray(remote.pons) ? remote.pons : db.pons || createDefaultPonGroups(),
             areas: Array.isArray(remote.areas) ? remote.areas : db.areas || [],
             tjBoxes: Array.isArray(remote.tjBoxes) ? remote.tjBoxes : db.tjBoxes || [],
-            oltOnus:
-              Array.isArray(remote.oltOnus) && remote.oltOnus.length > 0
-                ? remote.oltOnus
-                : db.oltOnus || [],
+            networkDiagram: remote.networkDiagram || db.networkDiagram,
           };
           const { database: cleanDb, report } = sanitizeAndNormalizeDatabase(nextDb);
           db = cleanDb;
@@ -2868,6 +2773,17 @@ export function createApiApp(): express.Express {
       const pppoeUsername = String(req.body?.pppoeUsername ?? '').trim().slice(0, 80);
       const rawOnuMac = String(req.body?.onuMac ?? '').trim().slice(0, 40);
       const onuMac = rawOnuMac ? normalizeMacAddress(rawOnuMac) : '';
+      const rawManualPower = req.body?.manualPowerDbm;
+      const parsedManualPower =
+        rawManualPower !== undefined && rawManualPower !== null && rawManualPower !== ''
+          ? Number(rawManualPower)
+          : Number.NaN;
+      const manualPowerDbm =
+        Number.isFinite(parsedManualPower) && parsedManualPower >= -60 && parsedManualPower <= 15
+          ? Number(parsedManualPower.toFixed(2))
+          : undefined;
+      const fiberCoreColor = String(req.body?.fiberCoreColor ?? '').trim().slice(0, 32);
+      const linkDownSmsEnabled = Boolean(req.body?.linkDownSmsEnabled);
 
       if (!custId || !name || mobile.length < 10) {
         res.status(400).json({ error: 'Cust ID, Name, and valid Mobile number are required.' });
@@ -2903,6 +2819,9 @@ export function createApiApp(): express.Express {
         ...(tjNumber ? { tjNumber } : {}),
         ...(oltToTjMeters !== undefined ? { oltToTjMeters } : {}),
         ...(tjDistanceMeters !== undefined ? { tjDistanceMeters } : {}),
+        ...(manualPowerDbm !== undefined ? { manualPowerDbm } : {}),
+        ...(fiberCoreColor ? { fiberCoreColor } : {}),
+        ...(linkDownSmsEnabled ? { linkDownSmsEnabled: true } : {}),
         ...(pppoeUsername ? { pppoeUsername } : {}),
         ...(onuMac ? { onuMac } : {}),
         ...(lastPaymentDate ? { lastPaymentDate } : {}),
@@ -2913,9 +2832,6 @@ export function createApiApp(): express.Express {
       db.customers.unshift(customer);
       if ((db.mikrotikSessions || []).length > 0) {
         syncCustomerStatusesFromMikrotik([customer], db.mikrotikSessions || [], today);
-      }
-      if ((db.oltOnus || []).length > 0 || (db.mikrotikSessions || []).length > 0) {
-        applyLiveOltMikrotikCorrelation();
       }
       await persistDatabase(db);
       res.status(201).json({ customer });
@@ -2977,6 +2893,23 @@ export function createApiApp(): express.Express {
         ? String(req.body.onuMac ?? '').trim().slice(0, 40)
         : target.onuMac || '';
       const onuMac = rawOnuMac ? normalizeMacAddress(rawOnuMac) : '';
+      const hasManualPowerField = req.body?.manualPowerDbm !== undefined;
+      const parsedManualPower =
+        hasManualPowerField &&
+        req.body.manualPowerDbm !== null &&
+        req.body.manualPowerDbm !== ''
+          ? Number(req.body.manualPowerDbm)
+          : Number.NaN;
+      const manualPowerDbm = hasManualPowerField
+        ? Number.isFinite(parsedManualPower) && parsedManualPower >= -60 && parsedManualPower <= 15
+          ? Number(parsedManualPower.toFixed(2))
+          : undefined
+        : target.manualPowerDbm;
+      const hasFiberCoreField = req.body?.fiberCoreColor !== undefined;
+      const fiberCoreColor = hasFiberCoreField
+        ? String(req.body.fiberCoreColor ?? '').trim().slice(0, 32)
+        : target.fiberCoreColor || '';
+      const hasLinkDownSmsField = typeof req.body?.linkDownSmsEnabled === 'boolean';
 
       if (!custId || !name || mobile.length < 10) {
         res.status(400).json({ error: 'Cust ID, Name, and valid Mobile number are required.' });
@@ -3035,6 +2968,20 @@ export function createApiApp(): express.Express {
       } else if (hasOnuMacField) {
         delete target.onuMac;
       }
+      if (manualPowerDbm !== undefined) {
+        target.manualPowerDbm = manualPowerDbm;
+      } else if (hasManualPowerField) {
+        delete target.manualPowerDbm;
+      }
+      if (fiberCoreColor) {
+        target.fiberCoreColor = fiberCoreColor;
+      } else if (hasFiberCoreField) {
+        delete target.fiberCoreColor;
+      }
+      if (hasLinkDownSmsField) {
+        if (req.body.linkDownSmsEnabled) target.linkDownSmsEnabled = true;
+        else delete target.linkDownSmsEnabled;
+      }
       target.status = nextStatus;
 
       const rawLastPay = req.body?.lastPaymentDate;
@@ -3068,12 +3015,37 @@ export function createApiApp(): express.Express {
       if ((db.mikrotikSessions || []).length > 0) {
         syncCustomerStatusesFromMikrotik([target], db.mikrotikSessions || [], today);
       }
-      if ((db.oltOnus || []).length > 0 || (db.mikrotikSessions || []).length > 0) {
-        applyLiveOltMikrotikCorrelation();
-      }
 
       await persistDatabase(db);
       res.json({ customer: target });
+    }
+  );
+
+  app.patch(
+    '/api/customers/:id/link-down-alert',
+    requireAuth,
+    async (req: AuthedRequest, res) => {
+      const emp = req.employee!;
+      if (
+        !emp.permissions.customers &&
+        !emp.permissions.mikrotik &&
+        !emp.permissions.networkDiagram &&
+        emp.role !== 'Admin'
+      ) {
+        res.status(403).json({ error: 'Permission denied to update customer link-down alert.' });
+        return;
+      }
+      const target = db.customers.find((c) => c.id === req.params.id);
+      if (!target) {
+        res.status(404).json({ error: 'Customer not found.' });
+        return;
+      }
+      const enabled = Boolean(req.body?.enabled);
+      if (enabled) target.linkDownSmsEnabled = true;
+      else delete target.linkDownSmsEnabled;
+      target.updatedAt = new Date().toISOString();
+      await persistDatabase(db);
+      res.json({ ok: true, customer: target });
     }
   );
 
@@ -3101,6 +3073,16 @@ export function createApiApp(): express.Express {
     async (req: AuthedRequest, res) => {
       const name = String(req.body?.name ?? '').trim().slice(0, 60);
       const description = String(req.body?.description ?? '').trim().slice(0, 120);
+      const rawPower = req.body?.measuredPowerDbm;
+      const parsedPower =
+        rawPower !== undefined && rawPower !== null && rawPower !== ''
+          ? Number(rawPower)
+          : Number.NaN;
+      const measuredPowerDbm =
+        Number.isFinite(parsedPower) && parsedPower >= -60 && parsedPower <= 15
+          ? Number(parsedPower.toFixed(2))
+          : undefined;
+      const coreColor = String(req.body?.coreColor ?? '').trim().slice(0, 32);
       if (!name) {
         res.status(400).json({ error: 'PON name is required (e.g. PON-5).' });
         return;
@@ -3114,6 +3096,8 @@ export function createApiApp(): express.Express {
         id: `pon-${crypto.randomUUID().slice(0, 8)}`,
         name,
         ...(description ? { description } : {}),
+        ...(measuredPowerDbm !== undefined ? { measuredPowerDbm } : {}),
+        ...(coreColor ? { coreColor } : {}),
         createdAt: new Date().toISOString(),
       };
       pons.push(pon);
@@ -3138,6 +3122,20 @@ export function createApiApp(): express.Express {
         req.body?.description !== undefined
           ? String(req.body.description ?? '').trim().slice(0, 120)
           : target.description || '';
+      const hasPower = req.body?.measuredPowerDbm !== undefined;
+      const parsedPower =
+        hasPower && req.body.measuredPowerDbm !== null && req.body.measuredPowerDbm !== ''
+          ? Number(req.body.measuredPowerDbm)
+          : Number.NaN;
+      const measuredPowerDbm = hasPower
+        ? Number.isFinite(parsedPower) && parsedPower >= -60 && parsedPower <= 15
+          ? Number(parsedPower.toFixed(2))
+          : undefined
+        : target.measuredPowerDbm;
+      const hasCoreColor = req.body?.coreColor !== undefined;
+      const coreColor = hasCoreColor
+        ? String(req.body.coreColor ?? '').trim().slice(0, 32)
+        : target.coreColor || '';
       if (!name) {
         res.status(400).json({ error: 'PON name cannot be empty.' });
         return;
@@ -3153,6 +3151,16 @@ export function createApiApp(): express.Express {
         target.description = description;
       } else {
         delete target.description;
+      }
+      if (measuredPowerDbm !== undefined) {
+        target.measuredPowerDbm = measuredPowerDbm;
+      } else if (hasPower) {
+        delete target.measuredPowerDbm;
+      }
+      if (coreColor) {
+        target.coreColor = coreColor;
+      } else if (hasCoreColor) {
+        delete target.coreColor;
       }
       await persistDatabase(db);
       res.json({ pon: target });
@@ -3338,6 +3346,7 @@ export function createApiApp(): express.Express {
         Number.isFinite(parsedMeasPower) && parsedMeasPower >= -60 && parsedMeasPower <= 15
           ? Number(parsedMeasPower.toFixed(2))
           : undefined;
+      const coreColor = String(req.body?.coreColor ?? '').trim().slice(0, 32);
 
       if (!ponId || !(db.pons || []).some((p) => p.id === ponId)) {
         res.status(400).json({ error: 'Please select a valid PON first.' });
@@ -3373,6 +3382,7 @@ export function createApiApp(): express.Express {
         ...(splitterRatio ? { splitterRatio } : {}),
         ...(oltToTjMeters !== undefined ? { oltToTjMeters } : {}),
         ...(measuredPowerDbm !== undefined ? { measuredPowerDbm } : {}),
+        ...(coreColor ? { coreColor } : {}),
         createdAt: new Date().toISOString(),
       };
       tjBoxes.push(tjBox);
@@ -3428,6 +3438,10 @@ export function createApiApp(): express.Express {
           ? Number(parsedMeasPower.toFixed(2))
           : undefined
         : target.measuredPowerDbm;
+      const hasCoreColor = req.body?.coreColor !== undefined;
+      const coreColor = hasCoreColor
+        ? String(req.body.coreColor ?? '').trim().slice(0, 32)
+        : target.coreColor || '';
 
       if (!ponId || !(db.pons || []).some((p) => p.id === ponId)) {
         res.status(400).json({ error: 'Please select a valid PON.' });
@@ -3487,6 +3501,8 @@ export function createApiApp(): express.Express {
       else delete target.oltToTjMeters;
       if (measuredPowerDbm !== undefined) target.measuredPowerDbm = measuredPowerDbm;
       else delete target.measuredPowerDbm;
+      if (coreColor) target.coreColor = coreColor;
+      else if (hasCoreColor) delete target.coreColor;
 
       // Sync linked customers who belonged to old (ponId, tjNumber)
       let customersUpdated = false;
@@ -3571,6 +3587,24 @@ export function createApiApp(): express.Express {
         hasTjDist && Number.isFinite(parsedTjDist) && parsedTjDist >= 0
           ? Math.round(parsedTjDist)
           : undefined;
+      const hasManualPower = req.body?.manualPowerDbm !== undefined;
+      const parsedManualPower =
+        hasManualPower &&
+        req.body.manualPowerDbm !== null &&
+        req.body.manualPowerDbm !== ''
+          ? Number(req.body.manualPowerDbm)
+          : Number.NaN;
+      const manualPowerDbm =
+        hasManualPower &&
+        Number.isFinite(parsedManualPower) &&
+        parsedManualPower >= -60 &&
+        parsedManualPower <= 15
+          ? Number(parsedManualPower.toFixed(2))
+          : undefined;
+      const hasFiberCore = req.body?.fiberCoreColor !== undefined;
+      const fiberCoreColor = hasFiberCore
+        ? String(req.body.fiberCoreColor ?? '').trim().slice(0, 32)
+        : undefined;
 
       if (customerIds.length === 0) {
         res.status(400).json({ error: 'Please select at least one customer to assign.' });
@@ -3616,6 +3650,20 @@ export function createApiApp(): express.Express {
             delete c.tjDistanceMeters;
           }
         }
+        if (hasManualPower) {
+          if (manualPowerDbm !== undefined) {
+            c.manualPowerDbm = manualPowerDbm;
+          } else {
+            delete c.manualPowerDbm;
+          }
+        }
+        if (hasFiberCore) {
+          if (fiberCoreColor) {
+            c.fiberCoreColor = fiberCoreColor;
+          } else {
+            delete c.fiberCoreColor;
+          }
+        }
         c.updatedAt = nowIso;
         updatedCount += 1;
       }
@@ -3625,6 +3673,76 @@ export function createApiApp(): express.Express {
       }
 
       res.json({ updatedCount, customers: db.customers });
+    }
+  );
+
+  // Manual Fiber Diagram Layout, OLT Root Label & Manual Power Persistence
+  app.get(
+    '/api/diagram/config',
+    requireAuth,
+    requirePermission('networkDiagram'),
+    (_req: AuthedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, networkDiagram: db.networkDiagram || { positions: {} } });
+    }
+  );
+
+  app.put(
+    '/api/diagram/config',
+    requireAuth,
+    requirePermission('networkDiagram'),
+    async (req: AuthedRequest, res) => {
+      const cur: NetworkDiagramConfig = db.networkDiagram || { positions: {} };
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const next: NetworkDiagramConfig = {
+        ...(cur.oltLabel ? { oltLabel: cur.oltLabel } : {}),
+        ...(cur.oltPowerDbm !== undefined ? { oltPowerDbm: cur.oltPowerDbm } : {}),
+        positions: { ...(cur.positions || {}) },
+      };
+
+      if (body.oltLabel !== undefined) {
+        const cleanedLabel = String(body.oltLabel ?? '').trim().slice(0, 60);
+        if (cleanedLabel) next.oltLabel = cleanedLabel;
+        else delete next.oltLabel;
+      }
+      if (body.oltPowerDbm !== undefined) {
+        const p =
+          body.oltPowerDbm === null || body.oltPowerDbm === '' ? Number.NaN : Number(body.oltPowerDbm);
+        if (Number.isFinite(p) && p >= -60 && p <= 15) {
+          next.oltPowerDbm = Number(p.toFixed(2));
+        } else {
+          delete next.oltPowerDbm;
+        }
+      }
+      if (body.positions !== undefined && body.positions && typeof body.positions === 'object') {
+        const sanitizedPos: Record<string, { x: number; y: number }> = {};
+        for (const [k, v] of Object.entries(body.positions as Record<string, unknown>)) {
+          if (!v || typeof v !== 'object') continue;
+          const posObj = v as Record<string, unknown>;
+          const x = Number(posObj.x);
+          const y = Number(posObj.y);
+          if (
+            k.trim() &&
+            Number.isFinite(x) &&
+            Number.isFinite(y) &&
+            Math.abs(x) <= 20000 &&
+            Math.abs(y) <= 20000
+          ) {
+            sanitizedPos[k.trim().slice(0, 120)] = {
+              x: Math.round(x),
+              y: Math.round(y),
+            };
+          }
+        }
+        next.positions = sanitizedPos;
+      }
+
+      db.networkDiagram = next;
+      await persistDatabase(db);
+      res.json({ ok: true, networkDiagram: next });
     }
   );
 
@@ -3739,10 +3857,6 @@ export function createApiApp(): express.Express {
         if (syncCustomerStatusesFromMikrotik(db.customers, db.mikrotikSessions || [], today)) {
           corrChanged = true;
         }
-      }
-      if ((db.oltOnus || []).length > 0 || (db.mikrotikSessions || []).length > 0) {
-        const corr = applyLiveOltMikrotikCorrelation();
-        if (corr.customersChanged) corrChanged = true;
       }
 
       let sheetsSaved = true;
@@ -4255,15 +4369,14 @@ export function createApiApp(): express.Express {
       nextSessions,
       getLocalISODate()
     );
-    const corr = applyLiveOltMikrotikCorrelation();
     pushMikrotikLog({
       timestamp: nowIso,
       topic: 'info',
       level: 'info',
       source: 'api',
-      message: `Synced ${nextSessions.length} PPPoE sessions (${corr.matchedPppoeCount} OLT MAC matches${result.latencyMs !== undefined ? `, ${result.latencyMs}ms` : ''}).`,
+      message: `Synced ${nextSessions.length} PPPoE sessions${result.latencyMs !== undefined ? ` (${result.latencyMs}ms)` : ''}.`,
     });
-    if (custUpdated || corr.customersChanged) {
+    if (custUpdated) {
       await persistDatabase(db);
     } else {
       saveDatabase(db);
@@ -4272,8 +4385,7 @@ export function createApiApp(): express.Express {
     res.json({
       ok: true,
       count: nextSessions.length,
-      matchedOltOnus: corr.matchedPppoeCount,
-      message: `MikroTik থেকে ${nextSessions.length}টি লাইভ PPPoE সেশন সিঙ্ক হয়েছে (${corr.matchedPppoeCount}টি OLT ONU-এর সাথে MAC ম্যাচ)।`,
+      message: `MikroTik থেকে ${nextSessions.length}টি লাইভ PPPoE সেশন সিঙ্ক হয়েছে।`,
       snapshot: getCurrentMikrotikSnapshot(),
     });
   });
@@ -4331,7 +4443,6 @@ export function createApiApp(): express.Express {
         source: 'webhook',
         message: `Demo Real-Time Stream ready (${sessions.length} active PPPoE sessions loaded).`,
       });
-      applyLiveOltMikrotikCorrelation();
       saveDatabase(db);
       res.json({
         ok: true,
@@ -4531,10 +4642,12 @@ export function createApiApp(): express.Express {
 
       // Default: PPPoE on-up / on-down event
       const isDownEvent = rawEvent === 'down' || rawEvent === 'on-down' || rawEvent === 'offline';
-      let matchedPppoeCount = 0;
       let custUpdated = false;
       if (user) {
         const prevSessions = db.mikrotikSessions || [];
+        const hadOnlinePrev = prevSessions.some(
+          (s) => s.username.trim().toLowerCase() === user.toLowerCase() && s.online
+        );
         const nextSessions = buildSingleWebhookSessionUpdate({
           existingSessions: prevSessions,
           username: user,
@@ -4547,16 +4660,26 @@ export function createApiApp(): express.Express {
         });
         db.mikrotikSessions = nextSessions;
         if (db.mikrotikConfig.triggerPppoeAlert !== false) {
-          recordServerNetworkTransitions({ prevSessions, nextSessions });
+          if (isDownEvent && !hadOnlinePrev) {
+            const syntheticPrev = [
+              ...prevSessions.filter((s) => s.username.trim().toLowerCase() !== user.toLowerCase()),
+              {
+                id: `mk-prev-${user.toLowerCase()}`,
+                username: user,
+                online: true,
+                lastSeenAt: nowIso,
+              },
+            ];
+            recordServerNetworkTransitions({ prevSessions: syntheticPrev, nextSessions });
+          } else {
+            recordServerNetworkTransitions({ prevSessions, nextSessions });
+          }
         }
         custUpdated = syncCustomerStatusesFromMikrotik(
           db.customers,
           nextSessions,
           getLocalISODate()
         );
-        const corr = applyLiveOltMikrotikCorrelation();
-        matchedPppoeCount = corr.matchedPppoeCount;
-        if (corr.customersChanged) custUpdated = true;
       }
 
       pushMikrotikLog({
@@ -4567,7 +4690,7 @@ export function createApiApp(): express.Express {
         ...(user ? { username: user } : {}),
         message:
           customMessage ||
-          `PPPoE ${user || 'session'} ${isDownEvent ? 'disconnected (on-down)' : 'connected (on-up)'}${ip ? ` · ${ip}` : ''}${mac ? ` · ${mac}` : ''}`,
+          `PPPoE ${user || 'session'} ${isDownEvent ? 'disconnected (on-down)' : 'connected (on-up)'}${ip ? ` · ${ip}` : ''}`,
       });
 
       if (custUpdated) {
@@ -4580,7 +4703,6 @@ export function createApiApp(): express.Express {
         ok: true,
         event: isDownEvent ? 'on-down' : 'on-up',
         user,
-        matchedOltOnus: matchedPppoeCount,
         snapshot: getCurrentMikrotikSnapshot(),
       });
     } catch (err) {
@@ -4641,15 +4763,14 @@ export function createApiApp(): express.Express {
         nextSessions,
         getLocalISODate()
       );
-      const corr = applyLiveOltMikrotikCorrelation();
       pushMikrotikLog({
         timestamp: nowIso,
         topic: 'pppoe',
         level: 'info',
         source: 'webhook',
-        message: `Batch ingest synced ${nextSessions.length} PPPoE sessions (${corr.matchedPppoeCount} OLT MAC matches).`,
+        message: `Batch ingest synced ${nextSessions.length} PPPoE sessions.`,
       });
-      if (custUpdated || corr.customersChanged) {
+      if (custUpdated) {
         await persistDatabase(db);
       } else {
         saveDatabase(db);
@@ -4658,8 +4779,7 @@ export function createApiApp(): express.Express {
       res.json({
         ok: true,
         count: nextSessions.length,
-        matchedOltOnus: corr.matchedPppoeCount,
-        message: `${nextSessions.length}টি MikroTik PPPoE সেশন আপডেট হয়েছে (${corr.matchedPppoeCount}টি OLT ONU-এর সাথে MAC ম্যাচ)।`,
+        message: `${nextSessions.length}টি MikroTik PPPoE সেশন আপডেট হয়েছে।`,
         snapshot: getCurrentMikrotikSnapshot(),
       });
     } catch (err) {
@@ -4667,1045 +4787,11 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // ============================================================================
-  // Multi-Vendor OLT API (C-Data / HSGQ / VSOL / BDCOM) & SNMP / Push Ingest
-  // ============================================================================
-  const buildCurrentOltSnapshot = () =>
-    buildVsolOltPublicSnapshot(db.oltConfig, db.oltOnus || [], ensureOltsInitialized(), {
-      allowPrivateLan: ALLOW_PRIVATE_LAN,
-    });
-
-  const parseOltPort = (raw: unknown, fallback: number): number | null => {
-    if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
-    const n = Number(raw);
-    if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
-    return n;
-  };
-
-  const parseOptionalOltPort = (raw: unknown): number | undefined | null => {
-    if (raw === undefined || raw === null || String(raw).trim() === '') return undefined;
-    const n = Number(raw);
-    if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
-    return n;
-  };
-
-  const testStoredOrDraftOlt = async (device: {
-    id: string;
-    name: string;
-    clientOwner?: string;
-    ipHost: string;
-    vendor: ReturnType<typeof normalizeOltVendor>;
-    snmpCommunity: string;
-    snmpPort: number;
-    snmpProfile: string;
-    webTelnetUser: string;
-    webPassword: string;
-    webProtocol?: 'both' | 'http' | 'https';
-    httpPort: number;
-    httpsPort?: number;
-    telnetPort?: number;
-    mode: 'snmp' | 'api' | 'push';
-    opticalEndpointPath?: string;
-  }): Promise<
-    | { ok: true; sysName: string; sysDescr: string; transport: 'snmp' | 'api' | 'telnet' }
-    | { ok: false; error: string }
-  > => {
-    if (device.mode === 'push') {
-      return {
-        ok: false,
-        error: `${device.name} Push মোডে আছে — Collector Script বা JSON/HTML Import ব্যবহার করুন।`,
-      };
-    }
-    if (!device.ipHost) {
-      return { ok: false, error: `${device.name}-এর IP/Host সেট করা নেই।` };
-    }
-
-    const runTelnetTest = async (ports: Array<number | undefined>) => {
-      if (!device.webTelnetUser?.trim()) return null;
-      const uniq = Array.from(
-        new Set(ports.filter((p): p is number => typeof p === 'number' && Number.isInteger(p) && p >= 1 && p <= 65535))
-      );
-      const errs: string[] = [];
-      for (const p of uniq) {
-        const t = await pollOltViaTelnetFallback({
-          host: device.ipHost,
-          port: p,
-          vendor: device.vendor,
-          username: device.webTelnetUser || '',
-          password: device.webPassword || '',
-        });
-        if (t.ok) return t;
-        errs.push(t.error);
-      }
-      return errs.length > 0 ? { ok: false as const, error: errs.join(' · ') } : null;
-    };
-
-    if (device.mode === 'api') {
-      const origins = buildOltWebOriginCandidates({
-        host: device.ipHost,
-        webProtocol: device.webProtocol,
-        httpPort: device.httpPort,
-        httpsPort: device.httpsPort,
-      });
-      const apiErrors: string[] = [];
-      for (const orig of origins) {
-        const apiRes = await pullVsolOltOnus({
-          apiUrl: orig.origin,
-          opticalEndpointPath: device.opticalEndpointPath || '/api/olt/onus',
-          username: device.webTelnetUser || '',
-          password: device.webPassword || '',
-          allowPrivateLan: ALLOW_PRIVATE_LAN,
-        });
-        if (apiRes.ok) {
-          return {
-            ok: true,
-            sysName: device.name,
-            sysDescr: `${device.vendor} ${orig.scheme.toUpperCase()} API (${apiRes.onus.length} ONUs)`,
-            transport: 'api',
-          };
-        }
-        apiErrors.push(apiRes.error);
-      }
-
-      const webRes = await pollOltViaWebHttpFallback({
-        host: device.ipHost,
-        webProtocol: device.webProtocol,
-        httpPort: Number(device.httpPort) || 80,
-        httpsPort: device.httpsPort ?? null,
-        vendor: device.vendor,
-        username: device.webTelnetUser || '',
-        password: device.webPassword || '',
-        customPath: device.opticalEndpointPath,
-      });
-      if (webRes.ok) {
-        return {
-          ok: true,
-          sysName: device.name,
-          sysDescr: `${device.vendor} Web (${webRes.matchedUrl} · ${webRes.onus.length} ONUs)`,
-          transport: 'api',
-        };
-      }
-      if (webRes.detectedTelnetPort || (device.telnetPort && device.telnetPort !== 23)) {
-        const telRes = await runTelnetTest([webRes.detectedTelnetPort, device.telnetPort || 23]);
-        if (telRes?.ok) {
-          return {
-            ok: true,
-            sysName: device.name,
-            sysDescr: `${device.vendor} Telnet CLI (:${telRes.portUsed} · ${telRes.onus.length} ONUs)`,
-            transport: 'telnet',
-          };
-        }
-      }
-      return { ok: false, error: [apiErrors[0], webRes.error].filter(Boolean).join(' | ') };
-    }
-
-    const snmpRes = await testOltSnmpConnection(
-      {
-        id: device.id,
-        name: device.name,
-        clientOwner: device.clientOwner,
-        ipHost: device.ipHost,
-        vendor: device.vendor,
-        snmpCommunity: device.snmpCommunity || 'public',
-        snmpPort: Number(device.snmpPort) || 161,
-        snmpProfile: device.snmpProfile || 'v2c',
-      },
-      { allowPrivateLan: ALLOW_PRIVATE_LAN }
-    );
-    if (snmpRes.ok) {
-      return { ok: true, sysName: snmpRes.sysName, sysDescr: snmpRes.sysDescr, transport: 'snmp' };
-    }
-
-    // Automatic HTTP / HTTPS Web & Telnet fallback check when SNMP times out
-    const httpFallback = await pollOltViaWebHttpFallback({
-      host: device.ipHost,
-      webProtocol: device.webProtocol,
-      httpPort: Number(device.httpPort) || 80,
-      httpsPort: device.httpsPort ?? null,
-      vendor: device.vendor,
-      username: device.webTelnetUser || '',
-      password: device.webPassword || '',
-      customPath: device.opticalEndpointPath,
-    });
-    if (httpFallback.ok) {
-      return {
-        ok: true,
-        sysName: device.name,
-        sysDescr: `${device.vendor} Web Fallback (${httpFallback.matchedUrl} · ${httpFallback.onus.length} ONUs)`,
-        transport: 'api',
-      };
-    }
-
-    const telnetPorts = httpFallback.detectedTelnetPort
-      ? [httpFallback.detectedTelnetPort, ...(device.telnetPort && device.telnetPort !== 23 ? [device.telnetPort] : [])]
-      : [device.telnetPort || 23];
-    const telnetFallback = await runTelnetTest(telnetPorts);
-    if (telnetFallback?.ok) {
-      return {
-        ok: true,
-        sysName: device.name,
-        sysDescr: `${device.vendor} Telnet Fallback (:${telnetFallback.portUsed} · ${telnetFallback.onus.length} ONUs)`,
-        transport: 'telnet',
-      };
-    }
-
-    const webProto = normalizeOltWebProtocol(device.webProtocol);
-    const probeHttp = webProto !== 'https';
-    const probeHttps = webProto !== 'http';
-    const httpPortNum = Number(device.httpPort) || 80;
-    const httpsPortNum = device.httpsPort || (httpPortNum !== 80 ? httpPortNum : 443);
-    const telnetPortNum = Number(device.telnetPort) || 23;
-
-    const [httpReachable, httpsReachable, telnetReachable] = await Promise.all([
-      probeHttp ? probeTcpPort(device.ipHost, httpPortNum) : Promise.resolve(false),
-      probeHttps
-        ? httpsPortNum === httpPortNum && probeHttp
-          ? Promise.resolve(false)
-          : probeTcpPort(device.ipHost, httpsPortNum)
-        : Promise.resolve(false),
-      probeTcpPort(device.ipHost, telnetPortNum),
-    ]);
-    if (httpReachable || httpsReachable || telnetReachable || httpFallback.detectedTelnetPort) {
-      const openParts = [
-        httpFallback.detectedTelnetPort
-          ? `Telnet/CLI :${httpFallback.detectedTelnetPort} Open`
-          : httpReachable
-            ? `HTTP :${httpPortNum} Open`
-            : null,
-        httpsReachable ? `HTTPS :${httpsPortNum} Open` : null,
-        telnetReachable ? `Telnet :${telnetPortNum} Open` : null,
-      ].filter(Boolean);
-      const extraDetails = [
-        httpFallback.error,
-        telnetFallback && !telnetFallback.ok ? telnetFallback.error : null,
-      ]
-        .filter(Boolean)
-        .join(' · ');
-      return {
-        ok: false,
-        error: `${snmpRes.error} — তবে ${openParts.join(' / ')} পাওয়া গেছে!${
-          extraDetails ? ` (${extraDetails})` : ''
-        } OLT-তে SNMP/Web/Telnet ইউজার-পাসওয়ার্ড ও পোর্ট যাচাই করুন।`,
-      };
-    }
-
-    return {
-      ok: false,
-      error: `${snmpRes.error} — OLT (${device.ipHost}) এই সার্ভার থেকে নেটওয়ার্কে রিচেবল নয় (পাবলিক পোর্ট ফরোয়ার্ডিং বা LAN Push Script চেক করুন)।`,
-    };
-  };
-
-  app.get('/api/olt/status', requireAuth, requirePermission('olt'), (_req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    res.json(buildCurrentOltSnapshot());
-  });
-
-  app.post('/api/olt/test', requireAuth, requirePermission('olt'), async (req, res) => {
-    const rawHost = String(req.body?.ipHost ?? '').trim().slice(0, 255);
-    const name = String(req.body?.name ?? 'OLT Device').trim().slice(0, 80) || 'OLT Device';
-    const vendor = normalizeOltVendor(req.body?.vendor);
-    const snmpPort = parseOltPort(req.body?.snmpPort, 161);
-    const httpPort = parseOltPort(req.body?.httpPort, 80);
-    const httpsPort = parseOptionalOltPort(req.body?.httpsPort);
-    const telnetPort = parseOltPort(req.body?.telnetPort, 23);
-    if (snmpPort === null || httpPort === null || httpsPort === null || telnetPort === null) {
-      res.status(400).json({ error: 'SNMP, HTTP, HTTPS ও Telnet Port অবশ্যই 1 থেকে 65535 এর মধ্যে হতে হবে।' });
-      return;
-    }
-    const rawMode = String(req.body?.mode ?? 'snmp').trim().toLowerCase();
-    const mode = rawMode === 'push' ? 'push' : rawMode === 'api' ? 'api' : 'snmp';
-
-    const existingId = String(req.body?.deviceId ?? '').trim();
-    const existingDevice = existingId
-      ? ensureOltsInitialized().find((d) => d.id === existingId)
-      : undefined;
-    const webProtocol = normalizeOltWebProtocol(req.body?.webProtocol ?? existingDevice?.webProtocol);
-
-    const hostCheck = await validateOltHostTarget(rawHost, {
-      allowPrivateLan: ALLOW_PRIVATE_LAN,
-    });
-    if (!hostCheck.ok) {
-      res.status(400).json({ error: hostCheck.error });
-      return;
-    }
-
-    const snmpCommunity =
-      String(req.body?.snmpCommunity ?? '').trim().slice(0, 80) ||
-      existingDevice?.snmpCommunity ||
-      'public';
-    const webPassword =
-      req.body?.webPassword !== undefined && String(req.body.webPassword).trim() !== ''
-        ? String(req.body.webPassword).slice(0, 120)
-        : existingDevice?.webPassword || '';
-
-    const testRes = await testStoredOrDraftOlt({
-      id: existingDevice?.id || 'olt-draft',
-      name,
-      clientOwner: String(req.body?.clientOwner ?? existingDevice?.clientOwner ?? '').trim(),
-      ipHost: hostCheck.host,
-      vendor,
-      snmpCommunity,
-      snmpPort,
-      snmpProfile: String(req.body?.snmpProfile ?? existingDevice?.snmpProfile ?? 'v2c').trim() || 'v2c',
-      webTelnetUser: String(req.body?.webTelnetUser ?? existingDevice?.webTelnetUser ?? '').trim(),
-      webPassword,
-      webProtocol,
-      httpPort,
-      httpsPort: httpsPort ?? existingDevice?.httpsPort,
-      telnetPort: req.body?.telnetPort !== undefined ? telnetPort : existingDevice?.telnetPort ?? 23,
-      mode,
-      opticalEndpointPath:
-        String(req.body?.opticalEndpointPath ?? existingDevice?.opticalEndpointPath ?? '/api/olt/onus').trim() ||
-        '/api/olt/onus',
-    });
-
-    if (!testRes.ok) {
-      res.status(502).json({ error: testRes.error });
-      return;
-    }
-
-    res.json({
-      ok: true,
-      sysName: testRes.sysName,
-      sysDescr: testRes.sysDescr,
-      message: `${testRes.transport.toUpperCase()} কানেকশন সফল (${testRes.sysName} — ${testRes.sysDescr}).`,
-    });
-  });
-
-  app.post('/api/olt/devices', requireAuth, requirePermission('olt'), async (req, res) => {
-    const clientOwner = String(req.body?.clientOwner ?? '').trim().slice(0, 80);
-    const name = String(req.body?.name ?? '').trim().slice(0, 80);
-    const rawHost = String(req.body?.ipHost ?? '').trim().slice(0, 255);
-    const vendor = normalizeOltVendor(req.body?.vendor);
-    const snmpCommunity = String(req.body?.snmpCommunity ?? 'public').trim().slice(0, 80) || 'public';
-    const snmpPort = parseOltPort(req.body?.snmpPort, 161);
-    const snmpProfile = String(req.body?.snmpProfile ?? 'v2c').trim().slice(0, 60) || 'v2c';
-    const webTelnetUser = String(req.body?.webTelnetUser ?? '').trim().slice(0, 80);
-    const webPassword =
-      req.body?.webPassword !== undefined ? String(req.body.webPassword).slice(0, 120) : '';
-    const webProtocol = normalizeOltWebProtocol(req.body?.webProtocol);
-    const httpPort = parseOltPort(req.body?.httpPort, 80);
-    const httpsPort = parseOptionalOltPort(req.body?.httpsPort);
-    const telnetPort = parseOltPort(req.body?.telnetPort, 23);
-    const enabled = req.body?.enabled === undefined ? true : Boolean(req.body.enabled);
-    const rawMode = String(req.body?.mode ?? 'snmp').trim().toLowerCase();
-    const mode = rawMode === 'push' ? 'push' : rawMode === 'api' ? 'api' : 'snmp';
-    const opticalEndpointPath =
-      String(req.body?.opticalEndpointPath ?? '/api/olt/onus').trim().slice(0, 200) ||
-      '/api/olt/onus';
-    const ponPortCount = parseOltPonPortCount(req.body?.ponPortCount);
-
-    if (!name) {
-      res.status(400).json({ error: 'OLT Name লিখুন।' });
-      return;
-    }
-    if (snmpPort === null || httpPort === null || httpsPort === null || telnetPort === null) {
-      res.status(400).json({ error: 'SNMP, HTTP, HTTPS ও Telnet Port অবশ্যই 1 থেকে 65535 এর মধ্যে হতে হবে।' });
-      return;
-    }
-
-    let ipHost = sanitizeOltHostInput(rawHost);
-    if (mode !== 'push' || ipHost) {
-      const hostCheck = await validateOltHostTarget(rawHost, {
-        allowPrivateLan: ALLOW_PRIVATE_LAN,
-      });
-      if (!hostCheck.ok) {
-        res.status(400).json({ error: hostCheck.error });
-        return;
-      }
-      ipHost = hostCheck.host;
-    }
-
-    const nowIso = new Date().toISOString();
-    const device: StoredOltDevice = {
-      id: `olt-${crypto.randomUUID().slice(0, 8)}`,
-      clientOwner,
-      name,
-      ipHost,
-      vendor,
-      snmpCommunity,
-      snmpPort,
-      snmpProfile,
-      webTelnetUser,
-      webPassword,
-      webProtocol,
-      httpPort,
-      ...(httpsPort ? { httpsPort } : {}),
-      telnetPort,
-      enabled,
-      mode,
-      opticalEndpointPath,
-      ...(ponPortCount ? { ponPortCount } : {}),
-      ingestSecret: generateIngestToken('olt'),
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    const list = ensureOltsInitialized();
-    list.push(device);
-    syncLegacyOltConfigFromList();
-    await persistDatabase(db);
-
-    res.status(201).json({
-      ok: true,
-      deviceId: device.id,
-      message: `${device.vendor} OLT "${device.name}" যুক্ত হয়েছে।`,
-      snapshot: buildCurrentOltSnapshot(),
-    });
-  });
-
-  app.put('/api/olt/devices/:id', requireAuth, requirePermission('olt'), async (req, res) => {
-    const list = ensureOltsInitialized();
-    const device = list.find((d) => d.id === req.params.id);
-    if (!device) {
-      res.status(404).json({
-        error: 'OLT ডিভাইস খুঁজে পাওয়া যায়নি (সার্ভারে এই আইডি নেই)। তালিকা রিফ্রেশ করে নতুন করে Save করুন।',
-        staleOlt: true,
-        snapshot: buildCurrentOltSnapshot(),
-      });
-      return;
-    }
-
-    const hasOwn = (k: string) => Object.prototype.hasOwnProperty.call(req.body || {}, k);
-    const nextName = hasOwn('name') ? String(req.body.name ?? '').trim().slice(0, 80) : device.name;
-    if (!nextName) {
-      res.status(400).json({ error: 'OLT Name খালি রাখা যাবে না।' });
-      return;
-    }
-
-    const snmpPort = hasOwn('snmpPort')
-      ? parseOltPort(req.body.snmpPort, 161)
-      : device.snmpPort;
-    const httpPort = hasOwn('httpPort')
-      ? parseOltPort(req.body.httpPort, 80)
-      : device.httpPort;
-    const httpsPort = hasOwn('httpsPort')
-      ? parseOptionalOltPort(req.body.httpsPort)
-      : device.httpsPort;
-    const telnetPort = hasOwn('telnetPort')
-      ? parseOltPort(req.body.telnetPort, 23)
-      : device.telnetPort ?? 23;
-    if (snmpPort === null || httpPort === null || httpsPort === null || telnetPort === null) {
-      res.status(400).json({ error: 'SNMP, HTTP, HTTPS ও Telnet Port অবশ্যই 1 থেকে 65535 এর মধ্যে হতে হবে।' });
-      return;
-    }
-
-    const rawMode = hasOwn('mode')
-      ? String(req.body.mode ?? '').trim().toLowerCase()
-      : device.mode;
-    const mode = rawMode === 'push' ? 'push' : rawMode === 'api' ? 'api' : 'snmp';
-
-    let nextIpHost = device.ipHost;
-    if (hasOwn('ipHost')) {
-      const rawHost = String(req.body.ipHost ?? '').trim().slice(0, 255);
-      if (mode !== 'push' || rawHost) {
-        const hostCheck = await validateOltHostTarget(rawHost, {
-          allowPrivateLan: ALLOW_PRIVATE_LAN,
-        });
-        if (!hostCheck.ok) {
-          res.status(400).json({ error: hostCheck.error });
-          return;
-        }
-        nextIpHost = hostCheck.host;
-      } else {
-        nextIpHost = '';
-      }
-    }
-
-    if (hasOwn('clientOwner')) {
-      device.clientOwner = String(req.body.clientOwner ?? '').trim().slice(0, 80);
-    }
-    device.name = nextName;
-    device.ipHost = nextIpHost;
-    if (hasOwn('vendor')) device.vendor = normalizeOltVendor(req.body.vendor);
-    if (hasOwn('snmpCommunity') && String(req.body.snmpCommunity ?? '').trim() !== '') {
-      device.snmpCommunity =
-        String(req.body.snmpCommunity).trim().slice(0, 80) || device.snmpCommunity;
-    }
-    device.snmpPort = snmpPort;
-    if (hasOwn('snmpProfile')) {
-      device.snmpProfile = String(req.body.snmpProfile ?? '').trim().slice(0, 60) || 'v2c';
-    }
-    if (hasOwn('webTelnetUser')) {
-      device.webTelnetUser = String(req.body.webTelnetUser ?? '').trim().slice(0, 80);
-    }
-    if (hasOwn('webPassword') && String(req.body.webPassword ?? '').trim() !== '') {
-      device.webPassword = String(req.body.webPassword).slice(0, 120);
-    }
-    if (hasOwn('webProtocol')) {
-      device.webProtocol = normalizeOltWebProtocol(req.body.webProtocol);
-    }
-    device.httpPort = httpPort;
-    if (hasOwn('httpsPort')) {
-      if (httpsPort) device.httpsPort = httpsPort;
-      else delete device.httpsPort;
-    }
-    device.telnetPort = telnetPort;
-    if (hasOwn('enabled')) device.enabled = Boolean(req.body.enabled);
-    device.mode = mode;
-    if (hasOwn('opticalEndpointPath')) {
-      device.opticalEndpointPath =
-        String(req.body.opticalEndpointPath ?? '/api/olt/onus').trim().slice(0, 200) ||
-        '/api/olt/onus';
-    }
-    if (hasOwn('ponPortCount')) {
-      const nextCount = parseOltPonPortCount(req.body.ponPortCount);
-      if (nextCount) device.ponPortCount = nextCount;
-      else delete device.ponPortCount;
-    }
-    device.lastError = undefined;
-    device.updatedAt = new Date().toISOString();
-
-    syncLegacyOltConfigFromList();
-    await persistDatabase(db);
-
-    res.json({
-      ok: true,
-      deviceId: device.id,
-      message: `${device.vendor} OLT "${device.name}" আপডেট হয়েছে।`,
-      snapshot: buildCurrentOltSnapshot(),
-    });
-  });
-
-  app.delete('/api/olt/devices/:id', requireAuth, requirePermission('olt'), async (req, res) => {
-    const list = ensureOltsInitialized();
-    const idx = list.findIndex((d) => d.id === req.params.id);
-    if (idx === -1) {
-      res.status(404).json({ error: 'OLT ডিভাইস খুঁজে পাওয়া যায়নি।' });
-      return;
-    }
-    const [removed] = list.splice(idx, 1);
-    db.olts = list;
-    db.oltOnus = (db.oltOnus || []).filter((o) => o.oltId !== removed.id);
-    if (list.length === 0) {
-      db.oltOnus = [];
-      delete db.oltConfig;
-    } else {
-      syncLegacyOltConfigFromList();
-    }
-    await persistDatabase(db);
-
-    res.json({
-      ok: true,
-      message: `OLT "${removed.name}" মুছে ফেলা হয়েছে।`,
-      snapshot: buildCurrentOltSnapshot(),
-    });
-  });
-
-  app.post('/api/olt/devices/:id/test', requireAuth, requirePermission('olt'), async (req, res) => {
-    const list = ensureOltsInitialized();
-    const device = list.find((d) => d.id === req.params.id);
-    if (!device) {
-      res.status(404).json({
-        error: 'OLT ডিভাইস খুঁজে পাওয়া যায়নি। তালিকা রিফ্রেশ করে আবার চেষ্টা করুন।',
-        staleOlt: true,
-        snapshot: buildCurrentOltSnapshot(),
-      });
-      return;
-    }
-    if (!device.ipHost) {
-      res.status(400).json({ error: `${device.name}-এর IP/Host সেট করা নেই।` });
-      return;
-    }
-
-    const testRes = await testStoredOrDraftOlt({
-      id: device.id,
-      name: device.name,
-      clientOwner: device.clientOwner,
-      ipHost: device.ipHost,
-      vendor: device.vendor,
-      snmpCommunity: device.snmpCommunity || 'public',
-      snmpPort: Number(device.snmpPort) || 161,
-      snmpProfile: device.snmpProfile || 'v2c',
-      webTelnetUser: device.webTelnetUser || '',
-      webPassword: device.webPassword || '',
-      webProtocol: device.webProtocol,
-      httpPort: Number(device.httpPort) || 80,
-      httpsPort: device.httpsPort,
-      telnetPort: device.telnetPort || 23,
-      mode: device.mode,
-      opticalEndpointPath: device.opticalEndpointPath,
-    });
-
-    if (!testRes.ok) {
-      device.lastError = testRes.error;
-      syncLegacyOltConfigFromList();
-      await persistDatabase(db);
-      res.status(502).json({
-        error: testRes.error,
-        snapshot: buildCurrentOltSnapshot(),
-      });
-      return;
-    }
-
-    device.sysName = testRes.sysName;
-    device.sysDescr = testRes.sysDescr;
-    device.lastError = undefined;
-    device.updatedAt = new Date().toISOString();
-    syncLegacyOltConfigFromList();
-    await persistDatabase(db);
-
-    res.json({
-      ok: true,
-      sysName: testRes.sysName,
-      sysDescr: testRes.sysDescr,
-      message: `${testRes.transport.toUpperCase()} কানেকশন সফল (${testRes.sysName} — ${testRes.sysDescr}).`,
-      snapshot: buildCurrentOltSnapshot(),
-    });
-  });
-
-  app.post('/api/olt/devices/:id/sync', requireAuth, requirePermission('olt'), async (req, res) => {
-    const list = ensureOltsInitialized();
-    const device = list.find((d) => d.id === req.params.id);
-    if (!device) {
-      res.status(404).json({
-        error: 'OLT ডিভাইস খুঁজে পাওয়া যায়নি। তালিকা রিফ্রেশ করে আবার চেষ্টা করুন।',
-        staleOlt: true,
-        snapshot: buildCurrentOltSnapshot(),
-      });
-      return;
-    }
-
-    const result = await pollStoredOltDevice(device, {
-      allowPrivateLan: ALLOW_PRIVATE_LAN,
-    });
-    const nowIso = new Date().toISOString();
-
-    if (!result.ok) {
-      device.lastError = result.error;
-      syncLegacyOltConfigFromList();
-      saveDatabase(db);
-      res.status(502).json({
-        error: result.error,
-        snapshot: buildCurrentOltSnapshot(),
-      });
-      return;
-    }
-
-    const prevOnus = db.oltOnus || [];
-    const mergedOnus = mergeIncomingVsolOnus(prevOnus, result.onus, device.id);
-    db.oltOnus = mergedOnus;
-    const corr = applyLiveOltMikrotikCorrelation();
-    recordServerNetworkTransitions({ prevOnus, nextOnus: db.oltOnus });
-
-    device.lastSyncAt = nowIso;
-    device.lastError = undefined;
-    device.isDemoPreview = false;
-    if (result.sysName) device.sysName = result.sysName;
-    if (result.sysDescr) device.sysDescr = result.sysDescr;
-    if (result.ponPorts && result.ponPorts.length > 0) {
-      device.ponPorts = result.ponPorts;
-    }
-    device.updatedAt = nowIso;
-    syncLegacyOltConfigFromList();
-
-    if (corr.customersChanged) {
-      await persistDatabase(db);
-    } else {
-      saveDatabase(db);
-    }
-
-    res.json({
-      ok: true,
-      count: result.onus.length,
-      matchedPppoeCount: corr.matchedPppoeCount,
-      message: `${device.name} (${device.vendor}) থেকে ${result.onus.length}টি ONU সিঙ্ক হয়েছে (${corr.matchedPppoeCount}টি MikroTik PPPoE ID-তে ম্যাচ)।`,
-      snapshot: buildCurrentOltSnapshot(),
-    });
-  });
-
-  app.post(
-    '/api/olt/devices/:id/rotate-secret',
-    requireAuth,
-    requirePermission('olt'),
-    (req, res) => {
-      const list = ensureOltsInitialized();
-      const device = list.find((d) => d.id === req.params.id);
-      if (!device) {
-        res.status(404).json({ error: 'OLT ডিভাইস খুঁজে পাওয়া যায়নি।' });
-        return;
-      }
-      const secret = generateIngestToken('olt');
-      device.ingestSecret = secret;
-      device.updatedAt = new Date().toISOString();
-      syncLegacyOltConfigFromList();
-      saveDatabase(db);
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        ok: true,
-        ingestSecret: secret,
-        snapshot: buildCurrentOltSnapshot(),
-      });
-    }
-  );
-
-  app.post('/api/olt/config', requireAuth, requirePermission('olt'), async (req, res) => {
-    const rawMode = String(req.body?.mode ?? 'api').trim().toLowerCase();
-    const mode = rawMode === 'push' ? 'push' : rawMode === 'snmp' ? 'snmp' : 'api';
-    const apiUrl = String(req.body?.apiUrl ?? '').trim().slice(0, 500);
-    const oltModel = String(req.body?.oltModel ?? 'VSOL EPON V1600D').trim().slice(0, 80);
-    const username = String(req.body?.username ?? '').trim().slice(0, 80);
-    const newPassword =
-      req.body?.password !== undefined ? String(req.body.password).slice(0, 120) : undefined;
-    const opticalEndpointPath = String(req.body?.opticalEndpointPath ?? '/api/olt/onus')
-      .trim()
-      .slice(0, 200);
-    const autoSyncEnabled = Boolean(req.body?.autoSyncEnabled);
-
-    if (mode === 'api' && apiUrl) {
-      const check = await validateExternalHardwareUrl(apiUrl, {
-        allowPrivateLan: ALLOW_PRIVATE_LAN,
-      });
-      if (!check.ok) {
-        res.status(400).json({ error: check.error });
-        return;
-      }
-    }
-
-    const prev = db.oltConfig;
-    const ingestSecret =
-      prev?.ingestSecret || process.env.VSOL_OLT_INGEST_SECRET || generateIngestToken('olt');
-    const resolvedPassword =
-      newPassword && newPassword.trim() !== '' ? newPassword : prev?.password || '';
-
-    db.oltConfig = {
-      apiUrl,
-      oltModel: oltModel || 'VSOL EPON V1600D',
-      username,
-      password: resolvedPassword,
-      opticalEndpointPath: opticalEndpointPath || '/api/olt/onus',
-      mode: mode === 'push' ? 'push' : 'api',
-      autoSyncEnabled,
-      ingestSecret,
-      lastSyncAt: prev?.lastSyncAt,
-      lastError: undefined,
-      isDemoPreview: prev?.isDemoPreview,
-    };
-
-    const list = ensureOltsInitialized();
-    const host = sanitizeOltHostInput(apiUrl);
-    let httpPort = 80;
-    try {
-      if (apiUrl && /^https?:\/\//i.test(apiUrl)) {
-        const u = new URL(apiUrl);
-        httpPort = u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80;
-      }
-    } catch {
-      // ignore
-    }
-    const nowIso = new Date().toISOString();
-    if (list.length === 0) {
-      list.push({
-        id: 'olt-primary',
-        clientOwner: 'SpeedNet Rupsha',
-        name: oltModel || 'Primary OLT',
-        ipHost: host,
-        vendor: normalizeOltVendor(oltModel),
-        snmpCommunity: 'public',
-        snmpPort: 161,
-        snmpProfile: 'v2c',
-        webTelnetUser: username,
-        webPassword: resolvedPassword,
-        httpPort: Number.isFinite(httpPort) && httpPort > 0 ? httpPort : 80,
-        enabled: autoSyncEnabled,
-        mode,
-        opticalEndpointPath: opticalEndpointPath || '/api/olt/onus',
-        ingestSecret,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      });
-    }
-    saveDatabase(db);
-
-    res.json({
-      ok: true,
-      message: 'OLT API কনফিগারেশন সেভ হয়েছে।',
-      snapshot: buildCurrentOltSnapshot(),
-    });
-  });
-
-  app.delete('/api/olt/config', requireAuth, requirePermission('olt'), async (_req, res) => {
-    delete db.oltConfig;
-    db.olts = [];
-    db.oltOnus = [];
-    await persistDatabase(db);
-    res.json({
-      ok: true,
-      snapshot: buildCurrentOltSnapshot(),
-    });
-  });
-
-  app.post('/api/olt/rotate-secret', requireAuth, requirePermission('olt'), (_req, res) => {
-    const secret = generateIngestToken('olt');
-    const list = ensureOltsInitialized();
-    if (list.length > 0) {
-      list[0].ingestSecret = secret;
-      list[0].updatedAt = new Date().toISOString();
-      syncLegacyOltConfigFromList();
-    } else {
-      db.oltConfig = {
-        apiUrl: db.oltConfig?.apiUrl || '',
-        oltModel: db.oltConfig?.oltModel || 'VSOL EPON V1600D',
-        username: db.oltConfig?.username || '',
-        password: db.oltConfig?.password || '',
-        opticalEndpointPath: db.oltConfig?.opticalEndpointPath || '/api/olt/onus',
-        mode: db.oltConfig?.mode || 'push',
-        autoSyncEnabled: Boolean(db.oltConfig?.autoSyncEnabled),
-        ingestSecret: secret,
-        lastSyncAt: db.oltConfig?.lastSyncAt,
-        lastError: db.oltConfig?.lastError,
-        isDemoPreview: db.oltConfig?.isDemoPreview,
-      };
-    }
-    saveDatabase(db);
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({
-      ok: true,
-      ingestSecret: secret,
-      snapshot: buildCurrentOltSnapshot(),
-    });
-  });
-
-  app.post('/api/olt/sync', requireAuth, requirePermission('olt'), async (_req, res) => {
-    const list = ensureOltsInitialized();
-    const pollable = list.filter((d) => d.enabled && d.mode !== 'push' && d.ipHost);
-
-    if (pollable.length === 0) {
-      res.status(400).json({
-        error:
-          list.length === 0
-            ? 'প্রথমে অন্তত একটি OLT ডিভাইস যুক্ত করুন অথবা Push Collector / Sample Preview ব্যবহার করুন।'
-            : 'কোনো Enabled OLT (SNMP/API মোডে) পাওয়া যায়নি। OLT Enable অন করুন অথবা Push Collector ব্যবহার করুন।',
-      });
-      return;
-    }
-
-    let totalSyncedOnus = 0;
-    const syncedNames: string[] = [];
-    const errors: string[] = [];
-    const nowIso = new Date().toISOString();
-
-    for (const device of pollable) {
-      const result = await pollStoredOltDevice(device, {
-        allowPrivateLan: ALLOW_PRIVATE_LAN,
-      });
-      if (result.ok) {
-        const prevOnus = db.oltOnus || [];
-        const mergedOnus = mergeIncomingVsolOnus(prevOnus, result.onus, device.id);
-        db.oltOnus = mergedOnus;
-        device.lastSyncAt = nowIso;
-        device.lastError = undefined;
-        device.isDemoPreview = false;
-        if (result.sysName) device.sysName = result.sysName;
-        if (result.sysDescr) device.sysDescr = result.sysDescr;
-        if (result.ponPorts && result.ponPorts.length > 0) {
-          device.ponPorts = result.ponPorts;
-        }
-        device.updatedAt = nowIso;
-        totalSyncedOnus += result.onus.length;
-        syncedNames.push(device.name);
-      } else {
-        device.lastError = result.error;
-        errors.push(result.error);
-      }
-    }
-
-    const prevOnus = db.oltOnus || [];
-    const corr = applyLiveOltMikrotikCorrelation();
-    recordServerNetworkTransitions({ prevOnus, nextOnus: db.oltOnus || [] });
-    syncLegacyOltConfigFromList();
-
-    if (corr.customersChanged) {
-      await persistDatabase(db);
-    } else {
-      saveDatabase(db);
-    }
-
-    if (syncedNames.length === 0 && errors.length > 0) {
-      res.status(502).json({
-        error: errors.join(' | '),
-        snapshot: buildCurrentOltSnapshot(),
-      });
-      return;
-    }
-
-    res.json({
-      ok: errors.length === 0,
-      count: totalSyncedOnus,
-      matchedPppoeCount: corr.matchedPppoeCount,
-      errors,
-      message: `${syncedNames.join(', ')} থেকে মোট ${totalSyncedOnus}টি ONU সিঙ্ক হয়েছে (${corr.matchedPppoeCount}টি MikroTik PPPoE ID-তে ম্যাচ)।${
-        errors.length > 0 ? ` ত্রুটি: ${errors.join(' | ')}` : ''
-      }`,
-      snapshot: buildCurrentOltSnapshot(),
-    });
-  });
-
-  app.post('/api/olt/demo-preview', requireAuth, requirePermission('olt'), (_req, res) => {
-    const list = ensureOltsInitialized();
-    const nowIso = new Date().toISOString();
-    if (list.length === 0) {
-      list.push({
-        id: 'olt-demo',
-        clientOwner: 'SpeedNet Rupsha',
-        name: 'Rupsha Demo OLT',
-        ipHost: '192.168.10.2',
-        vendor: 'VSOL',
-        snmpCommunity: 'public',
-        snmpPort: 161,
-        snmpProfile: 'VSOL EPON',
-        webTelnetUser: 'admin',
-        webPassword: '',
-        httpPort: 80,
-        enabled: true,
-        mode: 'snmp',
-        opticalEndpointPath: '/api/olt/onus',
-        ingestSecret: process.env.VSOL_OLT_INGEST_SECRET || generateIngestToken('olt'),
-        lastSyncAt: nowIso,
-        isDemoPreview: true,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      });
-    } else {
-      list[0].lastSyncAt = nowIso;
-      list[0].lastError = undefined;
-      list[0].isDemoPreview = true;
-    }
-
-    const targetOlt = list[0];
-    const onus = buildDemoVsolOnus(db.customers).map((o) => ({
-      ...o,
-      oltId: targetOlt.id,
-      oltName: targetOlt.name,
-      vendor: targetOlt.vendor,
-      ...(targetOlt.clientOwner ? { clientOwner: targetOlt.clientOwner } : {}),
-    }));
-    db.oltOnus = onus;
-    applyLiveOltMikrotikCorrelation();
-    syncLegacyOltConfigFromList();
-    saveDatabase(db);
-    res.json({
-      ok: true,
-      message: `${onus.length}টি ONU-এর অপটিক্যাল স্যাম্পল প্রিভিউ (dBm, Laser, Distance) লোড হয়েছে।`,
-      snapshot: buildCurrentOltSnapshot(),
-    });
-  });
-
-  app.delete('/api/olt/onus', requireAuth, requirePermission('olt'), (_req, res) => {
-    db.oltOnus = [];
-    for (const d of ensureOltsInitialized()) {
-      d.isDemoPreview = false;
-      d.lastError = undefined;
-    }
-    if (db.oltConfig) {
-      db.oltConfig.isDemoPreview = false;
-      db.oltConfig.lastError = undefined;
-    }
-    saveDatabase(db);
-    res.json({
-      ok: true,
-      snapshot: buildCurrentOltSnapshot(),
-    });
-  });
-
-  // Accepts either authenticated portal user (olt perm) OR LAN OLT collector with X-Ingest-Secret
-  app.post('/api/olt/ingest', async (req: AuthedRequest, res, next) => {
-    try {
-      const providedSecret = String(
-        req.get('x-ingest-secret') ?? req.body?.secret ?? ''
-      ).trim();
-      const list = ensureOltsInitialized();
-      const requestedOltId = String(req.body?.oltId ?? req.query?.oltId ?? '').trim();
-
-      let matchedDevice: StoredOltDevice | undefined;
-      if (providedSecret) {
-        matchedDevice = list.find(
-          (d) => d.ingestSecret && verifyConstantTimeSecret(providedSecret, d.ingestSecret)
-        );
-      }
-      const fallbackExpected =
-        db.oltConfig?.ingestSecret || process.env.VSOL_OLT_INGEST_SECRET || '';
-      const secretOk = Boolean(
-        matchedDevice ||
-          (providedSecret &&
-            fallbackExpected &&
-            verifyConstantTimeSecret(providedSecret, fallbackExpected))
-      );
-
-      if (!secretOk) {
-        const authResult = getAuthenticatedEmployee(req);
-        if (!authResult || !authResult.employee.permissions.olt) {
-          res.status(401).json({ error: 'Unauthorized OLT ingest token or session.' });
-          return;
-        }
-        if (authResult.viaCookie && !verifyCsrfForCookieMutation(req)) {
-          res.status(403).json({ error: 'Cross-site request rejected.' });
-          return;
-        }
-      }
-
-      if (!matchedDevice && requestedOltId) {
-        matchedDevice = list.find((d) => d.id === requestedOltId);
-      }
-      if (!matchedDevice && list.length > 0) {
-        matchedDevice = list[0];
-      }
-
-      const rawPayload = req.body?.onus ?? req.body?.data ?? req.body;
-      const parsedOnus = parseVsolOltOnuPayload(rawPayload);
-      const stampedOnus = matchedDevice
-        ? parsedOnus.map((o) => ({
-            ...o,
-            oltId: matchedDevice!.id,
-            oltName: matchedDevice!.name,
-            vendor: matchedDevice!.vendor,
-            ...(matchedDevice!.clientOwner ? { clientOwner: matchedDevice!.clientOwner } : {}),
-          }))
-        : parsedOnus;
-      const nowIso = new Date().toISOString();
-
-      const prevOnus = db.oltOnus || [];
-      const mergedOnus = mergeIncomingVsolOnus(prevOnus, stampedOnus, matchedDevice?.id);
-      db.oltOnus = mergedOnus;
-      const corr = applyLiveOltMikrotikCorrelation();
-      recordServerNetworkTransitions({ prevOnus, nextOnus: db.oltOnus });
-
-      if (matchedDevice) {
-        matchedDevice.lastSyncAt = nowIso;
-        matchedDevice.lastError = undefined;
-        matchedDevice.isDemoPreview = false;
-        matchedDevice.updatedAt = nowIso;
-      }
-      syncLegacyOltConfigFromList();
-
-      if (corr.customersChanged) {
-        await persistDatabase(db);
-      } else {
-        saveDatabase(db);
-      }
-
-      res.json({
-        ok: true,
-        count: stampedOnus.length,
-        matchedPppoeCount: corr.matchedPppoeCount,
-        message: `${stampedOnus.length}টি OLT ONU অপটিক্যাল ডাটা আপডেট হয়েছে (${corr.matchedPppoeCount}টি PPPoE ID-তে ম্যাচ)।`,
-        snapshot: buildCurrentOltSnapshot(),
-      });
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  // Unified Network / OLT Dashboard Sync & Demo endpoints
+  // Unified MikroTik / Network Sync & Demo Preview endpoints
   app.post('/api/network/sync-now', requireAuth, async (req: AuthedRequest, res) => {
     const emp = req.employee!;
-    if (
-      !emp.permissions.oltDashboard &&
-      !emp.permissions.networkDiagram &&
-      !emp.permissions.olt &&
-      !emp.permissions.mikrotik
-    ) {
-      res.status(403).json({ error: 'Permission denied for network dashboard sync.' });
+    if (!emp.permissions.networkDiagram && !emp.permissions.mikrotik) {
+      res.status(403).json({ error: 'Permission denied for network sync.' });
       return;
     }
 
@@ -5713,72 +4799,28 @@ export function createApiApp(): express.Express {
     res.json({
       ok: syncRes.errors.length === 0,
       mikrotikSynced: syncRes.mikrotikSynced,
-      oltSynced: syncRes.oltSynced,
       errors: syncRes.errors,
-      message:
-        syncRes.mikrotikSynced || syncRes.oltSynced
-          ? 'MikroTik ও OLT লাইভ স্ট্যাটাস সফলভাবে সিঙ্ক হয়েছে।'
-          : syncRes.errors.length > 0
-            ? syncRes.errors.join(' | ')
-            : 'কোনো Enabled OLT/MikroTik কানেকশন পাওয়া যায়নি।',
+      message: syncRes.mikrotikSynced
+        ? 'MikroTik লাইভ স্ট্যাটাস সফলভাবে সিঙ্ক হয়েছে।'
+        : syncRes.errors.length > 0
+          ? syncRes.errors.join(' | ')
+          : 'কোনো Enabled MikroTik কানেকশন পাওয়া যায়নি।',
       customers: db.customers,
       mikrotikSessions: db.mikrotikSessions || [],
-      oltOnus: db.oltOnus || [],
       networkEvents: recentNetworkEvents.slice(0, 50),
-      networkSummary: buildNetworkConnectionSummary(
-        db.mikrotikConfig,
-        db.oltConfig,
-        ensureOltsInitialized(),
-        db.oltOnus || []
-      ),
+      networkSummary: buildNetworkConnectionSummary(db.mikrotikConfig, undefined, [], []),
     });
   });
 
   app.post('/api/network/demo-preview', requireAuth, (req: AuthedRequest, res) => {
     const emp = req.employee!;
-    if (!emp.permissions.oltDashboard && !emp.permissions.olt && !emp.permissions.mikrotik) {
+    if (!emp.permissions.mikrotik && !emp.permissions.networkDiagram) {
       res.status(403).json({ error: 'Permission denied for network preview.' });
       return;
     }
 
     const nowIso = new Date().toISOString();
     const sessions = buildDemoMikrotikSessions(db.customers);
-    const list = ensureOltsInitialized();
-    if (list.length === 0) {
-      list.push({
-        id: 'olt-demo',
-        clientOwner: 'SpeedNet Rupsha',
-        name: 'Rupsha Demo OLT',
-        ipHost: '192.168.10.2',
-        vendor: 'VSOL',
-        snmpCommunity: 'public',
-        snmpPort: 161,
-        snmpProfile: 'VSOL EPON',
-        webTelnetUser: 'admin',
-        webPassword: '',
-        httpPort: 80,
-        enabled: true,
-        mode: 'snmp',
-        opticalEndpointPath: '/api/olt/onus',
-        ingestSecret: process.env.VSOL_OLT_INGEST_SECRET || generateIngestToken('olt'),
-        lastSyncAt: nowIso,
-        isDemoPreview: true,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      });
-    } else {
-      list[0].lastSyncAt = nowIso;
-      list[0].lastError = undefined;
-      list[0].isDemoPreview = true;
-    }
-    const targetOlt = list[0];
-    const onus = buildDemoVsolOnus(db.customers).map((o) => ({
-      ...o,
-      oltId: targetOlt.id,
-      oltName: targetOlt.name,
-      vendor: targetOlt.vendor,
-      ...(targetOlt.clientOwner ? { clientOwner: targetOlt.clientOwner } : {}),
-    }));
 
     db.mikrotikSessions = sessions;
     db.mikrotikConfig = {
@@ -5799,154 +4841,12 @@ export function createApiApp(): express.Express {
       isDemoPreview: true,
     };
 
-    db.oltOnus = onus;
-    applyLiveOltMikrotikCorrelation();
-    syncLegacyOltConfigFromList();
-
     saveDatabase(db);
     res.json({
       ok: true,
-      message: `${onus.length}টি ONU ও ${sessions.length}টি PPPoE সেশনের স্যাম্পল প্রিভিউ লোড হয়েছে।`,
+      message: `${sessions.length}টি MikroTik PPPoE সেশনের স্যাম্পল প্রিভিউ লোড হয়েছে।`,
       mikrotikSessions: db.mikrotikSessions,
-      oltOnus: db.oltOnus,
-      networkSummary: buildNetworkConnectionSummary(
-        db.mikrotikConfig,
-        db.oltConfig,
-        ensureOltsInitialized(),
-        db.oltOnus || []
-      ),
-    });
-  });
-
-  // Update PON / Area / TJ Box / Distance directly from OLT Dashboard Pop-up Modal
-  app.put('/api/olt/onus/:id/location', requireAuth, async (req: AuthedRequest, res) => {
-    const emp = req.employee!;
-    if (
-      !emp.permissions.oltDashboard &&
-      !emp.permissions.networkDiagram &&
-      !emp.permissions.olt &&
-      !emp.permissions.pon &&
-      !emp.permissions.customers
-    ) {
-      res.status(403).json({ error: 'Permission denied to update ONU PON/TJ location.' });
-      return;
-    }
-
-    const onu = (db.oltOnus || []).find((o) => o.id === req.params.id);
-    if (!onu) {
-      res.status(404).json({ error: 'ONU record not found.' });
-      return;
-    }
-
-    const ponId = String(req.body?.ponId ?? '').trim().slice(0, 60);
-    if (ponId && !(db.pons || []).some((p) => p.id === ponId)) {
-      res.status(400).json({ error: 'Selected PON group not found.' });
-      return;
-    }
-
-    const area =
-      req.body?.area !== undefined ? String(req.body.area ?? '').trim().slice(0, 80) : undefined;
-    const tjNumber =
-      req.body?.tjNumber !== undefined
-        ? String(req.body.tjNumber ?? '').trim().slice(0, 40)
-        : undefined;
-    const rawOltToTj = req.body?.oltToTjMeters;
-    const parsedOltToTj =
-      rawOltToTj !== undefined && rawOltToTj !== null && rawOltToTj !== ''
-        ? Number(rawOltToTj)
-        : Number.NaN;
-    const oltToTjMeters =
-      rawOltToTj !== undefined
-        ? Number.isFinite(parsedOltToTj) && parsedOltToTj >= 0
-          ? Math.round(parsedOltToTj)
-          : null
-        : undefined;
-    const rawTjDist = req.body?.tjDistanceMeters;
-    const parsedTjDist =
-      rawTjDist !== undefined && rawTjDist !== null && rawTjDist !== ''
-        ? Number(rawTjDist)
-        : Number.NaN;
-    const tjDistanceMeters =
-      rawTjDist !== undefined
-        ? Number.isFinite(parsedTjDist) && parsedTjDist >= 0
-          ? Math.round(parsedTjDist)
-          : null
-        : undefined;
-
-    const rawOltDist = req.body?.distanceMeters;
-    const parsedOltDist =
-      rawOltDist !== undefined && rawOltDist !== null && rawOltDist !== ''
-        ? Number(rawOltDist)
-        : Number.NaN;
-    const distanceMeters =
-      rawOltDist !== undefined
-        ? Number.isFinite(parsedOltDist) && parsedOltDist >= 0
-          ? Math.round(parsedOltDist)
-          : null
-        : undefined;
-
-    const ponPort =
-      req.body?.ponPort !== undefined
-        ? String(req.body.ponPort ?? '').trim().slice(0, 40)
-        : undefined;
-
-    if (ponPort) onu.ponPort = ponPort;
-    if (tjNumber !== undefined) {
-      if (tjNumber) onu.tjNumber = tjNumber;
-      else delete onu.tjNumber;
-    }
-    if (oltToTjMeters !== undefined) {
-      onu.oltToTjMeters = oltToTjMeters;
-    }
-    if (tjDistanceMeters !== undefined) {
-      onu.tjDistanceMeters = tjDistanceMeters;
-    }
-    if (distanceMeters !== undefined) {
-      onu.distanceMeters = distanceMeters;
-    } else if (oltToTjMeters !== undefined && oltToTjMeters !== null && tjDistanceMeters !== undefined && tjDistanceMeters !== null) {
-      onu.distanceMeters = oltToTjMeters + tjDistanceMeters;
-    }
-
-    const matchedCustId = String(req.body?.customerId ?? '').trim();
-    const targetCustomer = matchedCustId
-      ? db.customers.find((c) => c.id === matchedCustId)
-      : db.customers.find(
-          (c) =>
-            (onu.custId && c.custId.toLowerCase() === onu.custId.toLowerCase()) ||
-            (onu.pppoeUsername &&
-              c.pppoeUsername?.toLowerCase() === onu.pppoeUsername.toLowerCase()) ||
-            (c.onuMac &&
-              normalizeMacAddress(c.onuMac) === normalizeMacAddress(onu.macOrSn))
-        );
-
-    const nowIso = new Date().toISOString();
-    if (targetCustomer) {
-      if (req.body?.ponId !== undefined) {
-        if (ponId) targetCustomer.ponId = ponId;
-        else delete targetCustomer.ponId;
-      }
-      if (area !== undefined) targetCustomer.area = area;
-      if (tjNumber !== undefined) {
-        if (tjNumber) targetCustomer.tjNumber = tjNumber;
-        else delete targetCustomer.tjNumber;
-      }
-      if (oltToTjMeters !== undefined) {
-        if (oltToTjMeters !== null) targetCustomer.oltToTjMeters = oltToTjMeters;
-        else delete targetCustomer.oltToTjMeters;
-      }
-      if (tjDistanceMeters !== undefined) {
-        if (tjDistanceMeters !== null) targetCustomer.tjDistanceMeters = tjDistanceMeters;
-        else delete targetCustomer.tjDistanceMeters;
-      }
-      targetCustomer.updatedAt = nowIso;
-    }
-
-    await persistDatabase(db);
-    res.json({
-      ok: true,
-      message: 'PON, TJ Box ও দূরত্বের তথ্য সেভ হয়েছে।',
-      oltOnus: db.oltOnus || [],
-      customers: db.customers,
+      networkSummary: buildNetworkConnectionSummary(db.mikrotikConfig, undefined, [], []),
     });
   });
 
@@ -6030,6 +4930,38 @@ export function createApiApp(): express.Express {
       }
       const cur = getResolvedAutoPushConfig();
       const body = req.body || {};
+
+      let smsGatewayUrl =
+        typeof body.smsGatewayUrl === 'string'
+          ? body.smsGatewayUrl.trim().slice(0, 400)
+          : cur.smsGatewayUrl || '';
+      if (smsGatewayUrl) {
+        const probeTemplateUrl = smsGatewayUrl
+          .replace(/\{to\}|\{mobile\}/g, '01700000000')
+          .replace(/\{message\}|\{text\}/g, 'test');
+        const smsUrlCheck = await validateExternalHardwareUrl(probeTemplateUrl, {
+          allowPrivateLan: ALLOW_PRIVATE_LAN,
+        });
+        if (!smsUrlCheck.ok) {
+          res.status(400).json({
+            error: smsUrlCheck.error,
+          });
+          return;
+        }
+      }
+
+      const linkDownScope: LinkDownAlertScope =
+        body.linkDownScope === 'specific' ||
+        body.linkDownScope === 'off' ||
+        body.linkDownScope === 'all'
+          ? body.linkDownScope
+          : cur.linkDownScope || 'all';
+
+      const smsAdminMobile =
+        typeof body.smsAdminMobile === 'string'
+          ? body.smsAdminMobile.trim().slice(0, 32)
+          : cur.smsAdminMobile || '';
+
       const nextCfg: AutoPushConfig = {
         enabled: typeof body.enabled === 'boolean' ? body.enabled : cur.enabled,
         notifyConnectionDown:
@@ -6050,10 +4982,54 @@ export function createApiApp(): express.Express {
           body.highLossThresholdDbm >= -35
             ? body.highLossThresholdDbm
             : cur.highLossThresholdDbm,
+        linkDownScope,
+        smsGatewayUrl,
+        smsAdminMobile,
+        smsRelayDiscord:
+          typeof body.smsRelayDiscord === 'boolean'
+            ? body.smsRelayDiscord
+            : Boolean(cur.smsRelayDiscord),
       };
       db.autoPushConfig = nextCfg;
       await persistDatabase(db);
       res.json({ ok: true, autoPushConfig: nextCfg });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/notifications/test-link-down', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const emp = req.employee!;
+      if (emp.role !== 'Admin') {
+        res.status(403).json({ error: 'Only Admin can trigger a test link-down alert.' });
+        return;
+      }
+      const customerId = String(req.body?.customerId ?? '').trim();
+      const targetCustomer = customerId
+        ? db.customers.find((c) => c.id === customerId)
+        : db.customers.find((c) => c.linkDownSmsEnabled) || db.customers[0];
+
+      const nowIso = new Date().toISOString();
+      const name = targetCustomer?.name || 'Test Subscriber';
+      const pppoe = targetCustomer?.pppoeUsername || targetCustomer?.custId || 'test-pppoe';
+      const testEv: NetworkNotificationEvent = {
+        id: `test-down-${Date.now()}`,
+        type: 'connection_down',
+        severity: 'critical',
+        title: `Test Link-Down Alert — ${name}`,
+        body: `${pppoe} · MikroTik Link Down (Test Message)`,
+        customerName: name,
+        pppoeUsername: pppoe,
+        statusLabel: 'Test Link Down',
+        timestamp: nowIso,
+      };
+      recentNetworkEvents = [testEv, ...recentNetworkEvents].slice(0, 100);
+      await dispatchAutoNetworkPushEvents([testEv]);
+      res.json({
+        ok: true,
+        message: `${name} (${pppoe})-এর জন্য টেস্ট Link-Down মেসেজ পাঠানো হয়েছে।`,
+      });
     } catch (err) {
       next(err);
     }

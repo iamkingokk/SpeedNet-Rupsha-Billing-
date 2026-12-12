@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Customer, MikrotikSession, VsolOnuRecord } from '../types/portal';
 import {
+  buildActiveNetworkAlertsList,
   classifyDbForNotification,
   detectNetworkTransitionEvents,
+  shouldEmitLinkDown,
 } from './networkNotifications';
 
 const sampleCustomers: Customer[] = [
@@ -20,6 +22,7 @@ const sampleCustomers: Customer[] = [
     tjNumber: 'TJ-01',
     pppoeUsername: 'bakkar15000@sp',
     onuMac: 'E0:67:B3:11:22:33',
+    linkDownSmsEnabled: true,
     updatedAt: '2026-12-09T00:00:00Z',
   },
   {
@@ -35,6 +38,7 @@ const sampleCustomers: Customer[] = [
     tjNumber: 'TJ-02',
     pppoeUsername: 'karim15012@sp',
     onuMac: 'B4:A5:AC:44:55:66',
+    linkDownSmsEnabled: false,
     updatedAt: '2026-12-09T00:00:00Z',
   },
 ];
@@ -109,6 +113,7 @@ test('detectNetworkTransitionEvents emits Connection Down, Back Online, and High
     prefs: {
       enabled: true,
       notifyConnectionDown: true,
+      linkDownScope: 'all',
       notifyConnectionOnline: true,
       notifyHighDb: true,
       highLossThresholdDbm: -28,
@@ -133,4 +138,64 @@ test('detectNetworkTransitionEvents emits Connection Down, Back Online, and High
 
   const salamDown = events.find((e) => e.type === 'connection_down' && e.pppoeUsername === 'salam15013@sp');
   assert.ok(salamDown);
+});
+
+test('detectNetworkTransitionEvents respects linkDownScope (all vs specific vs off) and buildActiveNetworkAlertsList includes offline MikroTik sessions', () => {
+  assert.equal(shouldEmitLinkDown('all', { linkDownSmsEnabled: false }), true);
+  assert.equal(shouldEmitLinkDown('specific', { linkDownSmsEnabled: false }), false);
+  assert.equal(shouldEmitLinkDown('specific', { linkDownSmsEnabled: true }), true);
+  assert.equal(shouldEmitLinkDown('off', { linkDownSmsEnabled: true }), false);
+
+  const prevSessions: MikrotikSession[] = [
+    { id: 's1', username: 'bakkar15000@sp', online: true },
+    { id: 's2', username: 'karim15012@sp', online: true },
+  ];
+  const nextSessions: MikrotikSession[] = [
+    { id: 's1', username: 'bakkar15000@sp', online: false },
+    { id: 's2', username: 'karim15012@sp', online: false },
+  ];
+
+  const specificEvents = detectNetworkTransitionEvents({
+    prevOnus: [],
+    nextOnus: [],
+    prevSessions,
+    nextSessions,
+    customers: sampleCustomers,
+    prefs: {
+      enabled: true,
+      notifyConnectionDown: true,
+      linkDownScope: 'specific',
+      notifyConnectionOnline: false,
+      notifyHighDb: false,
+    },
+    nowIso: '2026-12-10T01:00:00.000Z',
+  });
+  assert.equal(specificEvents.length, 1);
+  assert.equal(specificEvents[0]?.customerName, 'Abu Bakkar');
+
+  const offEvents = detectNetworkTransitionEvents({
+    prevOnus: [],
+    nextOnus: [],
+    prevSessions,
+    nextSessions,
+    customers: sampleCustomers,
+    prefs: {
+      enabled: true,
+      notifyConnectionDown: true,
+      linkDownScope: 'off',
+    },
+    nowIso: '2026-12-10T01:00:00.000Z',
+  });
+  assert.equal(offEvents.length, 0);
+
+  const activeAlerts = buildActiveNetworkAlertsList({
+    mikrotikSessions: [
+      { id: 's1', username: 'bakkar15000@sp', online: false, downtime: '12m 5s', ipAddress: '10.10.2.15' },
+      { id: 's2', username: 'karim15012@sp', online: true, uptime: '1h2m' },
+    ],
+    customers: sampleCustomers,
+  });
+  assert.equal(activeAlerts.length, 1);
+  assert.equal(activeAlerts[0]?.customerName, 'Abu Bakkar');
+  assert.equal(activeAlerts[0]?.statusLabel, 'Down 12m 5s');
 });

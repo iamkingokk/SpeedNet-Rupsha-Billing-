@@ -15,8 +15,6 @@ import { MobileBottomNav } from './components/MobileBottomNav';
 import { NetworkDiagramView } from './components/NetworkDiagramView';
 import { NotificationCenter } from './components/NotificationCenter';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { OltDashboardView } from './components/OltDashboardView';
-import { OltView } from './components/OltView';
 import { PaidCustomersView } from './components/PaidCustomersView';
 import { PonView } from './components/PonView';
 import { NAV_ITEMS, Sidebar } from './components/Sidebar';
@@ -30,13 +28,13 @@ import type {
   MikrotikSession,
   NavSection,
   NetworkConnectionSummary,
+  NetworkDiagramConfig,
   PaymentReceipt,
   PonArea,
   PonGroup,
   PonTjBox,
   PushDevicePublic,
   UploadPreviewRow,
-  VsolOnuRecord,
 } from './types/portal';
 import { getDaysUntilExpiry, getLocalISODate } from './utils/billing';
 import {
@@ -74,8 +72,8 @@ export default function App() {
   const [pons, setPons] = useState<PonGroup[]>([]);
   const [areas, setAreas] = useState<PonArea[]>([]);
   const [tjBoxes, setTjBoxes] = useState<PonTjBox[]>([]);
+  const [networkDiagram, setNetworkDiagram] = useState<NetworkDiagramConfig>({ positions: {} });
   const [mikrotikSessions, setMikrotikSessions] = useState<MikrotikSession[]>([]);
-  const [oltOnus, setOltOnus] = useState<VsolOnuRecord[]>([]);
   const [networkSummary, setNetworkSummary] = useState<NetworkConnectionSummary | undefined>(
     undefined
   );
@@ -129,6 +127,10 @@ export default function App() {
     notifyHighDb: true,
     includeWeakDb: false,
     highLossThresholdDbm: -28,
+    linkDownScope: 'all',
+    smsGatewayUrl: '',
+    smsAdminMobile: '',
+    smsRelayDiscord: false,
   });
 
   const seenBroadcastIdsRef = useRef<Set<string>>(
@@ -176,12 +178,10 @@ export default function App() {
 
   const prevTelemetryRef = useRef<{
     initialized: boolean;
-    onus: VsolOnuRecord[];
     sessions: MikrotikSession[];
     seenEventIds: Set<string>;
   }>({
     initialized: false,
-    onus: [],
     sessions: [],
     seenEventIds: new Set(notifEvents.map((e) => e.id)),
   });
@@ -203,20 +203,22 @@ export default function App() {
     }
   }, []);
 
+  const linkDownScopeRef = useRef(autoPushConfig.linkDownScope || 'all');
+  linkDownScopeRef.current = autoPushConfig.linkDownScope || 'all';
+
   const processNetworkTelemetryUpdate = useCallback(
     (params: {
-      nextOnus: VsolOnuRecord[];
       nextSessions: MikrotikSession[];
       nextCustomers: Customer[];
       serverEvents?: NetworkNotificationEvent[];
     }) => {
-      const { nextOnus, nextSessions, nextCustomers, serverEvents = [] } = params;
+      const { nextSessions, nextCustomers, serverEvents = [] } = params;
       const state = prevTelemetryRef.current;
       const prefs = notifPrefsRef.current;
+      const activeScope = linkDownScopeRef.current;
 
       if (!state.initialized) {
         state.initialized = true;
-        state.onus = nextOnus;
         state.sessions = nextSessions;
         for (const se of serverEvents) state.seenEventIds.add(se.id);
         if (serverEvents.length > 0) {
@@ -234,19 +236,24 @@ export default function App() {
       }
 
       const localDetected = detectNetworkTransitionEvents({
-        prevOnus: state.onus,
-        nextOnus,
+        prevOnus: [],
+        nextOnus: [],
         prevSessions: state.sessions,
         nextSessions,
         customers: nextCustomers,
-        prefs,
+        prefs: {
+          ...prefs,
+          linkDownScope: activeScope,
+        },
       });
 
-      state.onus = nextOnus;
       state.sessions = nextSessions;
 
       const filteredServerEvents = serverEvents.filter((ev) => {
-        if (ev.type === 'connection_down' && !prefs.notifyConnectionDown) return false;
+        if (ev.type === 'connection_down') {
+          if (!prefs.notifyConnectionDown || activeScope === 'off') return false;
+          return true;
+        }
         if (ev.type === 'connection_online' && !prefs.notifyConnectionOnline) return false;
         if (ev.type === 'db_high' && !prefs.notifyHighDb) return false;
         return true;
@@ -320,8 +327,13 @@ export default function App() {
         setPons(data.pons || []);
         setAreas(data.areas || []);
         setTjBoxes(data.tjBoxes || []);
+        if (data.networkDiagram) {
+          setNetworkDiagram(data.networkDiagram);
+        }
+        if (data.autoPushConfig) {
+          setAutoPushConfig(data.autoPushConfig);
+        }
         setMikrotikSessions(data.mikrotikSessions || []);
-        setOltOnus(data.oltOnus || []);
         setNetworkSummary(data.networkSummary);
         setReferenceDate(data.referenceDate || getLocalISODate());
         if (Array.isArray(data.broadcasts)) {
@@ -333,7 +345,6 @@ export default function App() {
           }
         }
         processNetworkTelemetryUpdate({
-          nextOnus: data.oltOnus || [],
           nextSessions: data.mikrotikSessions || [],
           nextCustomers: data.customers,
           serverEvents: data.networkEvents || [],
@@ -344,7 +355,7 @@ export default function App() {
         setRefreshing(false);
       }
     },
-    [processNetworkTelemetryUpdate, showToast]
+    [persistSeenBroadcastIds, processNetworkTelemetryUpdate, showToast]
   );
 
   const selectSection = useCallback((sec: NavSection) => {
@@ -408,7 +419,6 @@ export default function App() {
       setAreas([]);
       setTjBoxes([]);
       setMikrotikSessions([]);
-      setOltOnus([]);
       setNetworkSummary(undefined);
       clearSensitiveLocalCaches();
       void loadAuthStatus();
@@ -430,7 +440,6 @@ export default function App() {
     setPons([]);
     setAreas([]);
     setMikrotikSessions([]);
-    setOltOnus([]);
     setNetworkSummary(undefined);
     clearSensitiveLocalCaches();
     try {
@@ -456,11 +465,11 @@ export default function App() {
       const res = await api.createCustomer(payload);
       setCustomers((prev) => [res.customer, ...prev]);
       showToast(`Customer ${res.customer.name} added.`);
-      if (mikrotikSessions.length > 0 || oltOnus.length > 0) {
+      if (mikrotikSessions.length > 0) {
         void loadPortalData(false);
       }
     },
-    [loadPortalData, mikrotikSessions.length, oltOnus.length, showToast]
+    [loadPortalData, mikrotikSessions.length, showToast]
   );
 
   const handleUpdateCustomer = useCallback(
@@ -468,11 +477,24 @@ export default function App() {
       const res = await api.updateCustomer(id, payload);
       setCustomers((prev) => prev.map((c) => (c.id === res.customer.id ? res.customer : c)));
       showToast(`Customer ${res.customer.name} updated.`);
-      if (mikrotikSessions.length > 0 || oltOnus.length > 0) {
+      if (mikrotikSessions.length > 0) {
         void loadPortalData(false);
       }
     },
-    [loadPortalData, mikrotikSessions.length, oltOnus.length, showToast]
+    [loadPortalData, mikrotikSessions.length, showToast]
+  );
+
+  const handleToggleCustomerLinkDownAlert = useCallback(
+    async (id: string, enabled: boolean) => {
+      const res = await api.updateCustomerLinkDownAlert(id, enabled);
+      setCustomers((prev) => prev.map((c) => (c.id === res.customer.id ? res.customer : c)));
+      showToast(
+        enabled
+          ? `${res.customer.name}-এর লিংক ডাউন মেসেজ অ্যালার্ট চালু হয়েছে।`
+          : `${res.customer.name}-এর লিংক ডাউন মেসেজ অ্যালার্ট বন্ধ হয়েছে।`
+      );
+    },
+    [showToast]
   );
 
   const handleDeleteCustomer = useCallback(
@@ -541,7 +563,12 @@ export default function App() {
 
   // PON & Area handlers
   const handleCreatePon = useCallback(
-    async (payload: { name: string; description?: string }) => {
+    async (payload: {
+      name: string;
+      description?: string;
+      measuredPowerDbm?: number;
+      coreColor?: string;
+    }) => {
       const res = await api.createPon(payload);
       setPons((prev) => [...prev, res.pon]);
       showToast(`PON "${res.pon.name}" created.`);
@@ -550,7 +577,15 @@ export default function App() {
   );
 
   const handleUpdatePon = useCallback(
-    async (id: string, payload: { name: string; description?: string }) => {
+    async (
+      id: string,
+      payload: {
+        name: string;
+        description?: string;
+        measuredPowerDbm?: number | null;
+        coreColor?: string | null;
+      }
+    ) => {
       const res = await api.updatePon(id, payload);
       setPons((prev) => prev.map((p) => (p.id === res.pon.id ? res.pon : p)));
       showToast(`PON "${res.pon.name}" updated.`);
@@ -610,6 +645,7 @@ export default function App() {
       splitterRatio?: string;
       oltToTjMeters?: number;
       measuredPowerDbm?: number;
+      coreColor?: string;
     }) => {
       const res = await api.createTjBox(payload);
       setTjBoxes((prev) => [...prev, res.tjBox]);
@@ -629,6 +665,7 @@ export default function App() {
         splitterRatio?: string | null;
         oltToTjMeters?: number | null;
         measuredPowerDbm?: number | null;
+        coreColor?: string | null;
       }
     ) => {
       const res = await api.updateTjBox(id, payload);
@@ -663,10 +700,21 @@ export default function App() {
       tjNumber?: string;
       oltToTjMeters?: number;
       tjDistanceMeters?: number;
+      manualPowerDbm?: number | null;
+      fiberCoreColor?: string | null;
     }) => {
       const res = await api.assignCustomersToPon(payload);
       setCustomers(res.customers);
       showToast(`Updated PON/Area/TJ tag for ${res.updatedCount} customer(s).`);
+    },
+    [showToast]
+  );
+
+  const handleSaveDiagramConfig = useCallback(
+    async (patch: Partial<NetworkDiagramConfig>, successMsg?: string) => {
+      const res = await api.saveDiagramConfig(patch);
+      setNetworkDiagram(res.networkDiagram);
+      if (successMsg) showToast(successMsg);
     },
     [showToast]
   );
@@ -839,21 +887,17 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [employee, ingestIncomingBroadcasts]);
 
-  // Auto-fetch live status periodically when MikroTik/OLT API is connected or Live Notifications are ON
+  // Auto-fetch live status periodically when MikroTik API is connected or Live Notifications are ON
   useEffect(() => {
     if (!employee) return;
     const hasPullApi =
-      (networkSummary?.mikrotikConfigured &&
-        (networkSummary.mikrotikMode === 'rest' ||
-          networkSummary.mikrotikMode === 'native' ||
-          networkSummary.mikrotikMode === 'hybrid')) ||
-      (networkSummary?.oltConfigured &&
-        (networkSummary.oltMode === 'snmp' || networkSummary.oltMode === 'api'));
+      networkSummary?.mikrotikConfigured &&
+      (networkSummary.mikrotikMode === 'rest' ||
+        networkSummary.mikrotikMode === 'native' ||
+        networkSummary.mikrotikMode === 'hybrid');
     const shouldPoll =
       Boolean(notifPrefs.enabled) ||
       Boolean(networkSummary?.mikrotikConfigured) ||
-      Boolean(networkSummary?.oltConfigured) ||
-      activeSection === 'oltDashboard' ||
       activeSection === 'networkDiagram' ||
       activeSection === 'mikrotik';
     if (!shouldPoll) return;
@@ -864,10 +908,7 @@ export default function App() {
         ? Math.max(3_000, networkSummary.mikrotikPollingSec * 1000)
         : null;
     const intervalMs =
-      mkPollMs &&
-      (activeSection === 'mikrotik' ||
-        activeSection === 'oltDashboard' ||
-        activeSection === 'networkDiagram')
+      mkPollMs && (activeSection === 'mikrotik' || activeSection === 'networkDiagram')
         ? Math.min(baseIntervalMs, mkPollMs)
         : baseIntervalMs;
     const timer = window.setInterval(async () => {
@@ -875,10 +916,8 @@ export default function App() {
         const data = await api.getPortalData(Boolean(hasPullApi));
         setCustomers(data.customers);
         setMikrotikSessions(data.mikrotikSessions || []);
-        setOltOnus(data.oltOnus || []);
         setNetworkSummary(data.networkSummary);
         processNetworkTelemetryUpdate({
-          nextOnus: data.oltOnus || [],
           nextSessions: data.mikrotikSessions || [],
           nextCustomers: data.customers,
           serverEvents: data.networkEvents || [],
@@ -895,8 +934,6 @@ export default function App() {
     networkSummary?.mikrotikConfigured,
     networkSummary?.mikrotikMode,
     networkSummary?.mikrotikPollingSec,
-    networkSummary?.oltConfigured,
-    networkSummary?.oltMode,
     notifPrefs.enabled,
     processNetworkTelemetryUpdate,
   ]);
@@ -906,10 +943,8 @@ export default function App() {
       const res = await api.syncNetworkDashboardNow();
       setCustomers(res.customers);
       setMikrotikSessions(res.mikrotikSessions);
-      setOltOnus(res.oltOnus);
       setNetworkSummary(res.networkSummary);
       processNetworkTelemetryUpdate({
-        nextOnus: res.oltOnus,
         nextSessions: res.mikrotikSessions,
         nextCustomers: res.customers,
         serverEvents: res.networkEvents || [],
@@ -919,45 +954,6 @@ export default function App() {
       showToast(err instanceof Error ? err.message : 'Failed to sync network status.');
     }
   }, [processNetworkTelemetryUpdate, showToast]);
-
-  const handleLoadNetworkDemo = useCallback(async () => {
-    try {
-      const res = await api.loadNetworkDemoPreview();
-      setMikrotikSessions(res.mikrotikSessions);
-      setOltOnus(res.oltOnus);
-      setNetworkSummary(res.networkSummary);
-      showToast(res.message);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to load sample preview.');
-    }
-  }, [showToast]);
-
-  const handleUpdateOnuLocation = useCallback(
-    async (
-      onuId: string,
-      payload: {
-        customerId?: string;
-        ponId?: string;
-        ponPort?: string;
-        area?: string;
-        tjNumber?: string;
-        oltToTjMeters?: number | null;
-        tjDistanceMeters?: number | null;
-        distanceMeters?: number | null;
-      }
-    ) => {
-      try {
-        const res = await api.updateOltOnuLocation(onuId, payload);
-        setOltOnus(res.oltOnus);
-        setCustomers(res.customers);
-        showToast(res.message);
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Failed to update ONU fiber path.');
-        throw err;
-      }
-    },
-    [showToast]
-  );
 
   if (authLoading) {
     return (
@@ -1031,8 +1027,10 @@ export default function App() {
                   return next;
                 });
               }}
-              oltOnus={oltOnus}
+              oltOnus={[]}
+              mikrotikSessions={mikrotikSessions}
               customers={customers}
+              onToggleCustomerLinkDownAlert={handleToggleCustomerLinkDownAlert}
               broadcasts={broadcasts}
               pushDevices={pushDevices}
               registeredDevicesCount={registeredDevicesCount}
@@ -1063,9 +1061,12 @@ export default function App() {
                 const res = await api.deleteBroadcastNotification(id);
                 setBroadcasts(res.broadcasts);
               }}
-              onOpenOltDashboard={
-                employee.permissions.oltDashboard
-                  ? () => selectSection('oltDashboard')
+              onOpenMikrotik={
+                employee.permissions.mikrotik ? () => selectSection('mikrotik') : undefined
+              }
+              onOpenDiagram={
+                employee.permissions.networkDiagram
+                  ? () => selectSection('networkDiagram')
                   : undefined
               }
               externalOpen={notifDrawerOpen}
@@ -1097,7 +1098,6 @@ export default function App() {
                   pons={pons}
                   areas={areas}
                   mikrotikSessions={mikrotikSessions}
-                  oltOnus={oltOnus}
                   networkSummary={networkSummary}
                   referenceDate={referenceDate}
                   onOpenWhatsApp={setWhatsAppPayload}
@@ -1107,9 +1107,12 @@ export default function App() {
                       setActiveSection('dueAlert');
                     }
                   }}
-                  onOpenOltDashboard={
-                    employee.permissions.oltDashboard
-                      ? () => selectSection('oltDashboard')
+                  onOpenMikrotik={
+                    employee.permissions.mikrotik ? () => selectSection('mikrotik') : undefined
+                  }
+                  onOpenDiagram={
+                    employee.permissions.networkDiagram
+                      ? () => selectSection('networkDiagram')
                       : undefined
                   }
                 />
@@ -1154,10 +1157,10 @@ export default function App() {
                   areas={areas}
                   tjBoxes={tjBoxes}
                   mikrotikSessions={mikrotikSessions}
-                  oltOnus={oltOnus}
                   referenceDate={referenceDate}
                   onCreateCustomer={handleCreateCustomer}
                   onUpdateCustomer={handleUpdateCustomer}
+                  onToggleLinkDownAlert={handleToggleCustomerLinkDownAlert}
                   onDeleteCustomer={handleDeleteCustomer}
                   onOpenWhatsApp={setWhatsAppPayload}
                 />
@@ -1170,7 +1173,6 @@ export default function App() {
                   tjBoxes={tjBoxes}
                   customers={customers}
                   mikrotikSessions={mikrotikSessions}
-                  oltOnus={oltOnus}
                   referenceDate={referenceDate}
                   loading={refreshing}
                   onCreatePon={handleCreatePon}
@@ -1192,36 +1194,6 @@ export default function App() {
                 />
               )}
 
-              {activeSection === 'oltDashboard' && (
-                <OltDashboardView
-                  customers={customers}
-                  pons={pons}
-                  areas={areas}
-                  tjBoxes={tjBoxes}
-                  mikrotikSessions={mikrotikSessions}
-                  oltOnus={oltOnus}
-                  networkSummary={networkSummary}
-                  referenceDate={referenceDate}
-                  onSyncNow={handleSyncNetworkDashboard}
-                  onLoadDemoPreview={handleLoadNetworkDemo}
-                  onUpdateOnuLocation={handleUpdateOnuLocation}
-                  onOpenMikrotikApi={
-                    employee.permissions.mikrotik
-                      ? () => selectSection('mikrotik')
-                      : undefined
-                  }
-                  onOpenOltApi={
-                    employee.permissions.olt ? () => selectSection('olt') : undefined
-                  }
-                  onOpenDiagram={
-                    employee.permissions.networkDiagram
-                      ? () => selectSection('networkDiagram')
-                      : undefined
-                  }
-                  onOpenWhatsApp={setWhatsAppPayload}
-                />
-              )}
-
               {activeSection === 'networkDiagram' && (
                 <NetworkDiagramView
                   customers={customers}
@@ -1229,22 +1201,21 @@ export default function App() {
                   areas={areas}
                   tjBoxes={tjBoxes}
                   mikrotikSessions={mikrotikSessions}
-                  oltOnus={oltOnus}
+                  networkDiagram={networkDiagram}
                   networkSummary={networkSummary}
                   referenceDate={referenceDate}
                   onSyncNow={handleSyncNetworkDashboard}
+                  onSaveDiagramConfig={handleSaveDiagramConfig}
                   onCreatePon={employee.permissions.pon ? handleCreatePon : undefined}
+                  onUpdatePon={employee.permissions.pon ? handleUpdatePon : undefined}
                   onCreateTjBox={employee.permissions.pon ? handleCreateTjBox : undefined}
                   onUpdateTjBox={employee.permissions.pon ? handleUpdateTjBox : undefined}
                   onDeleteTjBox={employee.permissions.pon ? handleDeleteTjBox : undefined}
+                  onUpdateCustomer={
+                    employee.permissions.customers ? handleUpdateCustomer : undefined
+                  }
                   onAssignCustomers={
                     employee.permissions.pon ? handleAssignCustomersToPon : undefined
-                  }
-                  onUpdateOnuLocation={handleUpdateOnuLocation}
-                  onOpenOltDashboard={
-                    employee.permissions.oltDashboard
-                      ? () => selectSection('oltDashboard')
-                      : undefined
                   }
                   onOpenPonView={
                     employee.permissions.pon ? () => selectSection('pon') : undefined
@@ -1255,25 +1226,10 @@ export default function App() {
 
               {activeSection === 'mikrotik' && (
                 <MikrotikView
+                  customers={customers}
+                  onToggleCustomerLinkDownAlert={handleToggleCustomerLinkDownAlert}
                   onSessionsChange={setMikrotikSessions}
                   onNetworkUpdated={() => void loadPortalData(false)}
-                  onOpenOltDashboard={
-                    employee.permissions.oltDashboard
-                      ? () => selectSection('oltDashboard')
-                      : undefined
-                  }
-                />
-              )}
-
-              {activeSection === 'olt' && (
-                <OltView
-                  onOnusChange={setOltOnus}
-                  onNetworkUpdated={() => void loadPortalData(false)}
-                  onOpenOltDashboard={
-                    employee.permissions.oltDashboard
-                      ? () => selectSection('oltDashboard')
-                      : undefined
-                  }
                 />
               )}
 

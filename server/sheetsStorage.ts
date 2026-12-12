@@ -62,14 +62,24 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
   // 1. PONs
   const rawPons = Array.isArray(database.pons) ? database.pons : [];
   const seenPonIds = new Set<string>();
-  const pons = rawPons.filter((p) => {
-    if (!p || !p.id || !String(p.name || '').trim() || seenPonIds.has(p.id)) {
-      repairs.push('Removed invalid or duplicate PON entry');
-      return false;
-    }
-    seenPonIds.add(p.id);
-    return true;
-  });
+  const pons = rawPons
+    .filter((p) => {
+      if (!p || !p.id || !String(p.name || '').trim() || seenPonIds.has(p.id)) {
+        repairs.push('Removed invalid or duplicate PON entry');
+        return false;
+      }
+      seenPonIds.add(p.id);
+      return true;
+    })
+    .map((p) => {
+      const measuredPowerDbm = cleanOptionalDbm(p.measuredPowerDbm);
+      const coreColor = String(p.coreColor || '').trim().slice(0, 32);
+      return {
+        ...p,
+        ...(measuredPowerDbm !== undefined ? { measuredPowerDbm } : {}),
+        ...(coreColor ? { coreColor } : {}),
+      };
+    });
   const finalPons = pons.length > 0 ? pons : createDefaultPonGroups();
   if (pons.length === 0 && rawPons.length === 0 && !Array.isArray(database.pons)) {
     repairs.push('Initialized default PON-1..PON-4 groups');
@@ -110,6 +120,7 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
     const cleanedArea = String(rawTj.area || '').trim();
     const cleanedRatio = String(rawTj.splitterRatio || '').trim();
     const cleanedParent = String(rawTj.parentTjId || '').trim();
+    const cleanedCoreColor = String(rawTj.coreColor || '').trim().slice(0, 32);
     prelimTjs.push({
       id: rawTj.id,
       ponId: rawTj.ponId,
@@ -119,6 +130,7 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
       ...(cleanedRatio ? { splitterRatio: cleanedRatio } : {}),
       ...(cleanedOltDist !== undefined ? { oltToTjMeters: cleanedOltDist } : {}),
       ...(cleanedPower !== undefined ? { measuredPowerDbm: cleanedPower } : {}),
+      ...(cleanedCoreColor ? { coreColor: cleanedCoreColor } : {}),
       createdAt: rawTj.createdAt || new Date().toISOString(),
     });
   }
@@ -166,6 +178,10 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
       const tjNumber = formatTjLabel(c.tjNumber) || undefined;
       const oltToTjMeters = cleanOptionalMeters(c.oltToTjMeters);
       const tjDistanceMeters = cleanOptionalMeters(c.tjDistanceMeters);
+      const manualPowerDbm = cleanOptionalDbm(c.manualPowerDbm);
+      const fiberCoreColor = String(c.fiberCoreColor || '').trim().slice(0, 32) || undefined;
+      const linkDownSmsEnabled =
+        typeof c.linkDownSmsEnabled === 'boolean' ? c.linkDownSmsEnabled : undefined;
       const onuMac = c.onuMac ? normalizeMacAddress(c.onuMac) : undefined;
       const netBillNum = Number(c.netBill);
       const balNum = Number(c.balance);
@@ -178,6 +194,9 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
         tjNumber,
         oltToTjMeters,
         tjDistanceMeters,
+        ...(manualPowerDbm !== undefined ? { manualPowerDbm } : {}),
+        ...(fiberCoreColor ? { fiberCoreColor } : {}),
+        ...(linkDownSmsEnabled !== undefined ? { linkDownSmsEnabled } : {}),
         onuMac,
         lastPaymentDate: c.lastPaymentDate ? normalizeSheetDate(c.lastPaymentDate) : undefined,
         newConnectionUntil: c.newConnectionUntil
@@ -282,6 +301,7 @@ export function sanitizeAndNormalizeDatabase(database: PortalDatabase): {
     tjBoxes,
     oltOnus,
     mikrotikSessions: Array.isArray(database.mikrotikSessions) ? database.mikrotikSessions : [],
+    ...(database.networkDiagram ? { networkDiagram: database.networkDiagram } : {}),
     pushSubscriptions,
     broadcastNotifications,
     ...(database.autoPushConfig ? { autoPushConfig: database.autoPushConfig } : {}),
@@ -319,7 +339,7 @@ export function buildSanitizedPortableDatabase(
     pons: normalized.pons || [],
     areas: normalized.areas || [],
     tjBoxes: normalized.tjBoxes || [],
-    oltOnus: normalized.oltOnus || [],
+    ...(normalized.networkDiagram ? { networkDiagram: normalized.networkDiagram } : {}),
     ...(includePushRuntime && normalized.pushVapidKeys
       ? { pushVapidKeys: normalized.pushVapidKeys }
       : {}),

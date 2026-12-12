@@ -1,4 +1,6 @@
 import {
+  Bell,
+  BellOff,
   Edit3,
   MessageCircle,
   Phone,
@@ -35,6 +37,7 @@ import {
   toBengaliDigits,
 } from '../utils/billing';
 import { getCustomerLiveAccountStatus } from '../utils/network';
+import { FIBER_CORE_COLORS, resolveCoreColorInfo } from '../utils/networkTopology';
 import {
   collectUniqueAreaOptions,
   collectUniqueTjOptions,
@@ -69,6 +72,9 @@ interface CustomersViewProps {
     tjNumber?: string;
     oltToTjMeters?: number;
     tjDistanceMeters?: number;
+    manualPowerDbm?: number | null;
+    fiberCoreColor?: string;
+    linkDownSmsEnabled?: boolean;
     pppoeUsername?: string;
     onuMac?: string;
     lastPaymentDate?: string;
@@ -90,17 +96,28 @@ interface CustomersViewProps {
       tjNumber?: string;
       oltToTjMeters?: number;
       tjDistanceMeters?: number;
+      manualPowerDbm?: number | null;
+      fiberCoreColor?: string | null;
+      linkDownSmsEnabled?: boolean;
       pppoeUsername?: string;
       onuMac?: string;
       lastPaymentDate?: string;
       isNewConnection?: boolean;
     }
   ) => Promise<void>;
+  onToggleLinkDownAlert?: (id: string, enabled: boolean) => Promise<void>;
   onDeleteCustomer: (id: string) => Promise<void>;
   onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
 }
 
-type StatusFilter = 'all' | 'New Connection' | 'Active' | 'Expiring Soon' | 'Expired' | 'Due';
+type StatusFilter =
+  | 'all'
+  | 'New Connection'
+  | 'Active'
+  | 'Expiring Soon'
+  | 'Expired'
+  | 'Due'
+  | 'LinkDownAlert';
 
 export function CustomersView({
   customers,
@@ -112,6 +129,7 @@ export function CustomersView({
   referenceDate,
   onCreateCustomer,
   onUpdateCustomer,
+  onToggleLinkDownAlert,
   onDeleteCustomer,
   onOpenWhatsApp,
 }: CustomersViewProps) {
@@ -138,6 +156,10 @@ export function CustomersView({
   const [tjNumber, setTjNumber] = useState('');
   const [pppoeUsername, setPppoeUsername] = useState('');
   const [onuMac, setOnuMac] = useState('');
+  const [manualPowerDbm, setManualPowerDbm] = useState('');
+  const [fiberCoreColor, setFiberCoreColor] = useState('');
+  const [linkDownSmsEnabled, setLinkDownSmsEnabled] = useState(false);
+  const [togglingAlertId, setTogglingAlertId] = useState<string | null>(null);
   const [isNewConnection, setIsNewConnection] = useState(true);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -212,17 +234,24 @@ export function CustomersView({
     [customers, referenceDate]
   );
 
+  const alertEnabledCount = useMemo(
+    () => customers.filter((c) => Boolean(c.linkDownSmsEnabled)).length,
+    [customers]
+  );
+
   const filteredCustomers = useMemo(() => {
     const q = search.trim().toLowerCase();
     const matched = customers.filter((c) => {
       const effective = getCustomerLiveAccountStatus(c, mikrotikSessions, referenceDate);
       if (statusFilter === 'Due' && getCustomerDueAmount(c) <= 0) return false;
+      if (statusFilter === 'LinkDownAlert' && !c.linkDownSmsEnabled) return false;
       if (statusFilter === 'New Connection' && !isNewConnectionCustomer(c, referenceDate)) {
         return false;
       }
       if (
         statusFilter !== 'all' &&
         statusFilter !== 'Due' &&
+        statusFilter !== 'LinkDownAlert' &&
         statusFilter !== 'New Connection' &&
         effective !== statusFilter
       ) {
@@ -297,6 +326,9 @@ export function CustomersView({
     setTjNumber('');
     setPppoeUsername('');
     setOnuMac('');
+    setManualPowerDbm('');
+    setFiberCoreColor('');
+    setLinkDownSmsEnabled(false);
     setIsNewConnection(true);
     setFormError(null);
     setModalOpen(true);
@@ -321,6 +353,13 @@ export function CustomersView({
     setTjNumber(curTj);
     setPppoeUsername(c.pppoeUsername || '');
     setOnuMac(c.onuMac || '');
+    setManualPowerDbm(
+      c.manualPowerDbm !== undefined && c.manualPowerDbm !== null && Number.isFinite(c.manualPowerDbm)
+        ? String(c.manualPowerDbm)
+        : ''
+    );
+    setFiberCoreColor(c.fiberCoreColor || '');
+    setLinkDownSmsEnabled(Boolean(c.linkDownSmsEnabled));
     setIsNewConnection(isNewConnectionCustomer(c, referenceDate));
     setFormError(null);
     setModalOpen(true);
@@ -336,6 +375,11 @@ export function CustomersView({
           ? selectedModalTjObj.oltToTjMeters
           : undefined;
 
+      const trimmedPower = manualPowerDbm.trim();
+      const parsedPower = trimmedPower !== '' ? Number(trimmedPower) : null;
+      const validPower = parsedPower !== null && Number.isFinite(parsedPower) ? parsedPower : null;
+      const cleanCoreColor = fiberCoreColor.trim() || null;
+
       if (editing) {
         const editPayload = {
           custId: custId.trim(),
@@ -350,6 +394,9 @@ export function CustomersView({
           area: area.trim(),
           tjNumber: tjNumber.trim(),
           ...(matchedTjOltDist !== undefined ? { oltToTjMeters: matchedTjOltDist } : {}),
+          manualPowerDbm: validPower,
+          fiberCoreColor: cleanCoreColor,
+          linkDownSmsEnabled,
           pppoeUsername: pppoeUsername.trim(),
           onuMac: onuMac.trim(),
           isNewConnection,
@@ -369,6 +416,9 @@ export function CustomersView({
           area: area.trim(),
           tjNumber: tjNumber.trim(),
           ...(matchedTjOltDist !== undefined ? { oltToTjMeters: matchedTjOltDist } : {}),
+          ...(validPower !== null ? { manualPowerDbm: validPower } : {}),
+          ...(cleanCoreColor ? { fiberCoreColor: cleanCoreColor } : {}),
+          ...(linkDownSmsEnabled ? { linkDownSmsEnabled } : {}),
           ...(pppoeUsername.trim() ? { pppoeUsername: pppoeUsername.trim() } : {}),
           ...(onuMac.trim() ? { onuMac: onuMac.trim() } : {}),
           isNewConnection,
@@ -462,28 +512,40 @@ export function CustomersView({
           )}
 
           <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar sm:flex-wrap pb-0.5 sm:pb-0">
-            {(['all', 'New Connection', 'Active', 'Expiring Soon', 'Expired', 'Due'] as StatusFilter[]).map(
-              (sf) => (
-                <button
-                  key={sf}
-                  type="button"
-                  onClick={() => setStatusFilter(sf)}
-                  className={`rounded-xl px-3 py-2 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
-                    statusFilter === sf
-                      ? sf === 'New Connection'
-                        ? 'bg-sky-600 text-white'
+            {(
+              [
+                'all',
+                'New Connection',
+                'Active',
+                'Expiring Soon',
+                'Expired',
+                'Due',
+                'LinkDownAlert',
+              ] as StatusFilter[]
+            ).map((sf) => (
+              <button
+                key={sf}
+                type="button"
+                onClick={() => setStatusFilter(sf)}
+                className={`rounded-xl px-3 py-2 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                  statusFilter === sf
+                    ? sf === 'New Connection'
+                      ? 'bg-sky-600 text-white'
+                      : sf === 'LinkDownAlert'
+                        ? 'bg-amber-600 text-white'
                         : 'bg-emerald-600 text-white'
-                      : 'bg-white/70 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-500/40'
-                  }`}
-                >
-                  {sf === 'all'
-                    ? `All (${customers.length})`
-                    : sf === 'New Connection'
-                      ? `${NEW_CONNECTION_TAG_LABEL} (${newConnectionCount})`
+                    : 'bg-white/70 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-500/40'
+                }`}
+              >
+                {sf === 'all'
+                  ? `All (${customers.length})`
+                  : sf === 'New Connection'
+                    ? `${NEW_CONNECTION_TAG_LABEL} (${newConnectionCount})`
+                    : sf === 'LinkDownAlert'
+                      ? `Alert ON (${alertEnabledCount})`
                       : sf}
-                </button>
-              )
-            )}
+              </button>
+            ))}
           </div>
         </div>
 
@@ -608,6 +670,37 @@ export function CustomersView({
                     </div>
                   </div>
                   <div className="flex items-center gap-2 pt-0.5">
+                    {onToggleLinkDownAlert && (
+                      <button
+                        type="button"
+                        disabled={togglingAlertId === c.id}
+                        onClick={async () => {
+                          setTogglingAlertId(c.id);
+                          try {
+                            await onToggleLinkDownAlert(c.id, !c.linkDownSmsEnabled);
+                          } finally {
+                            setTogglingAlertId(null);
+                          }
+                        }}
+                        aria-label={`Link-Down Alert ${c.name}`}
+                        title={
+                          c.linkDownSmsEnabled
+                            ? 'Link-Down Alert ON'
+                            : 'Link-Down Alert OFF'
+                        }
+                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${
+                          c.linkDownSmsEnabled
+                            ? 'border-amber-400 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                            : 'border-slate-300/80 dark:border-slate-700 text-slate-400'
+                        }`}
+                      >
+                        {c.linkDownSmsEnabled ? (
+                          <Bell className="h-3.5 w-3.5" />
+                        ) : (
+                          <BellOff className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    )}
                     <a
                       href={`tel:${sanitizePhoneForTel(c.mobile)}`}
                       aria-label={`Call ${c.name}`}
@@ -775,6 +868,37 @@ export function CustomersView({
                       </td>
                       <td className="py-3.5 px-3">
                         <div className="flex items-center justify-end gap-1.5">
+                          {onToggleLinkDownAlert && (
+                            <button
+                              type="button"
+                              disabled={togglingAlertId === c.id}
+                              onClick={async () => {
+                                setTogglingAlertId(c.id);
+                                try {
+                                  await onToggleLinkDownAlert(c.id, !c.linkDownSmsEnabled);
+                                } finally {
+                                  setTogglingAlertId(null);
+                                }
+                              }}
+                              aria-label={`Link-Down Alert ${c.name}`}
+                              title={
+                                c.linkDownSmsEnabled
+                                  ? 'Link-Down Alert ON (ক্লিক করে বন্ধ করুন)'
+                                  : 'Link-Down Alert OFF (ক্লিক করে চালু করুন)'
+                              }
+                              className={`flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${
+                                c.linkDownSmsEnabled
+                                  ? 'border-amber-400 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                  : 'border-slate-200 dark:border-slate-700 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              {c.linkDownSmsEnabled ? (
+                                <Bell className="h-3.5 w-3.5" />
+                              ) : (
+                                <BellOff className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          )}
                           <a
                             href={`tel:${sanitizePhoneForTel(c.mobile)}`}
                             aria-label={`Call ${c.name}`}
@@ -1035,7 +1159,7 @@ export function CustomersView({
                   />
                 </div>
                 <div className="sm:col-span-2 rounded-lg bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/70 dark:border-sky-800/60 px-3 py-1.5 text-[11px] text-sky-900 dark:text-sky-200">
-                  <strong>Auto Correlation:</strong> Customer ID (যেমন <code>15000</code>) বা PPPoE ID (যেমন <code>bakkar15000@sp</code>) দিয়ে MikroTik থেকে Uptime, Downtime, Upload/Download ও MAC নিয়ে সেই MAC দিয়ে OLT ONU Ledger যুক্ত হয়।
+                  <strong>Auto Sync:</strong> Customer ID (যেমন <code>15000</code>) বা PPPoE ID (যেমন <code>bakkar15000@sp</code>) দিয়ে MikroTik থেকে Online/Offline, Uptime/Downtime, Remote Address এবং Upload/Download অটো-সিঙ্ক হয়।
                 </div>
               </div>
 
@@ -1336,6 +1460,82 @@ export function CustomersView({
                     </select>
                   </div>
                 </div>
+              </div>
+
+              <div className="rounded-xl border border-indigo-500/25 bg-indigo-500/[0.04] p-3.5 space-y-3">
+                <p className="text-xs font-extrabold text-slate-800 dark:text-slate-200">
+                  Fiber Power, Core Color &amp; Link-Down Alert
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label
+                      htmlFor="cust-power-input"
+                      className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      Manual Optical Power (dBm)
+                    </label>
+                    <input
+                      id="cust-power-input"
+                      type="number"
+                      step="0.01"
+                      value={manualPowerDbm}
+                      onChange={(e) => setManualPowerDbm(e.target.value)}
+                      placeholder="e.g. -19.50"
+                      className="glass-input w-full rounded-xl px-3 py-2 text-sm font-mono-num"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="cust-core-select"
+                      className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      Fiber Core Color
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="h-5 w-5 shrink-0 rounded-full border border-slate-300 dark:border-slate-600"
+                        style={{
+                          backgroundColor:
+                            resolveCoreColorInfo(fiberCoreColor)?.hex || '#94a3b8',
+                        }}
+                      />
+                      <select
+                        id="cust-core-select"
+                        value={fiberCoreColor}
+                        onChange={(e) => setFiberCoreColor(e.target.value)}
+                        className="glass-input w-full rounded-xl px-3 py-2 text-sm"
+                      >
+                        <option value="">-- Select Core Color --</option>
+                        {FIBER_CORE_COLORS.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.shortLabel} · {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <label
+                  htmlFor="cust-link-down-sms-checkbox"
+                  className="flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-3 py-2.5 cursor-pointer"
+                >
+                  <input
+                    id="cust-link-down-sms-checkbox"
+                    type="checkbox"
+                    checked={linkDownSmsEnabled}
+                    onChange={(e) => setLinkDownSmsEnabled(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                  />
+                  <div>
+                    <span className="block text-xs font-bold text-slate-900 dark:text-white">
+                      Link-Down Alert &amp; SMS ON
+                    </span>
+                    <span className="block text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                      এই কাস্টমারের লিংক বন্ধ হলে আমার কাছে সাথে সাথে SMS / Push এলার্ট আসবে।
+                    </span>
+                  </div>
+                </label>
               </div>
 
               <div className="rounded-xl border border-sky-500/30 bg-sky-500/[0.07] px-3.5 py-2.5">

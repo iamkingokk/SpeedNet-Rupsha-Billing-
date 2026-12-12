@@ -76,7 +76,7 @@ export async function showOsNotification(event: NetworkNotificationEvent): Promi
     requireInteraction: event.severity === 'critical',
     vibrate: event.severity === 'critical' ? [220, 90, 220] : [120],
     data: {
-      url: event.type === 'admin_broadcast' ? '/#dashboard' : '/#oltDashboard',
+      url: event.type === 'admin_broadcast' ? '/#dashboard' : '/#mikrotik',
       eventId: event.id,
       type: event.type,
     },

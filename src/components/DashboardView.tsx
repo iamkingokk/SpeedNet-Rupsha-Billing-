@@ -21,7 +21,6 @@ import type {
   PaymentReceipt,
   PonArea,
   PonGroup,
-  VsolOnuRecord,
 } from '../types/portal';
 import {
   buildCustomerReminderMessage,
@@ -43,7 +42,6 @@ import {
   sortCustomersByExpiryAsc,
   toBengaliDigits,
 } from '../utils/billing';
-import { buildOltDashboardSummary } from '../utils/network';
 import { getCustomerLocationTagParts } from '../utils/pon';
 import type { WhatsAppModalPayload } from './WhatsAppModal';
 
@@ -53,12 +51,12 @@ interface DashboardViewProps {
   pons?: PonGroup[];
   areas?: PonArea[];
   mikrotikSessions?: MikrotikSession[];
-  oltOnus?: VsolOnuRecord[];
   networkSummary?: NetworkConnectionSummary;
   referenceDate: string;
   onOpenWhatsApp: (payload: WhatsAppModalPayload) => void;
   onNavigateDueBucket: (bucket: ExpiryCategory | 'all') => void;
-  onOpenOltDashboard?: () => void;
+  onOpenMikrotik?: () => void;
+  onOpenDiagram?: () => void;
 }
 
 export function DashboardView({
@@ -67,12 +65,12 @@ export function DashboardView({
   pons = [],
   areas = [],
   mikrotikSessions = [],
-  oltOnus = [],
   networkSummary,
   referenceDate,
   onOpenWhatsApp,
   onNavigateDueBucket,
-  onOpenOltDashboard,
+  onOpenMikrotik,
+  onOpenDiagram,
 }: DashboardViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [kpiFilter, setKpiFilter] = useState<DashboardKpiFilter | null>(null);
@@ -90,22 +88,21 @@ export function DashboardView({
   );
 
   const showNetworkStrip =
-    oltOnus.length > 0 ||
-    mikrotikSessions.length > 0 ||
-    Boolean(networkSummary?.oltConfigured) ||
-    Boolean(networkSummary?.mikrotikConfigured);
+    mikrotikSessions.length > 0 || Boolean(networkSummary?.mikrotikConfigured);
 
   const networkTotals = useMemo(() => {
     if (!showNetworkStrip) return null;
-    return buildOltDashboardSummary({
-      onus: oltOnus,
-      mikrotikSessions,
-      customers,
-      pons,
-      areas,
-      referenceDate,
-    }).totals;
-  }, [areas, customers, mikrotikSessions, oltOnus, pons, referenceDate, showNetworkStrip]);
+    const online = mikrotikSessions.filter((s) => s.online).length;
+    const offline = mikrotikSessions.length - online;
+    const smsTagged = customers.filter((c) => c.linkDownSmsEnabled).length;
+    return {
+      totalSessions: mikrotikSessions.length,
+      online,
+      offline,
+      ponCount: pons.length,
+      smsTagged,
+    };
+  }, [customers, mikrotikSessions, pons.length, showNetworkStrip]);
 
   // Upcoming List: All overdue + expiring within 5 days ordered serially by expDate ascending
   const upcomingExpiryCustomers = useMemo(() => {
@@ -574,7 +571,7 @@ export function DashboardView({
         </button>
       </section>
 
-      {/* Compact Live OLT & Network Status Strip */}
+      {/* Compact Live MikroTik & Network Status Strip */}
       {networkTotals && (
         <section className="glass-panel rounded-2xl p-4 sm:px-5 sm:py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
@@ -583,38 +580,49 @@ export function DashboardView({
             </div>
             <div className="min-w-0">
               <p className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white truncate">
-                Live OLT &amp; Network Summary
+                Live MikroTik &amp; Fiber Network Summary
               </p>
               <p className="font-mono-num text-[11px] sm:text-xs text-slate-600 dark:text-slate-300 mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5">
                 <span>
-                  Total ONU: <strong>{networkTotals.totalOnus}</strong>
+                  Tracked PPPoE: <strong>{networkTotals.totalSessions}</strong>
                 </span>
                 <span className="text-emerald-700 dark:text-emerald-300">
-                  Online: <strong>{networkTotals.onlineOnus}</strong>
+                  Online: <strong>{networkTotals.online}</strong>
                 </span>
                 <span className="text-rose-600 dark:text-rose-400">
-                  Off/LOS: <strong>{networkTotals.offlineOrLosTotal}</strong>
-                </span>
-                <span className="text-amber-700 dark:text-amber-300">
-                  Alerts: <strong>{networkTotals.activeAlerts}</strong>
+                  Offline: <strong>{networkTotals.offline}</strong>
                 </span>
                 <span className="text-sky-700 dark:text-sky-300">
-                  PPPoE Online: <strong>{networkTotals.pppoeOnlineCount}</strong>
+                  PON Groups: <strong>{networkTotals.ponCount}</strong>
+                </span>
+                <span className="text-amber-700 dark:text-amber-300">
+                  Alert Watch: <strong>{networkTotals.smsTagged}</strong>
                 </span>
               </p>
             </div>
           </div>
 
-          {onOpenOltDashboard && (
-            <button
-              type="button"
-              onClick={onOpenOltDashboard}
-              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-4 py-2 text-xs font-bold text-white shadow-xs whitespace-nowrap shrink-0"
-            >
-              Open OLT Dashboard
-              <ArrowRight className="h-3.5 w-3.5" />
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onOpenDiagram && (
+              <button
+                type="button"
+                onClick={onOpenDiagram}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-700 px-3.5 py-2 text-xs font-bold text-slate-800 dark:text-slate-100 whitespace-nowrap"
+              >
+                Network Diagram
+              </button>
+            )}
+            {onOpenMikrotik && (
+              <button
+                type="button"
+                onClick={onOpenMikrotik}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-4 py-2 text-xs font-bold text-white shadow-xs whitespace-nowrap"
+              >
+                Open MikroTik API
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
         </section>
       )}
 

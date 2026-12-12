@@ -3,6 +3,7 @@ import type {
   Customer,
   EmployeeRole,
   MikrotikSession,
+  NetworkDiagramConfig,
   PaymentReceipt,
   PonArea,
   PonGroup,
@@ -60,6 +61,7 @@ export interface PortalDatabase {
   pons?: PonGroup[];
   areas?: PonArea[];
   tjBoxes?: PonTjBox[];
+  networkDiagram?: NetworkDiagramConfig;
   pushVapidKeys?: StoredVapidKeys;
   pushSubscriptions?: StoredPushSubscription[];
   broadcastNotifications?: StoredBroadcastNotification[];
@@ -74,10 +76,8 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
     paidCustomers: true,
     customers: true,
     pon: true,
-    oltDashboard: true,
     networkDiagram: true,
     mikrotik: true,
-    olt: true,
     dataUpload: true,
     appsScript: true,
     discord: true,
@@ -90,10 +90,8 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
     paidCustomers: true,
     customers: true,
     pon: true,
-    oltDashboard: false,
     networkDiagram: true,
     mikrotik: false,
-    olt: false,
     dataUpload: false,
     appsScript: false,
     discord: false,
@@ -106,10 +104,8 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
     paidCustomers: false,
     customers: true,
     pon: true,
-    oltDashboard: false,
     networkDiagram: true,
     mikrotik: false,
-    olt: false,
     dataUpload: false,
     appsScript: false,
     discord: false,
@@ -122,10 +118,8 @@ export const ROLE_PERMISSION_PRESETS: Record<Exclude<EmployeeRole, 'Custom'>, Se
     paidCustomers: false,
     customers: true,
     pon: true,
-    oltDashboard: true,
     networkDiagram: true,
     mikrotik: true,
-    olt: true,
     dataUpload: false,
     appsScript: false,
     discord: false,
