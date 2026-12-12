@@ -24,6 +24,14 @@ function cleanNullableNumber(value: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+function omitOltToTjDistance<T extends { oltToTjMeters?: number | null }>(
+  record: T
+): Omit<T, 'oltToTjMeters'> {
+  const copy = { ...record };
+  delete copy.oltToTjMeters;
+  return copy;
+}
+
 function cleanOptionalDbm(value: unknown): number | undefined {
   if (value === null || value === undefined || value === '') return undefined;
   const n = Number(value);
@@ -322,8 +330,7 @@ export function normalizeDatabaseDates(database: PortalDatabase): PortalDatabase
 }
 
 /**
- * Strips local-only secret configs (API passwords, webhook tokens, ingest secrets, appsScriptUrl)
- * while retaining customer and network records for Sheets sync or portable backups.
+ * Strips connection secrets and removed OLT telemetry while retaining billing and PON data.
  */
 export function buildSanitizedPortableDatabase(
   database: PortalDatabase,
@@ -333,13 +340,12 @@ export function buildSanitizedPortableDatabase(
   const includePushRuntime = options?.includePushRuntime ?? true;
   return {
     adminClaimed: Boolean(normalized.adminClaimed),
-    customers: normalized.customers,
+    customers: normalized.customers.map(omitOltToTjDistance),
     receipts: normalized.receipts,
     employees: normalized.employees,
     pons: normalized.pons || [],
     areas: normalized.areas || [],
-    tjBoxes: normalized.tjBoxes || [],
-    oltOnus: normalized.oltOnus || [],
+    tjBoxes: (normalized.tjBoxes || []).map(omitOltToTjDistance),
     ...(normalized.networkDiagram ? { networkDiagram: normalized.networkDiagram } : {}),
     ...(includePushRuntime && normalized.pushVapidKeys
       ? { pushVapidKeys: normalized.pushVapidKeys }
@@ -554,7 +560,7 @@ export async function pushDatabaseToSheets(
     return { ok: false, error: 'Google Apps Script URL is not configured.' };
   }
 
-  // Strip local-only secret configs before pushing to spreadsheet payload (includes all 8 tabs' data)
+  // Strip local-only secrets and OLT fields excluded from the Sheets schema.
   const sanitizedDb = buildSanitizedPortableDatabase(database);
 
   try {

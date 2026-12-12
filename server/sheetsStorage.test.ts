@@ -154,24 +154,26 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
   assert.equal(clean.customers[0].fiberCoreColor, 'blue');
   assert.equal(clean.customers[0].linkDownSmsEnabled, true);
 
-  // Portable backups retain customer/network records while stripping secret connection configs.
+  // Portable backups strip removed OLT fields and secret connection configs.
   const portable = buildSanitizedPortableDatabase(dirtyDb);
   assert.equal(portable.appsScriptUrl, undefined);
   assert.equal(portable.mikrotikConfig, undefined);
   assert.equal(portable.oltConfig, undefined);
   assert.equal(portable.tjBoxes?.length, 2);
-  assert.equal(portable.oltOnus?.length, 1);
-  assert.equal(portable.oltOnus?.[0].pppoeUsername, 'jakir_15011');
+  assert.equal(portable.oltOnus, undefined);
   assert.equal(portable.customers[0].pppoeUsername, 'jakir_15011');
+  assert.equal(portable.customers[0].oltToTjMeters, undefined);
+  assert.equal(portable.tjBoxes?.[0].oltToTjMeters, undefined);
   assert.equal(portable.networkDiagram?.oltLabel, 'Main OLT-01');
   assert.equal(portable.networkDiagram?.positions['pon::pon-1']?.x, 420);
 });
 
-test('google-apps-script/Code.gs v2.1 template initializes sheets and persists network diagram metadata', () => {
+test('google-apps-script/Code.gs v2.2 template removes legacy OLT columns and persists the remaining sheets', () => {
   const code = readAppsScriptTemplate();
-  assert.ok(code.includes("var SCHEMA_VERSION = '2.1';"));
+  assert.ok(code.includes("var SCHEMA_VERSION = '2.2';"));
   assert.ok(code.includes('function setup()'));
   assert.ok(code.includes('function initializeSheets(ss)'));
+  assert.ok(code.includes('function removeLegacyOltData(ss)'));
   assert.ok(code.includes('networkDiagramJson'));
   for (const sheet of [
     'Customers',
@@ -180,13 +182,11 @@ test('google-apps-script/Code.gs v2.1 template initializes sheets and persists n
     'PON_Groups',
     'PON_Areas',
     'TJ_Splitters',
-    'OLT_ONUs',
     'Portal_Meta',
   ]) {
     assert.ok(code.includes(`'${sheet}'`), `Code.gs missing sheet tab ${sheet}`);
   }
   for (const col of [
-    'OLT To TJ (m)',
     'TJ Distance (m)',
     'Last Logout',
     'Parent TJ ID',
@@ -195,4 +195,7 @@ test('google-apps-script/Code.gs v2.1 template initializes sheets and persists n
   ]) {
     assert.ok(code.includes(col), `Code.gs missing column ${col}`);
   }
+  assert.ok(!code.includes('var SHEET_OLT_ONUS'), 'Code.gs still writes the OLT_ONUs tab');
+  assert.ok(!code.includes('c.oltToTjMeters'), 'Code.gs still writes customer OLT-to-TJ distance');
+  assert.ok(!code.includes('t.oltToTjMeters'), 'Code.gs still writes TJ OLT-to-TJ distance');
 });

@@ -528,8 +528,8 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
       (e) => e.active && Boolean(String(e.pinHash || '').trim())
     );
 
-    // Older scripts may not return all v2.1 network data; retain local fields rather than wiping them.
-    const isOutdatedRemote = result.schemaVersion !== '2.1';
+    // Older scripts may not match the v2.2 sheet schema; preserve fields locally during migration.
+    const isOutdatedRemote = result.schemaVersion !== '2.2';
     const localCustById = new Map(db.customers.map((c) => [c.id, c]));
     const localCustByCustId = new Map(
       db.customers.filter((c) => c.custId).map((c) => [c.custId.toLowerCase(), c])
@@ -2232,15 +2232,15 @@ export function createApiApp(): express.Express {
       }
 
       lastAppsScriptSchemaVersion = pushResult.schemaVersion || '1.0';
-      const isOutdatedScript = lastAppsScriptSchemaVersion !== '2.1';
+      const isOutdatedScript = lastAppsScriptSchemaVersion !== '2.2';
       res.json({
         ok: true,
         direction: 'push',
         schemaVersion: lastAppsScriptSchemaVersion,
         outdatedScript: isOutdatedScript,
         message: isOutdatedScript
-          ? 'ডাটা পাঠানো হয়েছে, তবে Apps Script v2.1 আপডেট প্রয়োজন। নতুন Code.gs বসিয়ে setup() চালান, তারপর Deploy → Manage deployments → Edit → New version দিয়ে redeploy করুন।'
-          : 'গ্রাহক (PPPoE Username সহ), পেমেন্ট, PON/TJ/OLT এবং network diagram ডাটা Google Sheet-এ সেভ হয়েছে।',
+          ? 'ডাটা পাঠানো হয়েছে, তবে Apps Script v2.2 আপডেট প্রয়োজন। নতুন Code.gs বসিয়ে setup() চালান, তারপর Deploy → Manage deployments → Edit → New version দিয়ে redeploy করুন।'
+          : 'গ্রাহক (PPPoE Username সহ), পেমেন্ট, PON/TJ এবং network diagram ডাটা Google Sheet-এ সেভ হয়েছে।',
         syncedAt: new Date().toISOString(),
         counts: {
           customers: db.customers.length,
@@ -3885,11 +3885,11 @@ export function createApiApp(): express.Express {
           sheetsWarning = `Google Sheet-এ সেভ করতে সমস্যা হয়েছে: ${persistRes.error || 'Unknown error'}`;
         } else if (
           isSheetsDatabaseConfigured(db.appsScriptUrl) &&
-          persistRes.schemaVersion !== '2.1'
+          persistRes.schemaVersion !== '2.2'
         ) {
           sheetsSaved = false;
           sheetsWarning =
-            'আপনার Google Apps Script এখনো v2.1 নয় — নতুন Code.gs বসিয়ে setup() চালান, তারপর Deploy → Manage deployments → Edit → New version দিয়ে redeploy করুন এবং Sync দিন।';
+            'আপনার Google Apps Script এখনো v2.2 নয় — নতুন Code.gs বসিয়ে setup() চালান, তারপর Deploy → Manage deployments → Edit → New version দিয়ে redeploy করুন এবং Sync দিন।';
         }
       }
       res.json({

@@ -1,15 +1,14 @@
 /**
- * SpeedNet Rupsha — Google Sheets Database API (Google Apps Script) — Schema v2.1
+ * SpeedNet Rupsha — Google Sheets Database API (Google Apps Script) — Schema v2.2
  *
- * Manages 8 structured Google Sheet tabs automatically:
- *   1. Customers         (21 cols: billing, PON, Area, TJ, OLT->TJ & TJ->User distances, PPPoE, ONU MAC, Last Logout)
+ * Manages 7 structured Google Sheet tabs automatically:
+ *   1. Customers         (20 cols: billing, PON, Area, TJ, TJ->User distance, PPPoE, ONU MAC, Last Logout)
  *   2. Payments_Invoices (15 cols: full payment receipt & PDF invoice log)
  *   3. Employees         (9 cols: staff login hashes & role/section permissions)
  *   4. PON_Groups        (4 cols: PON-1..PON-N definitions)
  *   5. PON_Areas         (4 cols: Area groups inside each PON)
- *   6. TJ_Splitters      (9 cols: TJ boxes, cascaded parentTjId, splitterRatio 1:4/1:8, OLT->TJ distance, measured power dBm)
- *   7. OLT_ONUs          (23 cols: VSOL OLT ONU optical records, dBm, laser, distance, TJ mapping & logs)
- *   8. Portal_Meta       (key/value metadata: adminClaimed, schemaVersion, networkDiagramJson)
+ *   6. TJ_Splitters      (8 cols: TJ boxes, cascaded parentTjId, splitterRatio 1:4/1:8, measured power dBm)
+ *   7. Portal_Meta       (key/value metadata: adminClaimed, schemaVersion, networkDiagramJson)
  *
  * SETUP INSTRUCTIONS:
  * 1. Open your Google Sheet -> Extensions -> Apps Script.
@@ -24,7 +23,7 @@
  *    Apps Script page of SpeedNet Rupsha Billing Portal (or set GOOGLE_APPS_SCRIPT_URL env var).
  */
 
-var SCHEMA_VERSION = '2.1';
+var SCHEMA_VERSION = '2.2';
 var SPREADSHEET_ID_PROPERTY = 'SPREADSHEET_ID';
 
 var SHEET_CUSTOMERS = 'Customers';
@@ -33,7 +32,7 @@ var SHEET_EMPLOYEES = 'Employees';
 var SHEET_PONS = 'PON_Groups';
 var SHEET_AREAS = 'PON_Areas';
 var SHEET_TJS = 'TJ_Splitters';
-var SHEET_OLT_ONUS = 'OLT_ONUs';
+var LEGACY_SHEET_OLT_ONUS = 'OLT_ONUs';
 var SHEET_META = 'Portal_Meta';
 
 var CUSTOMER_HEADERS = [
@@ -55,7 +54,6 @@ var CUSTOMER_HEADERS = [
   'TJ Number',
   'PPPoE Username',
   'ONU MAC',
-  'OLT To TJ (m)',
   'TJ Distance (m)',
   'Last Logout',
 ];
@@ -101,35 +99,8 @@ var TJ_HEADERS = [
   'Area',
   'Parent TJ ID',
   'Splitter Ratio',
-  'OLT To TJ (m)',
   'Measured Power (dBm)',
   'Created At',
-];
-
-var OLT_ONU_HEADERS = [
-  'ID',
-  'PON Port',
-  'ONU ID',
-  'ONU Name',
-  'MAC/SN',
-  'Status',
-  'ONU Rx (dBm)',
-  'OLT Rx (dBm)',
-  'Tx Power (dBm)',
-  'Distance (m)',
-  'TJ Number',
-  'OLT To TJ (m)',
-  'TJ Drop (m)',
-  'Temp (C)',
-  'Description',
-  'Cust ID',
-  'PPPoE Username',
-  'Power Status',
-  'Uptime',
-  'Last Log',
-  'Upload Bytes',
-  'Download Bytes',
-  'Last Updated At',
 ];
 
 var META_HEADERS = ['Key', 'Value'];
@@ -164,6 +135,53 @@ function ensureSheet(ss, name, headers) {
   return sheet;
 }
 
+function removeColumnByHeader(ss, sheetName, headerName) {
+  var sheet = ss.getSheetByName(sheetName);
+  if (!sheet || sheet.getLastColumn() === 0) return;
+  var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0];
+  for (var i = headers.length - 1; i >= 0; i--) {
+    if (String(headers[i]).trim() === headerName) {
+      sheet.deleteColumn(i + 1);
+    }
+  }
+}
+
+function stripOltDistanceFromTjBoxes(records) {
+  if (!Array.isArray(records)) return records;
+  return records.map(function (tj) {
+    if (!tj || typeof tj !== 'object') return tj;
+    var cleanTj = {};
+    Object.keys(tj).forEach(function (key) {
+      if (key !== 'oltToTjMeters') cleanTj[key] = tj[key];
+    });
+    return cleanTj;
+  });
+}
+
+function removeOltDistanceFromMetadata(ss) {
+  var metaSheet = ss.getSheetByName(SHEET_META);
+  if (!metaSheet || metaSheet.getLastRow() < 2) return;
+  var rows = metaSheet.getRange(2, 1, metaSheet.getLastRow() - 1, 2).getValues();
+  for (var i = 0; i < rows.length; i++) {
+    if (String(rows[i][0]) !== 'tjBoxesJson' || !rows[i][1]) continue;
+    var tjs = JSON.parse(String(rows[i][1]));
+    metaSheet.getRange(i + 2, 2).setValue(JSON.stringify(stripOltDistanceFromTjBoxes(tjs)));
+  }
+}
+
+function removeLegacyOltData(ss) {
+  if (!ss.getSheetByName(SHEET_CUSTOMERS)) {
+    ss.insertSheet(SHEET_CUSTOMERS);
+  }
+  removeColumnByHeader(ss, SHEET_CUSTOMERS, 'OLT To TJ (m)');
+  removeColumnByHeader(ss, SHEET_TJS, 'OLT To TJ (m)');
+  removeOltDistanceFromMetadata(ss);
+  var legacyOnuSheet = ss.getSheetByName(LEGACY_SHEET_OLT_ONUS);
+  if (legacyOnuSheet && ss.getSheets().length > 1) {
+    ss.deleteSheet(legacyOnuSheet);
+  }
+}
+
 function getDatabaseSpreadsheet() {
   var properties = PropertiesService.getScriptProperties();
   var spreadsheetId = properties.getProperty(SPREADSHEET_ID_PROPERTY);
@@ -184,6 +202,7 @@ function getDatabaseSpreadsheet() {
 }
 
 function initializeSheets(ss) {
+  removeLegacyOltData(ss);
   return {
     customers: ensureSheet(ss, SHEET_CUSTOMERS, CUSTOMER_HEADERS),
     receipts: ensureSheet(ss, SHEET_RECEIPTS, RECEIPT_HEADERS),
@@ -191,7 +210,6 @@ function initializeSheets(ss) {
     pons: ensureSheet(ss, SHEET_PONS, PON_HEADERS),
     areas: ensureSheet(ss, SHEET_AREAS, AREA_HEADERS),
     tjs: ensureSheet(ss, SHEET_TJS, TJ_HEADERS),
-    oltOnus: ensureSheet(ss, SHEET_OLT_ONUS, OLT_ONU_HEADERS),
     meta: ensureSheet(ss, SHEET_META, META_HEADERS),
   };
 }
@@ -203,7 +221,7 @@ function setup() {
   }
   PropertiesService.getScriptProperties().setProperty(SPREADSHEET_ID_PROPERTY, ss.getId());
   initializeSheets(ss);
-  return 'Initialized 8 SpeedNet database tabs in ' + ss.getName();
+  return 'Initialized 7 SpeedNet database tabs in ' + ss.getName();
 }
 
 function parseOptionalNumber(val) {
@@ -253,7 +271,6 @@ function readAllData() {
   var ponSheet = sheets.pons;
   var areaSheet = sheets.areas;
   var tjSheet = sheets.tjs;
-  var onuSheet = sheets.oltOnus;
   var metaSheet = sheets.meta;
 
   var customers = [];
@@ -263,9 +280,8 @@ function readAllData() {
     for (var i = 0; i < cRows.length; i++) {
       var r = cRows[i];
       if (!r[1] && !r[2]) continue;
-      var oltToTj = r.length > 18 ? parseOptionalNumber(r[18]) : undefined;
-      var tjDist = r.length > 19 ? parseOptionalNumber(r[19]) : undefined;
-      var lastLogout = r.length > 20 ? String(r[20] || '').trim() || undefined : undefined;
+      var tjDist = r.length > 18 ? parseOptionalNumber(r[18]) : undefined;
+      var lastLogout = r.length > 19 ? String(r[19] || '').trim() || undefined : undefined;
       var cObj = {
         id: String(r[0] || 'cust-' + (i + 1)),
         custId: String(r[1] || ''),
@@ -287,7 +303,6 @@ function readAllData() {
           r.length > 16 ? String(r[16] || '').replace(/^'+/, '').trim() || undefined : undefined,
         onuMac: r.length > 17 ? String(r[17] || '').trim() || undefined : undefined,
       };
-      if (oltToTj !== undefined) cObj.oltToTjMeters = Math.round(oltToTj);
       if (tjDist !== undefined) cObj.tjDistanceMeters = Math.round(tjDist);
       if (lastLogout) cObj.lastLogout = lastLogout;
       customers.push(cObj);
@@ -390,58 +405,14 @@ function readAllData() {
         id: String(tr[0] || 'tj-' + (t + 1)),
         ponId: String(tr[1] || ''),
         name: String(tr[2] || ''),
-        createdAt: String(tr[8] || new Date().toISOString()),
+        createdAt: String(tr[7] || new Date().toISOString()),
       };
       if (tr[3]) tObj.area = String(tr[3]);
       if (tr[4]) tObj.parentTjId = String(tr[4]);
       if (tr[5]) tObj.splitterRatio = String(tr[5]);
-      var tDist = parseOptionalNumber(tr[6]);
-      if (tDist !== undefined) tObj.oltToTjMeters = Math.round(tDist);
-      var tPower = parseOptionalNumber(tr[7]);
+      var tPower = parseOptionalNumber(tr[6]);
       if (tPower !== undefined) tObj.measuredPowerDbm = Number(tPower.toFixed(2));
       tjBoxes.push(tObj);
-    }
-  }
-
-  // Structured OLT_ONUs tab
-  var oltOnus = [];
-  if (onuSheet.getLastRow() > 1) {
-    var oRows = onuSheet.getRange(2, 1, onuSheet.getLastRow() - 1, OLT_ONU_HEADERS.length).getValues();
-    for (var o = 0; o < oRows.length; o++) {
-      var orw = oRows[o];
-      if (!orw[0] && !orw[4]) continue;
-      var oObj = {
-        id: String(orw[0] || 'onu-' + (o + 1)),
-        ponPort: String(orw[1] || 'EPON0/1'),
-        onuId: String(orw[2] || String(o + 1)),
-        macOrSn: String(orw[4] || ''),
-        status: String(orw[5] || 'Online'),
-        onuRxDbm: parseNullableNumber(orw[6]),
-        oltRxDbm: parseNullableNumber(orw[7]),
-        distanceMeters: parseNullableNumber(orw[9]),
-      };
-      if (orw[3]) oObj.onuName = String(orw[3]);
-      var txP = parseOptionalNumber(orw[8]);
-      if (txP !== undefined) oObj.txPowerDbm = txP;
-      if (orw[10]) oObj.tjNumber = String(orw[10]);
-      var oTjDist = parseOptionalNumber(orw[11]);
-      if (oTjDist !== undefined) oObj.oltToTjMeters = Math.round(oTjDist);
-      var dropDist = parseOptionalNumber(orw[12]);
-      if (dropDist !== undefined) oObj.tjDistanceMeters = Math.round(dropDist);
-      var tempC = parseOptionalNumber(orw[13]);
-      if (tempC !== undefined) oObj.temperatureC = tempC;
-      if (orw[14]) oObj.description = String(orw[14]);
-      if (orw[15]) oObj.custId = String(orw[15]);
-      if (orw[16]) oObj.pppoeUsername = String(orw[16]);
-      if (orw[17]) oObj.powerStatus = String(orw[17]);
-      if (orw[18]) oObj.uptime = String(orw[18]);
-      if (orw[19]) oObj.lastLog = String(orw[19]);
-      var upB = parseOptionalNumber(orw[20]);
-      if (upB !== undefined) oObj.uploadBytes = upB;
-      var dnB = parseOptionalNumber(orw[21]);
-      if (dnB !== undefined) oObj.downloadBytes = dnB;
-      if (orw[22]) oObj.lastUpdatedAt = String(orw[22]);
-      oltOnus.push(oObj);
     }
   }
 
@@ -502,7 +473,7 @@ function readAllData() {
 
   var resolvedPons = pons.length > 0 ? pons : metaPons;
   var resolvedAreas = areas.length > 0 ? areas : metaAreas;
-  var resolvedTjs = tjBoxes.length > 0 ? tjBoxes : metaTjs;
+  var resolvedTjs = stripOltDistanceFromTjBoxes(tjBoxes.length > 0 ? tjBoxes : metaTjs);
 
   return {
     ok: true,
@@ -514,7 +485,6 @@ function readAllData() {
       !(resolvedPons || []).length &&
       !(resolvedAreas || []).length &&
       !(resolvedTjs || []).length &&
-      oltOnus.length === 0 &&
       !metaNetworkDiagram,
     database: {
       adminClaimed: adminClaimed,
@@ -524,7 +494,6 @@ function readAllData() {
       pons: resolvedPons,
       areas: resolvedAreas,
       tjBoxes: resolvedTjs,
-      oltOnus: oltOnus,
       pushVapidKeys: metaVapidKeys,
       pushSubscriptions: metaPushSubs,
       broadcastNotifications: metaBroadcasts,
@@ -582,7 +551,6 @@ function writeAllData(db) {
         c.tjNumber || '',
         c.pppoeUsername ? "'" + String(c.pppoeUsername) : '',
         c.onuMac || '',
-        c.oltToTjMeters !== undefined && c.oltToTjMeters !== null ? Number(c.oltToTjMeters) : '',
         c.tjDistanceMeters !== undefined && c.tjDistanceMeters !== null ? Number(c.tjDistanceMeters) : '',
         c.lastLogout || '',
       ];
@@ -653,41 +621,11 @@ function writeAllData(db) {
         t.area || '',
         t.parentTjId || '',
         t.splitterRatio || '',
-        t.oltToTjMeters !== undefined && t.oltToTjMeters !== null ? Number(t.oltToTjMeters) : '',
         t.measuredPowerDbm !== undefined && t.measuredPowerDbm !== null ? Number(t.measuredPowerDbm) : '',
         t.createdAt || new Date().toISOString(),
       ];
     });
     replaceSheetRows(tjSheet, TJ_HEADERS, tjRows);
-
-    var onuRows = (db.oltOnus || []).map(function (o) {
-      return [
-        o.id || '',
-        o.ponPort || '',
-        o.onuId || '',
-        o.onuName || '',
-        o.macOrSn || '',
-        o.status || 'Online',
-        o.onuRxDbm !== undefined && o.onuRxDbm !== null ? Number(o.onuRxDbm) : '',
-        o.oltRxDbm !== undefined && o.oltRxDbm !== null ? Number(o.oltRxDbm) : '',
-        o.txPowerDbm !== undefined && o.txPowerDbm !== null ? Number(o.txPowerDbm) : '',
-        o.distanceMeters !== undefined && o.distanceMeters !== null ? Number(o.distanceMeters) : '',
-        o.tjNumber || '',
-        o.oltToTjMeters !== undefined && o.oltToTjMeters !== null ? Number(o.oltToTjMeters) : '',
-        o.tjDistanceMeters !== undefined && o.tjDistanceMeters !== null ? Number(o.tjDistanceMeters) : '',
-        o.temperatureC !== undefined && o.temperatureC !== null ? Number(o.temperatureC) : '',
-        o.description || '',
-        o.custId || '',
-        o.pppoeUsername || '',
-        o.powerStatus || '',
-        o.uptime || '',
-        o.lastLog || '',
-        o.uploadBytes !== undefined && o.uploadBytes !== null ? Number(o.uploadBytes) : '',
-        o.downloadBytes !== undefined && o.downloadBytes !== null ? Number(o.downloadBytes) : '',
-        o.lastUpdatedAt || '',
-      ];
-    });
-    replaceSheetRows(onuSheet, OLT_ONU_HEADERS, onuRows);
 
     var metaRows = [
       ['schemaVersion', SCHEMA_VERSION],

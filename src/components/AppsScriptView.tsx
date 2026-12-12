@@ -26,9 +26,9 @@ interface AppsScriptViewProps {
 const SHEET_TABS = [
   {
     name: 'Customers',
-    bengali: 'সকল গ্রাহক তালিকা (২১ কলাম)',
+    bengali: 'সকল গ্রাহক তালিকা (২০ কলাম)',
     columns:
-      'id, custId, name, mobile, packageName, netBill, balance, expDate, status, area, lastPaymentDate, lastInvoiceNo, updatedAt, newConnectionUntil, ponId, tjNumber, pppoeUsername, onuMac, oltToTjMeters, tjDistanceMeters, lastLogout',
+      'id, custId, name, mobile, packageName, netBill, balance, expDate, status, area, lastPaymentDate, lastInvoiceNo, updatedAt, newConnectionUntil, ponId, tjNumber, pppoeUsername, onuMac, tjDistanceMeters, lastLogout',
   },
   {
     name: 'Payments_Invoices',
@@ -55,18 +55,12 @@ const SHEET_TABS = [
     name: 'TJ_Splitters',
     bengali: 'TJ বক্স ও স্প্লিটার (1:4 / 1:8)',
     columns:
-      'id, ponId, name, area, parentTjId, splitterRatio, oltToTjMeters, measuredPowerDbm, coreColor, createdAt',
-  },
-  {
-    name: 'OLT_ONUs',
-    bengali: 'OLT ONU ও অপটিক্যাল তথ্য',
-    columns:
-      'id, ponPort, onuId, onuName, macOrSn, status, onuRxDbm, oltRxDbm, txPowerDbm, distanceMeters, tjNumber, custId, pppoeUsername',
+      'id, ponId, name, area, parentTjId, splitterRatio, measuredPowerDbm, coreColor, createdAt',
   },
   {
     name: 'Portal_Meta',
     bengali: 'সিস্টেম কনফিগারেশন',
-    columns: 'schemaVersion (2.1), adminClaimed, lastSyncedAt, networkDiagramJson',
+    columns: 'schemaVersion (2.2), adminClaimed, lastSyncedAt, networkDiagramJson',
   },
 ];
 
@@ -81,7 +75,7 @@ const SETUP_STEPS = [
     step: '02',
     title: 'Paste Code.gs in Apps Script',
     bengali: 'Extensions -> Apps Script-এ কোড পেস্ট করুন',
-    desc: 'Go to Extensions -> Apps Script, replace the starter code with the latest Code.gs, save, select setup() and click Run. Approve permissions; this creates/repairs all 8 tabs and headers.',
+    desc: 'Go to Extensions -> Apps Script, replace the starter code with the latest Code.gs, save, select setup() and click Run. Approve permissions; this creates/repairs all 7 tabs and headers and removes obsolete OLT sheet fields.',
   },
   {
     step: '03',
@@ -487,7 +481,7 @@ export function AppsScriptView({
           <div className="flex items-center gap-2">
             <Database className="h-4.5 w-4.5 text-emerald-600 dark:text-emerald-400" />
             <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
-              Database Health &amp; Storage Status (Schema v{dbStatus?.schemaVersion || '2.1'})
+              Database Health &amp; Storage Status (Schema v{dbStatus?.schemaVersion || '2.2'})
             </h3>
           </div>
           {dbStatus && (
@@ -582,7 +576,7 @@ export function AppsScriptView({
               <span className="hidden sm:inline">Auto-Created Google Sheet Tabs (স্বয়ংক্রিয় শিট স্ট্রাকচার)</span>
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-              Code.gs v2.1 creates/repairs these 8 structured tabs when setup() runs or data syncs.
+              Code.gs v2.2 creates/repairs these 7 structured tabs when setup() runs or data syncs.
             </p>
           </div>
         </div>
@@ -608,8 +602,8 @@ export function AppsScriptView({
           ))}
         </div>
         <p className="text-[11px] text-slate-600 dark:text-slate-400">
-          Customer PPPoE/PON mapping, OLT ONU records, and network diagram layout are synced.
-          MikroTik API passwords/tokens and live sessions are intentionally not stored in Google Sheets.
+          Customer PPPoE/PON mapping, TJ records, and network diagram layout are synced.
+          OLT ONU and OLT-to-TJ distance fields are excluded from Sheets; MikroTik API secrets are never synced.
         </p>
       </section>
 
