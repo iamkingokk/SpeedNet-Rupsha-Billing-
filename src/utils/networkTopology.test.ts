@@ -501,3 +501,152 @@ test('buildNetworkTopologyGraph builds standalone manual diagram with custom pos
   assert.equal(tjToCustEdge.coreColor, '#16a34a');
   assert.equal(tjToCustEdge.coreLabel, 'C3');
 });
+
+test('buildNetworkTopologyGraph preserves arbitrary user coordinates without shifting siblings, omits distances, and tracks Online/Offline cleanly', () => {
+  const pons: PonGroup[] = [
+    { id: 'pon-1', name: 'PON-1', createdAt: '2026-12-01T00:00:00Z' },
+  ];
+  const tjBoxes: PonTjBox[] = [
+    {
+      id: 'tj-1',
+      ponId: 'pon-1',
+      name: 'TJ-01',
+      area: 'Bazar Road',
+      oltToTjMeters: 300,
+      coreColor: 'blue',
+      createdAt: '2026-12-01T00:00:00Z',
+    },
+  ];
+  const customers: Customer[] = [
+    {
+      id: 'c-on',
+      custId: '15001',
+      name: 'Online User',
+      mobile: '01711000001',
+      packageName: '20M',
+      netBill: 600,
+      balance: 0,
+      expDate: '2026-12-25',
+      status: 'Active',
+      ponId: 'pon-1',
+      tjNumber: 'TJ-01',
+      oltToTjMeters: 300,
+      tjDistanceMeters: 80,
+      fiberCoreColor: 'green',
+      pppoeUsername: 'online_user',
+      updatedAt: '2026-12-01T00:00:00Z',
+    },
+    {
+      id: 'c-off',
+      custId: '15002',
+      name: 'Offline User',
+      mobile: '01711000002',
+      packageName: '20M',
+      netBill: 600,
+      balance: 0,
+      expDate: '2026-12-25',
+      status: 'Active',
+      ponId: 'pon-1',
+      tjNumber: 'TJ-01',
+      oltToTjMeters: 300,
+      tjDistanceMeters: 120,
+      pppoeUsername: 'offline_user',
+      updatedAt: '2026-12-01T00:00:00Z',
+    },
+  ];
+
+  const baseGraph = buildNetworkTopologyGraph({
+    customers,
+    pons,
+    tjBoxes,
+    mikrotikSessions: [
+      { id: 'mk-1', username: 'online_user', online: true, uptime: '1h' },
+      { id: 'mk-2', username: 'offline_user', online: false },
+    ],
+    referenceDate: '2026-12-10',
+    showAllOnus: true,
+  });
+
+  const oltBase = baseGraph.nodes.find((n) => n.kind === 'olt')!;
+  const custOnlineBase = baseGraph.nodes.find((n) => n.id === 'cust::c-on')!;
+  assert.ok(custOnlineBase);
+
+  // Move c-on to negative/leftward coordinates and c-off to far custom coordinates
+  const movedGraph = buildNetworkTopologyGraph({
+    customers,
+    pons,
+    tjBoxes,
+    mikrotikSessions: [
+      { id: 'mk-1', username: 'online_user', online: true, uptime: '1h' },
+      { id: 'mk-2', username: 'offline_user', online: false },
+    ],
+    networkDiagram: {
+      positions: {
+        'cust::c-on': { x: -120, y: -40 },
+        'cust::c-off': { x: 1180, y: 640 },
+      },
+    },
+    referenceDate: '2026-12-10',
+    showAllOnus: true,
+  });
+
+  const oltMoved = movedGraph.nodes.find((n) => n.kind === 'olt')!;
+  const onNode = movedGraph.nodes.find((n) => n.id === 'cust::c-on')!;
+  const offNode = movedGraph.nodes.find((n) => n.id === 'cust::c-off')!;
+  assert.equal(onNode.x, -120);
+  assert.equal(onNode.y, -40);
+  assert.equal(offNode.x, 1180);
+  assert.equal(offNode.y, 640);
+  // OLT node must NOT get shifted rightward/downward when a user is moved to negative coordinates
+  assert.equal(oltMoved.x, oltBase.x);
+  assert.equal(oltMoved.y, oltBase.y);
+
+  // Online / Offline stats, badges, and filters
+  assert.equal(movedGraph.stats.onlineCount, 1);
+  assert.equal(movedGraph.stats.offlineCount, 1);
+  assert.equal(onNode.badge, 'Online');
+  assert.equal(onNode.status, 'online');
+  assert.equal(offNode.badge, 'Offline');
+  assert.equal(offNode.status, 'critical');
+
+  // Verify NO distance strings appear anywhere on nodes or edges
+  for (const node of movedGraph.nodes) {
+    assert.equal(/\b\d+\s*(m|km)\b|from OLT/i.test(node.subtitle || ''), false);
+    assert.equal(/\b\d+\s*(m|km)\b|from OLT/i.test(node.meta || ''), false);
+  }
+  for (const edge of movedGraph.edges) {
+    assert.equal(/\b\d+\s*(m|km)\b/i.test(edge.label || ''), false);
+  }
+
+  // Filter by 'offline' and 'online'
+  const onlineOnly = buildNetworkTopologyGraph({
+    customers,
+    pons,
+    tjBoxes,
+    mikrotikSessions: [
+      { id: 'mk-1', username: 'online_user', online: true },
+      { id: 'mk-2', username: 'offline_user', online: false },
+    ],
+    referenceDate: '2026-12-10',
+    statusFilter: 'online',
+    showAllOnus: true,
+  });
+  assert.equal(onlineOnly.stats.onuCount, 1);
+  assert.equal(onlineOnly.nodes.find((n) => n.kind === 'onu')?.id, 'cust::c-on');
+
+  const offlineOnly = buildNetworkTopologyGraph({
+    customers,
+    pons,
+    tjBoxes,
+    mikrotikSessions: [
+      { id: 'mk-1', username: 'online_user', online: true },
+      { id: 'mk-2', username: 'offline_user', online: false },
+    ],
+    referenceDate: '2026-12-10',
+    statusFilter: 'offline',
+    showAllOnus: true,
+  });
+  assert.equal(offlineOnly.stats.onuCount, 1);
+  assert.equal(offlineOnly.nodes.find((n) => n.kind === 'onu')?.id, 'cust::c-off');
+});
+

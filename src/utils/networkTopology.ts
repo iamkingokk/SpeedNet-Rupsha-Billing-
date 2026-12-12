@@ -71,7 +71,7 @@ export function resolveCoreColorInfo(value?: string | null): FiberCoreColorInfo 
 
 export type TopologyNodeKind = 'olt' | 'pon' | 'tj' | 'onu' | 'more';
 export type TopologyVisualStatus = 'online' | 'warning' | 'critical' | 'neutral';
-export type TopologyStatusFilter = 'all' | 'online' | 'weak' | 'critical' | 'alerts';
+export type TopologyStatusFilter = 'all' | 'online' | 'offline' | 'weak' | 'critical' | 'alerts';
 
 export interface TopologyOltPayload {
   label: string;
@@ -230,6 +230,7 @@ export interface NetworkTopologyGraph {
     tjCount: number;
     onuCount: number;
     onlineCount: number;
+    offlineCount: number;
     weakCount: number;
     criticalCount: number;
     alertCount: number;
@@ -304,17 +305,6 @@ const MARGIN_Y = 42;
 function extractTrailingNumber(label: string): number | null {
   const m = label.trim().match(/(\d+)\s*$/);
   return m ? Number(m[1]) : null;
-}
-
-function formatCompactMetersShort(meters: number | null | undefined): string {
-  if (meters === null || meters === undefined || !Number.isFinite(meters) || meters < 0) {
-    return '';
-  }
-  const rounded = Math.round(meters);
-  if (rounded >= 1000) {
-    return `${(rounded / 1000).toFixed(2)}km`;
-  }
-  return `${rounded}m`;
 }
 
 function getGapAfterSibling(prev: InternalTreeNode, next: InternalTreeNode): number {
@@ -600,7 +590,9 @@ export function buildNetworkTopologyGraph(
       branchByPonPort.get(row.onu.ponPort);
     if (!bucket) continue;
 
-    let visualStatus: TopologyVisualStatus = 'online';
+    const isOnuOnline =
+      row.pppoeOnline !== null ? Boolean(row.pppoeOnline) : row.onu.status === 'Online';
+    let visualStatus: TopologyVisualStatus = isOnuOnline ? 'online' : 'critical';
     if (
       row.onu.status === 'LOS' ||
       row.onu.status === 'Offline' ||
@@ -609,7 +601,7 @@ export function buildNetworkTopologyGraph(
       row.signalHealth.level === 'high'
     ) {
       visualStatus = 'critical';
-    } else if (row.signalHealth.level === 'weak') {
+    } else if (isOnuOnline && row.signalHealth.level === 'weak') {
       visualStatus = 'warning';
     }
 
@@ -625,15 +617,8 @@ export function buildNetworkTopologyGraph(
       onuId: row.onu.onuId,
       macOrSn: row.onu.macOrSn,
       pppoeUsername: row.pppoeUsername,
-      statusLabel:
-        row.onu.status === 'Online'
-          ? row.signalHealth.level === 'weak'
-            ? 'Weak Signal'
-            : row.signalHealth.level === 'critical' || row.signalHealth.level === 'high'
-              ? row.signalHealth.label
-              : 'Online'
-          : row.onu.status,
-      onuStatus: row.onu.status,
+      statusLabel: isOnuOnline ? 'Online' : 'Offline',
+      onuStatus: isOnuOnline ? 'Online' : row.onu.status,
       onuRxDbm: row.onu.onuRxDbm ?? row.matchedCustomer?.manualPowerDbm ?? null,
       oltRxDbm: row.onu.oltRxDbm,
       manualPowerDbm: row.matchedCustomer?.manualPowerDbm ?? null,
@@ -691,31 +676,15 @@ export function buildNetworkTopologyGraph(
         : null;
     const signalHealth = classifyOpticalSignal(manualDbm);
 
-    const visualStatus: TopologyVisualStatus =
-      liveAcc === 'Expired' ||
-      c.status === 'Disabled' ||
-      matchedSession?.online === false ||
-      signalHealth.level === 'critical' ||
-      signalHealth.level === 'high'
-        ? 'critical'
-        : liveAcc === 'Expiring Soon' || signalHealth.level === 'weak'
-          ? 'warning'
-          : matchedSession?.online || signalHealth.level === 'good'
-            ? 'online'
-            : 'neutral';
+    const isSessionOnline = Boolean(matchedSession?.online);
+    const visualStatus: TopologyVisualStatus = isSessionOnline ? 'online' : 'critical';
 
     const totalDist =
       c.oltToTjMeters !== undefined && c.tjDistanceMeters !== undefined
         ? c.oltToTjMeters + c.tjDistanceMeters
         : c.oltToTjMeters ?? c.tjDistanceMeters ?? null;
 
-    const leafStatusLabel = matchedSession
-      ? matchedSession.online
-        ? 'Online'
-        : 'Offline'
-      : manualDbm !== null
-        ? signalHealth.label
-        : liveAcc;
+    const leafStatusLabel = isSessionOnline ? 'Online' : 'Offline';
 
     const leaf: TopologyOnuPayload = {
       key: `cust::${c.id}`,
@@ -728,7 +697,7 @@ export function buildNetworkTopologyGraph(
       macOrSn: c.onuMac,
       pppoeUsername: c.pppoeUsername || c.custId,
       statusLabel: leafStatusLabel,
-      onuStatus: matchedSession ? (matchedSession.online ? 'Online' : 'Offline') : 'Pending',
+      onuStatus: isSessionOnline ? 'Online' : 'Offline',
       onuRxDbm: manualDbm,
       oltRxDbm: null,
       manualPowerDbm: manualDbm,
@@ -780,8 +749,13 @@ export function buildNetworkTopologyGraph(
     const vis =
       (leaf as TopologyOnuPayload & { _visualStatus?: TopologyVisualStatus })._visualStatus ||
       'neutral';
+    const isLeafOnline =
+      leaf.onuStatus === 'Online' || leaf.pppoeOnline === true || (!lr && vis === 'online');
     if (statusFilter === 'online') {
-      return leaf.onuStatus === 'Online' || (!lr && vis === 'online');
+      return isLeafOnline;
+    }
+    if (statusFilter === 'offline') {
+      return !isLeafOnline;
     }
     if (statusFilter === 'weak') {
       return leaf.signalLevel === 'weak';
@@ -986,6 +960,7 @@ export function buildNetworkTopologyGraph(
   let visibleTjCount = 0;
   let visiblePonCount = 0;
   let visibleOnlineCount = 0;
+  let visibleOfflineCount = 0;
   let visibleWeakCount = 0;
   let visibleCriticalCount = 0;
 
@@ -1131,7 +1106,7 @@ export function buildNetworkTopologyGraph(
       leaf: TopologyOnuPayload,
       parentId: string,
       ancestors: string[],
-      edgeDistMeters: number | null
+      _edgeDistMeters: number | null
     ): InternalTreeNode {
       const lr = leaf.ledgerRow;
       const vis: TopologyVisualStatus =
@@ -1145,11 +1120,9 @@ export function buildNetworkTopologyGraph(
       const shortTitle = displayName;
 
       const dBmText = leaf.onuRxDbm !== null ? formatDbm(leaf.onuRxDbm) : '';
-      const distText = formatCompactMetersShort(leaf.totalOltToUserMeters);
       const coreInfo = resolveCoreColorInfo(leaf.fiberCoreColor);
       const telemetrySummary = [
         dBmText,
-        distText,
         coreInfo ? `${coreInfo.shortLabel} ${coreInfo.name}` : '',
       ]
         .filter(Boolean)
@@ -1157,7 +1130,9 @@ export function buildNetworkTopologyGraph(
       const pppoeDisplay =
         leaf.pppoeUsername || leaf.customer?.custId || leaf.macOrSn || leaf.statusLabel;
       const subtitle = pppoeDisplay;
-      const metaSummary = telemetrySummary || leaf.statusLabel;
+      const isLeafOnline =
+        leaf.onuStatus === 'Online' || leaf.pppoeOnline === true || (!lr && vis === 'online');
+      const metaSummary = telemetrySummary || (isLeafOnline ? 'Online' : 'Offline');
 
       const matched = buildTextMatchesQuery(
         [
@@ -1176,8 +1151,10 @@ export function buildNetworkTopologyGraph(
       );
 
       visibleOnuCount += 1;
-      if (leaf.onuStatus === 'Online' || leaf.pppoeOnline === true || (!lr && vis === 'online')) {
+      if (isLeafOnline) {
         visibleOnlineCount += 1;
+      } else {
+        visibleOfflineCount += 1;
       }
       if (leaf.signalLevel === 'weak') {
         visibleWeakCount += 1;
@@ -1185,11 +1162,7 @@ export function buildNetworkTopologyGraph(
         visibleCriticalCount += 1;
       }
 
-      const edgeDist = formatCompactMetersShort(edgeDistMeters);
-      const edgeLabelParts = [
-        coreInfo?.shortLabel,
-        edgeDist ? `+${edgeDist}` : '',
-      ].filter(Boolean);
+      const edgeLabelParts = [coreInfo?.shortLabel].filter(Boolean);
 
       return {
         id: leaf.key,
@@ -1200,7 +1173,7 @@ export function buildNetworkTopologyGraph(
         title: shortTitle,
         subtitle,
         meta: metaSummary,
-        badge: leaf.onuStatus === 'LOS' ? 'LOS' : leaf.onuStatus === 'DyingGasp' ? 'PWR' : undefined,
+        badge: isLeafOnline ? 'Online' : 'Offline',
         status: vis,
         hasCollapsibleChildren: false,
         matchesSearch: matched,
@@ -1360,27 +1333,22 @@ export function buildNetworkTopologyGraph(
       const titleLabel = grp.splitterRatio
         ? `${grp.name} (${grp.splitterRatio})`
         : grp.name;
-      const distShort = formatCompactMetersShort(grp.oltToTjMeters);
       const dbmShort = bestDbm !== null ? formatDbm(bestDbm) : '';
       const areaShort = grp.area || '';
-      const subParts = [areaShort, dbmShort || distShort].filter(Boolean);
+      const subParts = [areaShort, dbmShort].filter(Boolean);
       const subtitle =
         subParts.length > 0 ? subParts.join(' · ') : 'Optical TJ / Splitter';
-      const metaParts = [
-        distShort ? `${distShort} from OLT` : '',
-        coreInfo ? `${coreInfo.shortLabel} ${coreInfo.name}` : '',
-      ].filter(Boolean);
 
       visibleTjCount += 1;
 
       const tjOnlineCount = grp.directLeaves.filter(
         (l) => l.onuStatus === 'Online' || l.pppoeOnline === true
       ).length;
-      const tjOfflineCount = grp.directLeaves.filter(
-        (l) =>
-          l.pppoeOnline === false ||
-          (l.onuStatus && l.onuStatus !== 'Online' && l.onuStatus !== 'Pending')
-      ).length;
+      const tjOfflineCount = grp.directLeaves.length - tjOnlineCount;
+      const metaParts = [
+        grp.directLeaves.length > 0 ? `${tjOnlineCount} Online · ${tjOfflineCount} Offline` : '',
+        coreInfo ? `${coreInfo.shortLabel} ${coreInfo.name}` : '',
+      ].filter(Boolean);
 
       const tjPayload: TopologyTjPayload = {
         tjKey: tjNodeId,
@@ -1414,7 +1382,7 @@ export function buildNetworkTopologyGraph(
         [grp.name, grp.area, grp.splitterRatio, coreInfo?.name, bucket.ponName, bucket.ponPort],
         qLower
       );
-      const tjEdgeLabel = [coreInfo?.shortLabel, distShort].filter(Boolean).join(' · ') || undefined;
+      const tjEdgeLabel = coreInfo?.shortLabel || undefined;
 
       return {
         id: tjNodeId,
@@ -1641,7 +1609,7 @@ export function buildNetworkTopologyGraph(
   const edges: TopologyEdge[] = [];
   collectNodesAndEdges(oltNode, nodes, edges);
 
-  // Apply persisted manual node coordinates if configured, and keep everything inside clean margins
+  // Apply persisted manual node coordinates verbatim so dragged nodes never displace siblings
   const positionOverrides = networkDiagram?.positions || {};
   let hasPositionOverrides = false;
   for (const n of nodes) {
@@ -1654,46 +1622,46 @@ export function buildNetworkTopologyGraph(
   }
 
   if (hasPositionOverrides && nodes.length > 0) {
-    let minNodeX = Infinity;
-    let minNodeY = Infinity;
-    for (const n of nodes) {
-      if (n.x < minNodeX) minNodeX = n.x;
-      if (n.y < minNodeY) minNodeY = n.y;
-    }
-    const shiftX = minNodeX < MARGIN_X ? MARGIN_X - minNodeX : 0;
-    const shiftY = minNodeY < MARGIN_Y ? MARGIN_Y - minNodeY : 0;
-    if (shiftX !== 0 || shiftY !== 0) {
-      for (const n of nodes) {
-        n.x = Math.round(n.x + shiftX);
-        n.y = Math.round(n.y + shiftY);
-      }
-    }
-
     const nodeLookup = new Map<string, TopologyNode>();
     for (const n of nodes) nodeLookup.set(n.id, n);
     for (const edge of edges) {
       const fromNode = nodeLookup.get(edge.fromId);
       const toNode = nodeLookup.get(edge.toId);
       if (!fromNode || !toNode) continue;
-      edge.x1 = Math.round(fromNode.x + fromNode.width);
-      edge.y1 = Math.round(fromNode.y + fromNode.height / 2);
-      edge.x2 = Math.round(toNode.x);
-      edge.y2 = Math.round(toNode.y + toNode.height / 2);
-      const span = Math.abs(edge.x2 - edge.x1);
-      const deltaX = Math.max(28, span * 0.52);
-      edge.pathD = `M ${edge.x1} ${edge.y1} C ${Math.round(edge.x1 + deltaX)} ${edge.y1}, ${Math.round(edge.x2 - deltaX)} ${edge.y2}, ${edge.x2} ${edge.y2}`;
+      const placedLeft = toNode.x + toNode.width * 0.45 < fromNode.x;
+      if (placedLeft) {
+        edge.x1 = Math.round(fromNode.x);
+        edge.y1 = Math.round(fromNode.y + fromNode.height / 2);
+        edge.x2 = Math.round(toNode.x + toNode.width);
+        edge.y2 = Math.round(toNode.y + toNode.height / 2);
+        const span = Math.abs(edge.x1 - edge.x2);
+        const deltaX = Math.max(28, span * 0.52);
+        edge.pathD = `M ${edge.x1} ${edge.y1} C ${Math.round(edge.x1 - deltaX)} ${edge.y1}, ${Math.round(edge.x2 + deltaX)} ${edge.y2}, ${edge.x2} ${edge.y2}`;
+      } else {
+        edge.x1 = Math.round(fromNode.x + fromNode.width);
+        edge.y1 = Math.round(fromNode.y + fromNode.height / 2);
+        edge.x2 = Math.round(toNode.x);
+        edge.y2 = Math.round(toNode.y + toNode.height / 2);
+        const span = Math.abs(edge.x2 - edge.x1);
+        const deltaX = Math.max(28, span * 0.52);
+        edge.pathD = `M ${edge.x1} ${edge.y1} C ${Math.round(edge.x1 + deltaX)} ${edge.y1}, ${Math.round(edge.x2 - deltaX)} ${edge.y2}, ${edge.x2} ${edge.y2}`;
+      }
     }
   }
 
+  let minX = 0;
+  let minY = 0;
   let maxX = MARGIN_X + oltNode.width;
   let maxY = MARGIN_Y + oltNode.height;
   for (const n of nodes) {
-    maxX = Math.max(maxX, n.x + n.width);
-    maxY = Math.max(maxY, n.y + n.height);
+    minX = Math.min(minX, n.x - MARGIN_X);
+    minY = Math.min(minY, n.y - MARGIN_Y);
+    maxX = Math.max(maxX, n.x + n.width + MARGIN_X);
+    maxY = Math.max(maxY, n.y + n.height + MARGIN_Y);
   }
 
-  const width = Math.max(640, maxX + MARGIN_X);
-  const height = Math.max(400, maxY + MARGIN_Y);
+  const width = Math.max(640, maxX - minX);
+  const height = Math.max(400, maxY - minY);
 
   const matchingNodeIds = nodes.filter((n) => n.matchesSearch).map((n) => n.id);
 
@@ -1701,10 +1669,10 @@ export function buildNetworkTopologyGraph(
     nodes,
     edges,
     bounds: {
-      minX: 0,
-      minY: 0,
-      maxX: width,
-      maxY: height,
+      minX,
+      minY,
+      maxX,
+      maxY,
       width,
       height,
     },
@@ -1715,6 +1683,7 @@ export function buildNetworkTopologyGraph(
       tjCount: visibleTjCount,
       onuCount: visibleOnuCount,
       onlineCount: visibleOnlineCount,
+      offlineCount: visibleOfflineCount,
       weakCount: visibleWeakCount,
       criticalCount: visibleCriticalCount,
       alertCount: summary.totals.activeAlerts,

@@ -1215,7 +1215,9 @@ export default function App() {
                     employee.permissions.customers ? handleUpdateCustomer : undefined
                   }
                   onAssignCustomers={
-                    employee.permissions.pon ? handleAssignCustomersToPon : undefined
+                    employee.permissions.pon || employee.permissions.networkDiagram
+                      ? handleAssignCustomersToPon
+                      : undefined
                   }
                   onOpenPonView={
                     employee.permissions.pon ? () => selectSection('pon') : undefined

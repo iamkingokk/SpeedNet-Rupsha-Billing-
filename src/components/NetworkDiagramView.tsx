@@ -22,7 +22,6 @@ import {
   RefreshCw,
   RotateCcw,
   Router,
-  Ruler,
   Save,
   Search,
   Server,
@@ -53,7 +52,7 @@ import {
   getDaysUntilExpiry,
   sanitizePhoneForTel,
 } from '../utils/billing';
-import { formatBytesCompact, formatDbm, formatDistanceMeters } from '../utils/network';
+import { formatBytesCompact, formatDbm } from '../utils/network';
 import {
   buildNetworkTopologyGraph,
   FIBER_CORE_COLORS,
@@ -238,14 +237,17 @@ export function NetworkDiagramView({
   const [searchCursor, setSearchCursor] = useState(0);
   const [showPonLayer, setShowPonLayer] = useState(true);
   const [showCableLabels, setShowCableLabels] = useState(true);
-  const [showAllOnus, setShowAllOnus] = useState(false);
+  const [showAllOnus, setShowAllOnus] = useState(true);
   const [collapsedNodeIds, setCollapsedNodeIds] = useState<string[]>([]);
   const [expandedOverflowBranchIds, setExpandedOverflowBranchIds] = useState<string[]>([]);
   const [syncing, setSyncing] = useState(false);
 
-  // Manual Arrange / Drag-and-Drop layout state
-  const [arrangeMode, setArrangeMode] = useState(false);
+  // Manual Arrange / Drag-and-Drop layout state (enabled by default for immediate free arrangement)
+  const [arrangeMode, setArrangeMode] = useState(true);
   const [draftPositions, setDraftPositions] = useState<Record<string, DiagramNodePosition>>({});
+  const draftPositionsRef = useRef<Record<string, DiagramNodePosition>>({});
+  const draftSeqRef = useRef<Record<string, number>>({});
+  const saveSeqCounterRef = useRef(0);
   const [savingLayout, setSavingLayout] = useState(false);
   const [coreLegendOpen, setCoreLegendOpen] = useState(false);
 
@@ -253,11 +255,12 @@ export function NetworkDiagramView({
   const [zoom, setZoom] = useState<number>(0.88);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 32, y: 36 });
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
-    width: 960,
-    height: 600,
+    width: 0,
+    height: 0,
   });
   const [isPanning, setIsPanning] = useState(false);
   const [hasAutoFit, setHasAutoFit] = useState(false);
+  const autoFitNodeCountRef = useRef(0);
 
   // Interaction state
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
@@ -271,7 +274,6 @@ export function NetworkDiagramView({
   const [tjArea, setTjArea] = useState('');
   const [tjParentId, setTjParentId] = useState('');
   const [tjRatio, setTjRatio] = useState('1:8');
-  const [tjOltDist, setTjOltDist] = useState('');
   const [tjMeasuredPower, setTjMeasuredPower] = useState('');
   const [tjCoreColor, setTjCoreColor] = useState('');
   const [tjSaving, setTjSaving] = useState(false);
@@ -300,8 +302,6 @@ export function NetworkDiagramView({
   const [editPonId, setEditPonId] = useState('');
   const [editArea, setEditArea] = useState('');
   const [editTjNumber, setEditTjNumber] = useState('');
-  const [editOltToTj, setEditOltToTj] = useState('');
-  const [editTjToUser, setEditTjToUser] = useState('');
   const [editManualPowerDbm, setEditManualPowerDbm] = useState('');
   const [editFiberCoreColor, setEditFiberCoreColor] = useState('');
   const [editLinkDownSms, setEditLinkDownSms] = useState(false);
@@ -315,22 +315,20 @@ export function NetworkDiagramView({
   const [ponSaving, setPonSaving] = useState(false);
   const [ponError, setPonError] = useState<string | null>(null);
 
-  // Assign Customers to TJ modal state
+  // Assign Customers to PON / TJ modal state
   const [assignModalOpen, setAssignModalOpen] = useState(false);
   const [assignPonId, setAssignPonId] = useState('');
   const [assignTjName, setAssignTjName] = useState('');
+  const [assignCustomTjMode, setAssignCustomTjMode] = useState(false);
   const [assignAreaName, setAssignAreaName] = useState('');
-  const [assignOltToTj, setAssignOltToTj] = useState('');
-  const [assignTjDist, setAssignTjDist] = useState('');
+  const [assignPowerDbm, setAssignPowerDbm] = useState('');
+  const [assignCoreColor, setAssignCoreColor] = useState('');
   const [assignSearch, setAssignSearch] = useState('');
   const [assignSelectedIds, setAssignSelectedIds] = useState<Set<string>>(new Set());
   const [assignSaving, setAssignSaving] = useState(false);
   const [assignError, setAssignError] = useState<string | null>(null);
   const [tjUserSearch, setTjUserSearch] = useState('');
-
-  useEffect(() => {
-    setDraftPositions({});
-  }, [networkDiagram?.positions]);
+  const [ponUserSearch, setPonUserSearch] = useState('');
 
   const effectivePositions = useMemo(
     () => ({
@@ -339,6 +337,9 @@ export function NetworkDiagramView({
     }),
     [draftPositions, networkDiagram?.positions]
   );
+
+  const effectivePositionsRef = useRef<Record<string, DiagramNodePosition>>(effectivePositions);
+  effectivePositionsRef.current = effectivePositions;
 
   const areaOptions = useMemo(
     () => collectUniqueAreaOptions({ customers, areas, tjBoxes, pons }),
@@ -394,6 +395,65 @@ export function NetworkDiagramView({
     ]
   );
 
+  const statusPillStats = useMemo(() => {
+    if (statusFilter === 'all') {
+      return {
+        onlineCount: graph.stats.onlineCount,
+        offlineCount: graph.stats.offlineCount,
+      };
+    }
+    const baseGraph = buildNetworkTopologyGraph({
+      customers,
+      pons,
+      areas,
+      tjBoxes,
+      mikrotikSessions,
+      oltOnus,
+      networkDiagram: {
+        oltLabel: networkDiagram?.oltLabel,
+        oltPowerDbm: networkDiagram?.oltPowerDbm,
+        positions: effectivePositions,
+      },
+      networkSummary,
+      referenceDate,
+      ponFilter,
+      areaFilter,
+      statusFilter: 'all',
+      searchQuery,
+      collapsedNodeIds,
+      expandedOverflowBranchIds,
+      showAllOnus,
+      showPonLayer,
+      maxOnusPerBranch: 6,
+    });
+    return {
+      onlineCount: baseGraph.stats.onlineCount,
+      offlineCount: baseGraph.stats.offlineCount,
+    };
+  }, [
+    areaFilter,
+    areas,
+    collapsedNodeIds,
+    customers,
+    effectivePositions,
+    expandedOverflowBranchIds,
+    graph.stats.offlineCount,
+    graph.stats.onlineCount,
+    mikrotikSessions,
+    networkDiagram?.oltLabel,
+    networkDiagram?.oltPowerDbm,
+    networkSummary,
+    oltOnus,
+    ponFilter,
+    pons,
+    referenceDate,
+    searchQuery,
+    showAllOnus,
+    showPonLayer,
+    statusFilter,
+    tjBoxes,
+  ]);
+
   const nodeMap = useMemo(() => {
     const map = new Map<string, TopologyNode>();
     for (const n of graph.nodes) map.set(n.id, n);
@@ -440,21 +500,45 @@ export function NetworkDiagramView({
       const nextZoom = Math.max(0.32, Math.min(1.08, Math.min(scaleX, scaleY)));
       const contentW = graph.bounds.width * nextZoom;
       const contentH = graph.bounds.height * nextZoom;
-      const nextX = (targetWidth - contentW) / 2;
-      const nextY = (targetHeight - contentH) / 2;
+      const nextX = (targetWidth - contentW) / 2 - graph.bounds.minX * nextZoom;
+      const nextY = (targetHeight - contentH) / 2 - graph.bounds.minY * nextZoom;
       setZoom(Number(nextZoom.toFixed(3)));
       setPan({ x: Math.round(nextX), y: Math.round(nextY) });
     },
-    [graph.bounds.height, graph.bounds.width, viewportSize.height, viewportSize.width]
+    [
+      graph.bounds.height,
+      graph.bounds.minX,
+      graph.bounds.minY,
+      graph.bounds.width,
+      viewportSize.height,
+      viewportSize.width,
+    ]
   );
 
-  // Auto-fit once on initial mount when bounds/size stabilize
+  // Auto-fit once viewport is measured and populated topology data is available
   useEffect(() => {
-    if (!hasAutoFit && viewportSize.width > 100 && graph.nodes.length > 0) {
+    if (viewportSize.width <= 100 || graph.nodes.length === 0) return;
+    const hasLoadedData =
+      pons.length > 0 || customers.length > 0 || tjBoxes.length > 0 || oltOnus.length > 0;
+    if (
+      !hasAutoFit ||
+      (hasLoadedData && autoFitNodeCountRef.current <= 1 && graph.nodes.length > 1)
+    ) {
       fitView(viewportSize.width, viewportSize.height);
       setHasAutoFit(true);
+      autoFitNodeCountRef.current = graph.nodes.length;
     }
-  }, [fitView, graph.nodes.length, hasAutoFit, viewportSize.height, viewportSize.width]);
+  }, [
+    customers.length,
+    fitView,
+    graph.nodes.length,
+    hasAutoFit,
+    oltOnus.length,
+    pons.length,
+    tjBoxes.length,
+    viewportSize.height,
+    viewportSize.width,
+  ]);
 
   const centerOnNode = useCallback(
     (node: TopologyNode, minZoomLevel = 0.85) => {
@@ -621,11 +705,16 @@ export function NetworkDiagramView({
       nodeDragRef.current.moved = true;
     }
     if (!nodeDragRef.current.moved) return;
-    const nextX = Math.max(12, Math.round(nodeDragRef.current.origX + rawDx / zoom));
-    const nextY = Math.max(12, Math.round(nodeDragRef.current.origY + rawDy / zoom));
+    const nextX = Math.round(nodeDragRef.current.origX + rawDx / zoom);
+    const nextY = Math.round(nodeDragRef.current.origY + rawDy / zoom);
+    const nextPos = { x: nextX, y: nextY };
+    draftPositionsRef.current = {
+      ...draftPositionsRef.current,
+      [node.id]: nextPos,
+    };
     setDraftPositions((prev) => ({
       ...prev,
-      [node.id]: { x: nextX, y: nextY },
+      [node.id]: nextPos,
     }));
   }
 
@@ -641,23 +730,50 @@ export function NetworkDiagramView({
       handleSelectNode(node);
       return;
     }
-    const nextX = Math.max(12, Math.round(origX + (e.clientX - startX) / zoom));
-    const nextY = Math.max(12, Math.round(origY + (e.clientY - startY) / zoom));
+    const nextX = Math.round(origX + (e.clientX - startX) / zoom);
+    const nextY = Math.round(origY + (e.clientY - startY) / zoom);
+    const nextPos = { x: nextX, y: nextY };
+    saveSeqCounterRef.current += 1;
+    const seq = saveSeqCounterRef.current;
+    draftSeqRef.current[node.id] = seq;
+    draftPositionsRef.current = {
+      ...draftPositionsRef.current,
+      [node.id]: nextPos,
+    };
+    setDraftPositions((prev) => ({
+      ...prev,
+      [node.id]: nextPos,
+    }));
+
     if (onSaveDiagramConfig) {
+      const mergedPositions: Record<string, DiagramNodePosition> = {
+        ...effectivePositionsRef.current,
+        ...draftPositionsRef.current,
+        [node.id]: nextPos,
+      };
       setSavingLayout(true);
       void onSaveDiagramConfig({
-        positions: {
-          ...(networkDiagram?.positions || {}),
-          ...draftPositions,
-          [node.id]: { x: nextX, y: nextY },
-        },
-      }).finally(() => setSavingLayout(false));
+        positions: mergedPositions,
+      })
+        .then(() => {
+          const nextDraft = { ...draftPositionsRef.current };
+          for (const key of Object.keys(nextDraft)) {
+            if ((draftSeqRef.current[key] ?? 0) <= seq) {
+              delete nextDraft[key];
+            }
+          }
+          draftPositionsRef.current = nextDraft;
+          setDraftPositions(nextDraft);
+        })
+        .finally(() => setSavingLayout(false));
     }
   }
 
   async function handleResetLayout() {
     if (!onSaveDiagramConfig) return;
     setSavingLayout(true);
+    draftPositionsRef.current = {};
+    draftSeqRef.current = {};
     setDraftPositions({});
     try {
       await onSaveDiagramConfig({ positions: {} }, 'Diagram layout reset to automatic tree.');
@@ -678,6 +794,7 @@ export function NetworkDiagramView({
     setPonEditOpen(false);
     setEditError(null);
     setTjUserSearch('');
+    setPonUserSearch('');
     if (node.kind === 'olt' && node.oltData) {
       setOltLabelInput(node.oltData.label || networkDiagram?.oltLabel || 'OLT-01');
       setOltPowerInput(
@@ -701,8 +818,6 @@ export function NetworkDiagramView({
       setEditPonId(o.ponId || pons[0]?.id || '');
       setEditArea(o.area || '');
       setEditTjNumber(o.tjLabel || '');
-      setEditOltToTj(o.oltToTjMeters !== null ? String(o.oltToTjMeters) : '');
-      setEditTjToUser(o.tjDistanceMeters !== null ? String(o.tjDistanceMeters) : '');
       setEditManualPowerDbm(
         o.manualPowerDbm !== null && o.manualPowerDbm !== undefined
           ? String(o.manualPowerDbm)
@@ -729,7 +844,6 @@ export function NetworkDiagramView({
     setTjArea(presetArea || (areaFilter !== 'all' && areaFilter !== '__none__' ? areaFilter : ''));
     setTjParentId(presetParentTjId || '');
     setTjRatio('1:8');
-    setTjOltDist('');
     setTjMeasuredPower('');
     setTjCoreColor('');
     setTjError(null);
@@ -743,7 +857,6 @@ export function NetworkDiagramView({
     setTjArea(tj.area || '');
     setTjParentId(tj.parentTjId || '');
     setTjRatio(tj.splitterRatio || '');
-    setTjOltDist(tj.oltToTjMeters !== undefined ? String(tj.oltToTjMeters) : '');
     setTjMeasuredPower(
       tj.measuredPowerDbm !== undefined && tj.measuredPowerDbm !== null
         ? String(tj.measuredPowerDbm)
@@ -766,9 +879,6 @@ export function NetworkDiagramView({
       setTjError('TJ / Splitter name is required (e.g. TJ-01).');
       return;
     }
-    const parsedDist = tjOltDist.trim() ? Number(tjOltDist.trim()) : Number.NaN;
-    const validDist =
-      Number.isFinite(parsedDist) && parsedDist >= 0 ? Math.round(parsedDist) : undefined;
     const parsedPower = tjMeasuredPower.trim() ? Number(tjMeasuredPower.trim()) : Number.NaN;
     const validPower =
       Number.isFinite(parsedPower) && parsedPower >= -60 && parsedPower <= 15
@@ -784,7 +894,6 @@ export function NetworkDiagramView({
           area: tjArea.trim() || '',
           parentTjId: tjParentId.trim() || null,
           splitterRatio: tjRatio.trim() || null,
-          oltToTjMeters: validDist !== undefined ? validDist : null,
           measuredPowerDbm: validPower !== undefined ? validPower : null,
           coreColor: tjCoreColor.trim() || null,
         });
@@ -795,7 +904,6 @@ export function NetworkDiagramView({
           ...(tjArea.trim() ? { area: tjArea.trim() } : {}),
           ...(tjParentId.trim() ? { parentTjId: tjParentId.trim() } : {}),
           ...(tjRatio.trim() ? { splitterRatio: tjRatio.trim() } : {}),
-          ...(validDist !== undefined ? { oltToTjMeters: validDist } : {}),
           ...(validPower !== undefined ? { measuredPowerDbm: validPower } : {}),
           ...(tjCoreColor.trim() ? { coreColor: tjCoreColor.trim() } : {}),
         });
@@ -859,8 +967,6 @@ export function NetworkDiagramView({
     if (!onUpdateCustomer) return;
 
     const c = selectedNode.onuData.customer;
-    const parsedOltToTj = editOltToTj.trim() ? Number(editOltToTj.trim()) : null;
-    const parsedTjToUser = editTjToUser.trim() ? Number(editTjToUser.trim()) : null;
     const parsedPower = editManualPowerDbm.trim() ? Number(editManualPowerDbm.trim()) : null;
     const validPower =
       parsedPower !== null && Number.isFinite(parsedPower) && parsedPower >= -60 && parsedPower <= 20
@@ -882,14 +988,6 @@ export function NetworkDiagramView({
         ponId: editPonId || '',
         area: editArea.trim() || '',
         tjNumber: formatTjLabel(editTjNumber) || '',
-        oltToTjMeters:
-          parsedOltToTj !== null && Number.isFinite(parsedOltToTj)
-            ? Math.round(parsedOltToTj)
-            : null,
-        tjDistanceMeters:
-          parsedTjToUser !== null && Number.isFinite(parsedTjToUser)
-            ? Math.round(parsedTjToUser)
-            : null,
         pppoeUsername: c.pppoeUsername,
         onuMac: c.onuMac,
         manualPowerDbm: validPower,
@@ -935,21 +1033,30 @@ export function NetworkDiagramView({
     }
   }
 
-  function openAssignToTjModal(params: {
-    ponId: string;
-    tjName: string;
+  function openAssignToPonOrTjModal(params?: {
+    ponId?: string | null;
+    tjName?: string;
     area?: string;
-    oltToTjMeters?: number | null;
   }) {
-    setAssignPonId(params.ponId);
-    setAssignTjName(params.tjName);
-    setAssignAreaName(params.area || '');
-    setAssignOltToTj(
-      params.oltToTjMeters !== null && params.oltToTjMeters !== undefined
-        ? String(params.oltToTjMeters)
-        : ''
-    );
-    setAssignTjDist('');
+    const resolvedPon =
+      (params?.ponId && pons.some((p) => p.id === params.ponId) ? params.ponId : '') ||
+      (ponFilter !== 'all'
+        ? graph.ponOptions.find((p) => p.id === ponFilter || p.portalPonId === ponFilter)
+            ?.portalPonId || ''
+        : '') ||
+      pons[0]?.id ||
+      '';
+    const ponTjs = resolvedPon ? getTjsForPon(tjBoxes, resolvedPon) : [];
+    const presetTj = params?.tjName?.trim() || '';
+    const matchedSavedTj = presetTj
+      ? ponTjs.find((t) => t.name.toLowerCase() === presetTj.toLowerCase())
+      : undefined;
+    setAssignPonId(resolvedPon);
+    setAssignTjName(matchedSavedTj ? matchedSavedTj.name : presetTj);
+    setAssignCustomTjMode(Boolean(presetTj) && ponTjs.length > 0 && !matchedSavedTj);
+    setAssignAreaName(params?.area || matchedSavedTj?.area || '');
+    setAssignPowerDbm('');
+    setAssignCoreColor('');
     setAssignSearch('');
     setAssignSelectedIds(new Set());
     setAssignError(null);
@@ -959,12 +1066,19 @@ export function NetworkDiagramView({
   async function handleSaveAssignToTjModal(e: React.FormEvent) {
     e.preventDefault();
     if (!onAssignCustomers) return;
-    if (assignSelectedIds.size === 0) {
-      setAssignError('Select at least 1 customer to connect to this TJ.');
+    if (!assignPonId) {
+      setAssignError('Please select a PON first.');
       return;
     }
-    const trunk = assignOltToTj.trim() ? Number(assignOltToTj.trim()) : undefined;
-    const drop = assignTjDist.trim() ? Number(assignTjDist.trim()) : undefined;
+    if (assignSelectedIds.size === 0) {
+      setAssignError('Select at least 1 customer to assign to this PON.');
+      return;
+    }
+    const parsedPower = assignPowerDbm.trim() ? Number(assignPowerDbm.trim()) : Number.NaN;
+    const validPower =
+      Number.isFinite(parsedPower) && parsedPower >= -60 && parsedPower <= 20
+        ? Number(parsedPower.toFixed(2))
+        : undefined;
     setAssignSaving(true);
     setAssignError(null);
     try {
@@ -972,9 +1086,9 @@ export function NetworkDiagramView({
         customerIds: Array.from(assignSelectedIds),
         ponId: assignPonId,
         ...(assignAreaName.trim() ? { area: assignAreaName.trim() } : {}),
-        ...(assignTjName.trim() ? { tjNumber: assignTjName.trim() } : {}),
-        ...(trunk !== undefined && Number.isFinite(trunk) ? { oltToTjMeters: Math.round(trunk) } : {}),
-        ...(drop !== undefined && Number.isFinite(drop) ? { tjDistanceMeters: Math.round(drop) } : {}),
+        tjNumber: assignTjName.trim() ? formatTjLabel(assignTjName) || assignTjName.trim() : '',
+        ...(validPower !== undefined ? { manualPowerDbm: validPower } : {}),
+        ...(assignCoreColor.trim() ? { fiberCoreColor: assignCoreColor.trim() } : {}),
       });
       setAssignModalOpen(false);
     } catch (err) {
@@ -990,8 +1104,8 @@ export function NetworkDiagramView({
     const rect = el.getBoundingClientRect();
     const relX = (e.clientX - rect.left) / rect.width;
     const relY = (e.clientY - rect.top) / rect.height;
-    const worldX = relX * graph.bounds.width;
-    const worldY = relY * graph.bounds.height;
+    const worldX = graph.bounds.minX + relX * graph.bounds.width;
+    const worldY = graph.bounds.minY + relY * graph.bounds.height;
     setPan({
       x: Math.round(viewportSize.width / 2 - worldX * zoom),
       y: Math.round(viewportSize.height / 2 - worldY * zoom),
@@ -1007,12 +1121,22 @@ export function NetworkDiagramView({
     const w = Math.max(1, graph.bounds.width);
     const h = Math.max(1, graph.bounds.height);
     return {
-      leftPct: Math.max(-5, Math.min(95, (worldLeft / w) * 100)),
-      topPct: Math.max(-5, Math.min(95, (worldTop / h) * 100)),
+      leftPct: Math.max(-5, Math.min(95, ((worldLeft - graph.bounds.minX) / w) * 100)),
+      topPct: Math.max(-5, Math.min(95, ((worldTop - graph.bounds.minY) / h) * 100)),
       widthPct: Math.max(8, Math.min(100, (worldW / w) * 100)),
       heightPct: Math.max(8, Math.min(100, (worldH / h) * 100)),
     };
-  }, [graph.bounds.height, graph.bounds.width, pan.x, pan.y, viewportSize.height, viewportSize.width, zoom]);
+  }, [
+    graph.bounds.height,
+    graph.bounds.minX,
+    graph.bounds.minY,
+    graph.bounds.width,
+    pan.x,
+    pan.y,
+    viewportSize.height,
+    viewportSize.width,
+    zoom,
+  ]);
 
   const parentTjChoices = useMemo(() => {
     if (!tjPonId) return [];
@@ -1080,7 +1204,7 @@ export function NetworkDiagramView({
             <button
               type="button"
               onClick={() => setArrangeMode((v) => !v)}
-              title="Toggle drag-and-drop manual node arrangement"
+              title="Toggle free drag-and-drop arrangement for all nodes"
               className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-bold transition-colors ${
                 arrangeMode
                   ? 'bg-amber-500 text-white border-amber-500 shadow-sm'
@@ -1088,7 +1212,7 @@ export function NetworkDiagramView({
               }`}
             >
               <Move className="h-3.5 w-3.5" />
-              <span>{arrangeMode ? (savingLayout ? 'Saving...' : 'Arrange ON') : 'Arrange Nodes'}</span>
+              <span>{arrangeMode ? (savingLayout ? 'Saving...' : 'Free Move ON') : 'Lock Layout'}</span>
             </button>
 
             {Object.keys(effectivePositions).length > 0 && onSaveDiagramConfig && (
@@ -1118,6 +1242,17 @@ export function NetworkDiagramView({
               <span className="hidden md:inline">Search</span>
             </button>
 
+            {onAssignCustomers && pons.length > 0 && (
+              <button
+                type="button"
+                onClick={() => openAssignToPonOrTjModal()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 px-3 py-1.5 text-xs font-bold text-white shadow-sm transition-colors"
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                Assign Users
+              </button>
+            )}
+
             {onCreatePon && (
               <button
                 type="button"
@@ -1142,7 +1277,7 @@ export function NetworkDiagramView({
           </div>
         </div>
 
-        {/* Filter Bar: PON, Area, Status Pills, Display Toggles */}
+        {/* Filter Bar: PON, Area, Status Pills (Online / Offline), Display Toggles */}
         <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/60 dark:border-slate-700/50">
           {/* PON Dropdown */}
           <select
@@ -1181,14 +1316,13 @@ export function NetworkDiagramView({
             ))}
           </select>
 
-          {/* Status Pills */}
+          {/* Online / Offline Status Pills */}
           <div className="flex flex-wrap items-center gap-1">
             {(
               [
-                { id: 'all', label: 'All Links', cls: 'bg-slate-900 text-white dark:bg-white dark:text-slate-900' },
-                { id: 'online', label: `Online (${graph.stats.onlineCount})`, cls: 'bg-emerald-600 text-white' },
-                { id: 'weak', label: `Weak (${graph.stats.weakCount})`, cls: 'bg-amber-500 text-white' },
-                { id: 'critical', label: `Critical/LOS (${graph.stats.criticalCount})`, cls: 'bg-rose-600 text-white' },
+                { id: 'all', label: 'All Users', cls: 'bg-slate-900 text-white dark:bg-white dark:text-slate-900' },
+                { id: 'online', label: `Online (${statusPillStats.onlineCount})`, cls: 'bg-emerald-600 text-white' },
+                { id: 'offline', label: `Offline (${statusPillStats.offlineCount})`, cls: 'bg-rose-600 text-white' },
               ] as const
             ).map((pill) => {
               const active = statusFilter === pill.id;
@@ -1233,8 +1367,8 @@ export function NetworkDiagramView({
                   : 'bg-white/75 dark:bg-slate-800/75 border-slate-200/80 dark:border-slate-700/80 text-slate-600 dark:text-slate-300'
               }`}
             >
-              <Ruler className="h-3 w-3" />
-              Distances
+              <Palette className="h-3 w-3" />
+              Core Labels
             </button>
 
             <button
@@ -1249,7 +1383,7 @@ export function NetworkDiagramView({
                   : 'bg-white/75 dark:bg-slate-800/75 border-slate-200/80 dark:border-slate-700/80 text-slate-600 dark:text-slate-300'
               }`}
             >
-              {showAllOnus ? 'Expanded All' : 'Auto Collapse'}
+              {showAllOnus ? 'All Users Shown' : 'Auto Collapse'}
             </button>
           </div>
         </div>
@@ -1423,7 +1557,7 @@ export function NetworkDiagramView({
 
           {arrangeMode && (
             <div className="pointer-events-none absolute top-3.5 left-1/2 -translate-x-1/2 z-20 rounded-full bg-amber-500/95 px-3.5 py-1 text-[11px] font-extrabold text-white shadow-lg">
-              Arrange Mode ON — Drag any node card to reposition &amp; auto-save
+              Drag any user or node freely to move · Click node to inspect
             </div>
           )}
 
@@ -1581,7 +1715,7 @@ export function NetworkDiagramView({
                     width: node.width,
                     height: node.height,
                   }}
-                  className={`absolute flex items-center gap-2.5 rounded-2xl border bg-white/95 dark:bg-slate-900/95 px-2.5 py-2 text-left transition-all ${
+                  className={`absolute flex items-center gap-2.5 rounded-2xl border bg-white/95 dark:bg-slate-900/95 px-2.5 py-2 text-left transition-shadow ${
                     arrangeMode ? 'cursor-move' : 'cursor-pointer'
                   } hover:border-blue-500 ${cardBorderClass} ${
                     isDimmed ? 'opacity-40' : 'opacity-100'
@@ -1596,11 +1730,9 @@ export function NetworkDiagramView({
                           ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
                           : node.kind === 'tj'
                             ? 'bg-violet-500/15 text-violet-600 dark:text-violet-300'
-                            : node.status === 'critical'
-                              ? 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
-                              : node.status === 'warning'
-                                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
-                                : 'bg-blue-500/12 text-blue-600 dark:text-blue-300'
+                            : node.status === 'online'
+                              ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
+                              : 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
                     }`}
                   >
                     {node.kind === 'olt' && <Server className="h-4.5 w-4.5" />}
@@ -1630,22 +1762,29 @@ export function NetworkDiagramView({
                               : node.kind === 'pon' && node.badge === 'IDLE'
                                 ? 'bg-slate-500/10 border border-slate-300/60 dark:border-slate-700 text-slate-500 dark:text-slate-400'
                                 : node.kind === 'pon' && node.badge.includes('DOWN')
-                                  ? 'bg-amber-500/15 border border-amber-500/35 text-amber-700 dark:text-amber-300'
-                                  : 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
+                                  ? 'bg-rose-500/15 border border-rose-500/35 text-rose-700 dark:text-rose-300'
+                                  : node.kind === 'onu' && node.badge === 'Online'
+                                    ? 'bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
+                                    : 'bg-rose-500/15 border border-rose-500/35 text-rose-600 dark:text-rose-300'
                           }`}
                         >
-                          {node.kind === 'pon' && node.badge.startsWith('ACTIVE') && (
-                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                          )}
+                          {(node.kind === 'pon' && node.badge.startsWith('ACTIVE')) ||
+                          (node.kind === 'onu' && node.badge === 'Online') ? (
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                          ) : null}
                           {node.badge}
                         </span>
                       )}
                     </div>
                     <p
                       className={`font-mono-num text-[10.5px] truncate mt-0.5 leading-tight ${
-                        node.kind === 'onu' || (node.kind === 'pon' && (node.ponData?.onlineOnus ?? 0) > 0)
-                          ? 'font-bold text-emerald-700 dark:text-emerald-400'
-                          : 'font-semibold text-slate-500 dark:text-slate-400'
+                        node.kind === 'onu'
+                          ? node.status === 'online'
+                            ? 'font-bold text-emerald-700 dark:text-emerald-400'
+                            : 'font-bold text-rose-600 dark:text-rose-400'
+                          : node.kind === 'pon' && (node.ponData?.onlineOnus ?? 0) > 0
+                            ? 'font-bold text-emerald-700 dark:text-emerald-400'
+                            : 'font-semibold text-slate-500 dark:text-slate-400'
                       }`}
                     >
                       {node.subtitle}
@@ -1738,7 +1877,7 @@ export function NetworkDiagramView({
               className="hidden sm:block relative w-40 h-26 rounded-2xl border border-slate-200/90 dark:border-slate-700/80 bg-white/95 dark:bg-slate-900/95 shadow-lg overflow-hidden cursor-crosshair"
             >
               <svg
-                viewBox={`0 0 ${graph.bounds.width} ${graph.bounds.height}`}
+                viewBox={`${graph.bounds.minX} ${graph.bounds.minY} ${graph.bounds.width} ${graph.bounds.height}`}
                 preserveAspectRatio="xMidYMid meet"
                 className="w-full h-full p-1.5"
               >
@@ -1767,11 +1906,9 @@ export function NetworkDiagramView({
                           ? '#4f46e5'
                           : node.kind === 'tj'
                             ? '#7c3aed'
-                            : node.status === 'critical'
-                              ? '#e11d48'
-                              : node.status === 'warning'
-                                ? '#d97706'
-                                : '#2563eb'
+                            : node.status === 'online'
+                              ? '#10b981'
+                              : '#e11d48'
                     }
                   />
                 ))}
@@ -1809,18 +1946,14 @@ export function NetworkDiagramView({
                 ))}
               </div>
             )}
-            <div className="flex items-center gap-2 rounded-2xl border border-slate-200/90 dark:border-slate-700/80 bg-white/95 dark:bg-slate-900/95 px-3 py-1.5 shadow-lg text-[10.5px] font-bold text-slate-600 dark:text-slate-300">
+            <div className="flex items-center gap-2.5 rounded-2xl border border-slate-200/90 dark:border-slate-700/80 bg-white/95 dark:bg-slate-900/95 px-3 py-1.5 shadow-lg text-[10.5px] font-bold text-slate-600 dark:text-slate-300">
               <span className="inline-flex items-center gap-1">
                 <span className="h-2 w-2 rounded-full bg-emerald-500" />
                 Online
               </span>
               <span className="inline-flex items-center gap-1">
-                <span className="h-2 w-2 rounded-full bg-amber-500" />
-                Weak
-              </span>
-              <span className="inline-flex items-center gap-1">
                 <span className="h-2 w-2 rounded-full bg-rose-500" />
-                Offline/Crit
+                Offline
               </span>
               <button
                 type="button"
@@ -1915,6 +2048,16 @@ export function NetworkDiagramView({
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-2">
+                  {onAssignCustomers && pons.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => openAssignToPonOrTjModal()}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-3 py-2 text-xs font-bold text-white hover:bg-blue-700"
+                    >
+                      <UserPlus className="h-3.5 w-3.5" />
+                      Assign Users
+                    </button>
+                  )}
                   {onCreatePon && (
                     <button
                       type="button"
@@ -2026,9 +2169,15 @@ export function NetworkDiagramView({
                 </div>
                 <div className="grid grid-cols-2 gap-2.5 text-xs">
                   <div className="rounded-xl bg-slate-50 dark:bg-slate-800/80 p-3 border border-slate-200/80 dark:border-slate-700/70">
-                    <p className="text-[11px] font-semibold text-slate-500">Users Online / Total</p>
-                    <p className="font-mono-num text-base font-extrabold text-slate-900 dark:text-white">
-                      {selectedNode.ponData.onlineOnus}/{selectedNode.ponData.totalOnus} Online
+                    <p className="text-[11px] font-semibold text-slate-500">Online / Offline</p>
+                    <p className="font-mono-num text-sm font-extrabold text-slate-900 dark:text-white mt-0.5">
+                      <span className="text-emerald-600 dark:text-emerald-400">
+                        {selectedNode.ponData.onlineOnus} Online
+                      </span>
+                      {' · '}
+                      <span className="text-rose-600 dark:text-rose-400">
+                        {selectedNode.ponData.offlineOrLos} Offline
+                      </span>
                     </p>
                   </div>
                   <div className="rounded-xl bg-slate-50 dark:bg-slate-800/80 p-3 border border-slate-200/80 dark:border-slate-700/70">
@@ -2070,6 +2219,20 @@ export function NetworkDiagramView({
                   </div>
                 )}
                 <div className="flex flex-wrap gap-2">
+                  {onAssignCustomers && (selectedNode.ponData.portalPonId || pons.length > 0) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openAssignToPonOrTjModal({
+                          ponId: selectedNode.ponData!.portalPonId || pons[0]?.id || '',
+                        })
+                      }
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-700"
+                    >
+                      <UserPlus className="h-3.5 w-3.5" />
+                      Assign Users
+                    </button>
+                  )}
                   {onCreateTjBox && selectedNode.ponData.portalPonId && (
                     <button
                       type="button"
@@ -2104,6 +2267,96 @@ export function NetworkDiagramView({
                     {ponFilter === selectedNode.ponData.branchId ? 'Show All PONs' : 'Focus PON'}
                   </button>
                 </div>
+
+                {/* Users inside this PON */}
+                {(() => {
+                  const ponUsers = graph.nodes.filter(
+                    (n) =>
+                      n.kind === 'onu' &&
+                      n.onuData &&
+                      (selectedNode.ponData?.portalPonId
+                        ? n.onuData.ponId === selectedNode.ponData.portalPonId
+                        : n.onuData.ponName === selectedNode.ponData?.ponName)
+                  );
+                  const filteredPonUsers = ponUsers.filter((n) => {
+                    const q = ponUserSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      n.title.toLowerCase().includes(q) ||
+                      n.subtitle.toLowerCase().includes(q) ||
+                      (n.onuData?.tjLabel || '').toLowerCase().includes(q)
+                    );
+                  });
+                  return (
+                    <div className="rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/50 p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-slate-900 dark:text-white">
+                          <Users className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                          Users in {selectedNode.ponData!.ponName} ({ponUsers.length})
+                        </span>
+                        {onOpenPonView && (
+                          <button
+                            type="button"
+                            onClick={onOpenPonView}
+                            className="text-[10.5px] font-bold text-blue-600 dark:text-blue-400 hover:underline"
+                          >
+                            Open PON Page →
+                          </button>
+                        )}
+                      </div>
+                      {ponUsers.length > 4 && (
+                        <input
+                          type="text"
+                          value={ponUserSearch}
+                          onChange={(e) => setPonUserSearch(e.target.value)}
+                          placeholder="Filter users in this PON..."
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] outline-none focus:border-blue-500"
+                        />
+                      )}
+                      {filteredPonUsers.length === 0 ? (
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 py-2 text-center">
+                          No users assigned to {selectedNode.ponData!.ponName} yet.
+                        </p>
+                      ) : (
+                        <div className="max-h-44 overflow-y-auto space-y-1.5 pr-0.5">
+                          {filteredPonUsers.map((n) => {
+                            const isOnline = n.status === 'online';
+                            return (
+                              <button
+                                key={`pon-u-${n.id}`}
+                                type="button"
+                                onClick={() => {
+                                  handleSelectNode(n);
+                                  centerOnNode(n, 0.9);
+                                }}
+                                className="w-full flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 dark:border-slate-700/70 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-left hover:border-blue-500 transition-colors"
+                              >
+                                <div className="min-w-0">
+                                  <p className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
+                                    {n.title}
+                                  </p>
+                                  <p className="font-mono-num text-[10px] text-slate-500 truncate">
+                                    {n.subtitle}
+                                    {n.onuData?.tjLabel ? ` · ${n.onuData.tjLabel}` : ''}
+                                  </p>
+                                </div>
+                                <span
+                                  className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-extrabold ${
+                                    isOnline
+                                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                      : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                  }`}
+                                >
+                                  {isOnline ? 'Online' : 'Offline'}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {ponEditOpen && onUpdatePon && selectedNode.ponData.portalPonId && (
                   <form
@@ -2184,9 +2437,15 @@ export function NetworkDiagramView({
                   </div>
                   <div className="grid grid-cols-2 gap-2 pt-1">
                     <div>
-                      <p className="text-[10.5px] text-slate-500">OLT → TJ Distance</p>
+                      <p className="text-[10.5px] text-slate-500">Users Status</p>
                       <p className="font-mono-num font-extrabold text-slate-900 dark:text-white">
-                        {formatDistanceMeters(selectedNode.tjData.oltToTjMeters)}
+                        <span className="text-emerald-600 dark:text-emerald-400">
+                          {selectedNode.tjData.onlineOnus} Online
+                        </span>
+                        {' · '}
+                        <span className="text-rose-600 dark:text-rose-400">
+                          {selectedNode.tjData.offlineOrLos} Offline
+                        </span>
                       </p>
                     </div>
                     <div>
@@ -2280,15 +2539,14 @@ export function NetworkDiagramView({
                       <Users className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
                       Users in {selectedNode.tjData.name} ({selectedNode.tjData.users.length})
                     </span>
-                    {onAssignCustomers && selectedNode.tjData.ponId && (
+                    {onAssignCustomers && (selectedNode.tjData.ponId || pons.length > 0) && (
                       <button
                         type="button"
                         onClick={() =>
-                          openAssignToTjModal({
-                            ponId: selectedNode.tjData!.ponId!,
+                          openAssignToPonOrTjModal({
+                            ponId: selectedNode.tjData!.ponId || pons[0]?.id || '',
                             tjName: selectedNode.tjData!.name,
                             area: selectedNode.tjData!.area,
-                            oltToTjMeters: selectedNode.tjData!.oltToTjMeters,
                           })
                         }
                         className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2 py-1 text-[10.5px] font-bold text-white hover:bg-emerald-700"
@@ -2327,14 +2585,7 @@ export function NetworkDiagramView({
                           );
                         })
                         .map((u) => {
-                          const isOnline = u.onuStatus === 'Online';
-                          const isCrit =
-                            u.onuStatus === 'LOS' ||
-                            u.onuStatus === 'DyingGasp' ||
-                            u.onuStatus === 'Offline' ||
-                            u.signalLevel === 'critical' ||
-                            u.signalLevel === 'high';
-                          const isWeak = u.signalLevel === 'weak';
+                          const isOnline = u.onuStatus === 'Online' || u.pppoeOnline === true;
                           const displayName =
                             u.customer?.name ||
                             u.ledgerRow?.onu.onuName ||
@@ -2357,13 +2608,7 @@ export function NetworkDiagramView({
                                 <div className="flex items-center gap-1.5">
                                   <span
                                     className={`h-2 w-2 rounded-full shrink-0 ${
-                                      isCrit
-                                        ? 'bg-rose-500'
-                                        : isWeak
-                                          ? 'bg-amber-500'
-                                          : isOnline
-                                            ? 'bg-emerald-500'
-                                            : 'bg-slate-400'
+                                      isOnline ? 'bg-emerald-500' : 'bg-rose-500'
                                     }`}
                                   />
                                   <p className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
@@ -2373,22 +2618,22 @@ export function NetworkDiagramView({
                                 <p className="font-mono-num text-[10.5px] font-bold text-emerald-700 dark:text-emerald-400 truncate mt-0.5">
                                   {u.pppoeUsername || u.customer?.custId || u.macOrSn || u.statusLabel}
                                 </p>
-                                {u.userAccountStatus && (
-                                  <p className="text-[9.5px] font-semibold text-slate-500 dark:text-slate-400 truncate">
-                                    {u.customer?.custId ? `ID: ${u.customer.custId} · ` : ''}
-                                    {u.userAccountStatus}
-                                  </p>
-                                )}
                               </div>
                               <div className="text-right shrink-0 font-mono-num">
-                                <p className="text-[11px] font-extrabold text-slate-800 dark:text-slate-200">
-                                  {u.onuRxDbm !== null ? formatDbm(u.onuRxDbm) : u.statusLabel}
-                                </p>
-                                <p className="text-[10px] text-slate-500">
-                                  {u.totalOltToUserMeters !== null
-                                    ? formatDistanceMeters(u.totalOltToUserMeters)
-                                    : '—'}
-                                </p>
+                                <span
+                                  className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-extrabold ${
+                                    isOnline
+                                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                      : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                  }`}
+                                >
+                                  {isOnline ? 'Online' : 'Offline'}
+                                </span>
+                                {u.onuRxDbm !== null && (
+                                  <p className="text-[10px] text-slate-500 mt-0.5">
+                                    {formatDbm(u.onuRxDbm)}
+                                  </p>
+                                )}
                               </div>
                             </button>
                           );
@@ -2412,14 +2657,18 @@ export function NetworkDiagramView({
             {/* ONU / Subscriber Inspector */}
             {selectedNode.kind === 'onu' && selectedNode.onuData && (
               <div className="space-y-3 text-xs">
-                {/* Connected Distance Card */}
+                {/* Connection Path & Live Online/Offline Status */}
                 <div className="rounded-2xl bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/50 p-3 space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-bold text-sky-900 dark:text-sky-200">
-                      Distance From OLT
+                      PON &amp; Connection Status
                     </span>
-                    <span className="font-mono-num rounded-full bg-blue-600 px-2.5 py-0.5 text-[11px] font-extrabold text-white">
-                      {formatDistanceMeters(selectedNode.onuData.totalOltToUserMeters)}
+                    <span
+                      className={`font-mono-num rounded-full px-2.5 py-0.5 text-[11px] font-extrabold text-white ${
+                        selectedNode.status === 'online' ? 'bg-emerald-600' : 'bg-rose-600'
+                      }`}
+                    >
+                      {selectedNode.status === 'online' ? 'Online' : 'Offline'}
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-300">
@@ -2429,18 +2678,7 @@ export function NetworkDiagramView({
                     <span>→</span>
                     <span className="rounded-md bg-white dark:bg-slate-900 px-2 py-0.5 border border-slate-200 dark:border-slate-700">
                       {selectedNode.onuData.tjLabel || 'Direct'}
-                      {selectedNode.onuData.oltToTjMeters !== null
-                        ? ` (${formatDistanceMeters(selectedNode.onuData.oltToTjMeters)})`
-                        : ''}
                     </span>
-                    {selectedNode.onuData.tjDistanceMeters !== null && (
-                      <>
-                        <span>→</span>
-                        <span className="rounded-md bg-white dark:bg-slate-900 px-2 py-0.5 border border-slate-200 dark:border-slate-700">
-                          +{formatDistanceMeters(selectedNode.onuData.tjDistanceMeters)} drop
-                        </span>
-                      </>
-                    )}
                   </div>
                   {selectedNode.onuData.area && (
                     <p className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
@@ -2459,11 +2697,13 @@ export function NetworkDiagramView({
                       )}
                     </p>
                     <span
-                      className={`mt-1 inline-block rounded-full border px-2 py-0.5 text-[10px] font-bold ${getSignalBadgeClass(
-                        selectedNode.onuData.signalLevel
-                      )}`}
+                      className={`mt-1 inline-block rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                        selectedNode.status === 'online'
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                          : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30'
+                      }`}
                     >
-                      {selectedNode.onuData.statusLabel}
+                      {selectedNode.status === 'online' ? 'Online' : 'Offline'}
                     </span>
                   </div>
                   <div className="rounded-xl bg-slate-50 dark:bg-slate-800/80 p-2.5 border border-slate-200/80 dark:border-slate-700/70">
@@ -2611,7 +2851,7 @@ export function NetworkDiagramView({
                   </div>
                 )}
 
-                {/* Edit Customer PON / TJ / Area / Distance / Manual Power / Fiber Core Color */}
+                {/* Edit Customer PON / TJ / Area / Manual Power / Fiber Core Color */}
                 {selectedNode.onuData.customer && onUpdateCustomer && (
                   <div className="pt-1">
                     {!onuEditOpen ? (
@@ -2663,9 +2903,6 @@ export function NetworkDiagramView({
                                     (t) => t.name.toLowerCase() === val.toLowerCase()
                                   );
                                   if (match?.area && !editArea.trim()) setEditArea(match.area);
-                                  if (match?.oltToTjMeters !== undefined) {
-                                    setEditOltToTj(String(match.oltToTjMeters));
-                                  }
                                 }}
                                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-semibold"
                               >
@@ -2732,32 +2969,6 @@ export function NetworkDiagramView({
                                 </option>
                               ))}
                             </select>
-                          </div>
-                        </div>
-                        <div className="grid grid-cols-2 gap-2">
-                          <div>
-                            <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
-                              OLT→TJ (m)
-                            </label>
-                            <input
-                              type="number"
-                              min={0}
-                              value={editOltToTj}
-                              onChange={(e) => setEditOltToTj(e.target.value)}
-                              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-mono-num"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
-                              TJ→User (m)
-                            </label>
-                            <input
-                              type="number"
-                              min={0}
-                              value={editTjToUser}
-                              onChange={(e) => setEditTjToUser(e.target.value)}
-                              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-mono-num"
-                            />
                           </div>
                         </div>
                         <label className="flex items-center gap-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-[11px] font-bold text-slate-800 dark:text-slate-200 cursor-pointer">
@@ -2921,35 +3132,20 @@ export function NetworkDiagramView({
                 </select>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
-                    OLT → TJ Distance (m)
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={tjOltDist}
-                    onChange={(e) => setTjOltDist(e.target.value)}
-                    placeholder="Manual distance (m)"
-                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-mono-num"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
-                    TJ Power Meter (dBm)
-                  </label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min={-60}
-                    max={15}
-                    value={tjMeasuredPower}
-                    onChange={(e) => setTjMeasuredPower(e.target.value)}
-                    placeholder="-18.50"
-                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-mono-num"
-                  />
-                </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+                  TJ Power Meter (dBm)
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min={-60}
+                  max={15}
+                  value={tjMeasuredPower}
+                  onChange={(e) => setTjMeasuredPower(e.target.value)}
+                  placeholder="-18.50"
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-mono-num"
+                />
               </div>
 
               <div>
@@ -3103,7 +3299,7 @@ export function NetworkDiagramView({
         </div>
       )}
 
-      {/* Assign Customers Directly To Selected TJ Modal */}
+      {/* Assign Customers Directly To PON / TJ Modal */}
       {assignModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-sm p-4"
@@ -3116,11 +3312,11 @@ export function NetworkDiagramView({
             <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-200 dark:border-slate-800">
               <div>
                 <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
-                  Assign Users to {assignTjName}
+                  Assign Users to {pons.find((p) => p.id === assignPonId)?.name || 'PON'}
+                  {assignTjName ? ` · ${assignTjName}` : ''}
                 </h3>
                 <p className="text-[11px] text-slate-500">
-                  Selected customers will appear connected to {assignTjName}
-                  {assignAreaName ? ` (${assignAreaName})` : ''}
+                  Selected users are automatically added to this PON and appear on the diagram.
                 </p>
               </div>
               <button
@@ -3136,29 +3332,132 @@ export function NetworkDiagramView({
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
                   <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
-                    OLT → TJ (m)
+                    Target PON *
+                  </label>
+                  <select
+                    required
+                    value={assignPonId}
+                    onChange={(e) => {
+                      const nextPonId = e.target.value;
+                      setAssignPonId(nextPonId);
+                      setAssignTjName('');
+                      setAssignCustomTjMode(false);
+                    }}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 text-xs font-bold"
+                  >
+                    <option value="">-- Select PON --</option>
+                    {pons.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                    TJ / Splitter (Optional)
+                  </label>
+                  {(() => {
+                    const ponTjs = assignPonId ? getTjsForPon(tjBoxes, assignPonId) : [];
+                    if (ponTjs.length > 0 && !assignCustomTjMode) {
+                      return (
+                        <select
+                          value={assignTjName}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === '__custom__') {
+                              setAssignCustomTjMode(true);
+                              setAssignTjName('');
+                              return;
+                            }
+                            setAssignTjName(val);
+                            const match = ponTjs.find((t) => t.name === val);
+                            if (match?.area && !assignAreaName.trim()) {
+                              setAssignAreaName(match.area);
+                            }
+                          }}
+                          className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 text-xs font-bold"
+                        >
+                          <option value="">Direct under PON (No TJ)</option>
+                          {ponTjs.map((t) => (
+                            <option key={t.id} value={t.name}>
+                              {t.name}
+                              {t.area ? ` (${t.area})` : ''}
+                            </option>
+                          ))}
+                          <option value="__custom__">+ Type TJ Name...</option>
+                        </select>
+                      );
+                    }
+                    return (
+                      <div className="flex gap-1">
+                        <input
+                          type="text"
+                          value={assignTjName}
+                          onChange={(e) => setAssignTjName(e.target.value)}
+                          placeholder="Direct or TJ-01"
+                          className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 text-xs font-bold"
+                        />
+                        {ponTjs.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setAssignCustomTjMode(false)}
+                            className="rounded-xl border border-slate-200 dark:border-slate-700 px-2 text-[10px] font-bold"
+                          >
+                            List
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="block text-[10.5px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                    Area (Optional)
                   </label>
                   <input
-                    type="number"
-                    min={0}
-                    value={assignOltToTj}
-                    onChange={(e) => setAssignOltToTj(e.target.value)}
-                    placeholder="e.g. 365"
-                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 text-xs font-mono-num"
+                    type="text"
+                    value={assignAreaName}
+                    onChange={(e) => setAssignAreaName(e.target.value)}
+                    placeholder="e.g. Bazar Road"
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
-                    TJ → User Drop (m)
+                  <label className="block text-[10.5px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                    Power (dBm)
                   </label>
                   <input
                     type="number"
-                    min={0}
-                    value={assignTjDist}
-                    onChange={(e) => setAssignTjDist(e.target.value)}
-                    placeholder="e.g. 55"
-                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 text-xs font-mono-num"
+                    step="0.01"
+                    min={-60}
+                    max={20}
+                    value={assignPowerDbm}
+                    onChange={(e) => setAssignPowerDbm(e.target.value)}
+                    placeholder="-19.50"
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1.5 text-xs font-mono-num"
                   />
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                    Core Color
+                  </label>
+                  <select
+                    value={assignCoreColor}
+                    onChange={(e) => setAssignCoreColor(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1.5 text-xs font-semibold"
+                  >
+                    <option value="">Auto</option>
+                    {FIBER_CORE_COLORS.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.shortLabel} · {c.name}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
 
@@ -3184,9 +3483,18 @@ export function NetworkDiagramView({
                       (c.pppoeUsername || '').toLowerCase().includes(q)
                     );
                   })
-                  .slice(0, 60)
+                  .slice(0, 150)
                   .map((c) => {
                     const checked = assignSelectedIds.has(c.id);
+                    const matchedSession = mikrotikSessions.find(
+                      (s) =>
+                        c.pppoeUsername &&
+                        s.username.toLowerCase() === c.pppoeUsername.trim().toLowerCase()
+                    );
+                    const isOnline = Boolean(matchedSession?.online);
+                    const currentPonName = c.ponId
+                      ? pons.find((p) => p.id === c.ponId)?.name
+                      : null;
                     return (
                       <label
                         key={c.id}
@@ -3215,10 +3523,20 @@ export function NetworkDiagramView({
                             </p>
                             <p className="font-mono-num text-[10px] text-slate-500 truncate">
                               ID: {c.custId} · {c.mobile}
-                              {c.tjNumber ? ` · Current: ${c.tjNumber}` : ''}
+                              {currentPonName ? ` · ${currentPonName}` : ' · Unassigned'}
+                              {c.tjNumber ? ` · ${c.tjNumber}` : ''}
                             </p>
                           </div>
                         </div>
+                        <span
+                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-extrabold ${
+                            isOnline
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                          }`}
+                        >
+                          {isOnline ? 'Online' : 'Offline'}
+                        </span>
                       </label>
                     );
                   })}

@@ -3559,12 +3559,16 @@ export function createApiApp(): express.Express {
   app.post(
     '/api/pon/assign-customers',
     requireAuth,
-    requirePermission('pon'),
     async (req: AuthedRequest, res) => {
+      const emp = req.employee!;
+      if (!emp.permissions.pon && !emp.permissions.networkDiagram && emp.role !== 'Admin') {
+        res.status(403).json({ error: 'Permission denied to assign customers to PON.' });
+        return;
+      }
       const customerIds = Array.isArray(req.body?.customerIds)
         ? req.body.customerIds.map((id: unknown) => String(id || '').trim()).filter(Boolean)
         : [];
-      const ponId = String(req.body?.ponId ?? '').trim();
+      const rawPonId = String(req.body?.ponId ?? '').trim();
       const hasArea = req.body?.area !== undefined;
       const areaName = hasArea ? String(req.body.area ?? '').trim().slice(0, 80) : undefined;
       const hasTj = req.body?.tjNumber !== undefined;
@@ -3610,6 +3614,18 @@ export function createApiApp(): express.Express {
         res.status(400).json({ error: 'Please select at least one customer to assign.' });
         return;
       }
+
+      let ponId = rawPonId;
+      if (!ponId && tjNumber) {
+        const tjNorm = tjNumber.trim().toLowerCase();
+        const matchingTjs = (db.tjBoxes || []).filter(
+          (t) => t.name.trim().toLowerCase() === tjNorm && (db.pons || []).some((p) => p.id === t.ponId)
+        );
+        if (matchingTjs.length === 1) {
+          ponId = matchingTjs[0].ponId;
+        }
+      }
+
       if (ponId && !(db.pons || []).some((p) => p.id === ponId)) {
         res.status(400).json({ error: 'Selected PON not found.' });
         return;
