@@ -1,5 +1,5 @@
 /**
- * SpeedNet Rupsha — Google Sheets Database API (Google Apps Script) — Schema v2
+ * SpeedNet Rupsha — Google Sheets Database API (Google Apps Script) — Schema v2.1
  *
  * Manages 8 structured Google Sheet tabs automatically:
  *   1. Customers         (21 cols: billing, PON, Area, TJ, OLT->TJ & TJ->User distances, PPPoE, ONU MAC, Last Logout)
@@ -9,22 +9,23 @@
  *   5. PON_Areas         (4 cols: Area groups inside each PON)
  *   6. TJ_Splitters      (9 cols: TJ boxes, cascaded parentTjId, splitterRatio 1:4/1:8, OLT->TJ distance, measured power dBm)
  *   7. OLT_ONUs          (23 cols: VSOL OLT ONU optical records, dBm, laser, distance, TJ mapping & logs)
- *   8. Portal_Meta       (key/value metadata: adminClaimed, schemaVersion, lastSyncedAt)
+ *   8. Portal_Meta       (key/value metadata: adminClaimed, schemaVersion, networkDiagramJson)
  *
  * SETUP INSTRUCTIONS:
  * 1. Open your Google Sheet -> Extensions -> Apps Script.
- * 2. Paste this entire file into Code.gs and Save.
+ * 2. Paste this entire file into Code.gs and Save, then select and run setup() once.
  * 3. (Recommended) Go to Project Settings -> Script Properties -> Add Script Property:
  *      Property: API_SECRET
  *      Value:    <your chosen secret passphrase>
- * 4. Click Deploy -> New deployment -> Select type: Web app
+ * 4. Click Deploy -> New deployment -> Select type: Web app (for later updates, deploy a New version)
  *      - Execute as: Me
  *      - Who has access: Anyone
  * 5. Copy the Web App URL (https://script.google.com/macros/s/.../exec) and paste it in the
  *    Apps Script page of SpeedNet Rupsha Billing Portal (or set GOOGLE_APPS_SCRIPT_URL env var).
  */
 
-var SCHEMA_VERSION = '2.0';
+var SCHEMA_VERSION = '2.1';
+var SPREADSHEET_ID_PROPERTY = 'SPREADSHEET_ID';
 
 var SHEET_CUSTOMERS = 'Customers';
 var SHEET_RECEIPTS = 'Payments_Invoices';
@@ -154,12 +155,55 @@ function ensureSheet(ss, name, headers) {
   if (!sheet) {
     sheet = ss.insertSheet(name);
   }
-  if (sheet.getLastRow() === 0) {
-    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
-    sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
-    sheet.setFrozenRows(1);
+  if (sheet.getMaxColumns() < headers.length) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), headers.length - sheet.getMaxColumns());
   }
+  sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+  sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
+  sheet.setFrozenRows(1);
   return sheet;
+}
+
+function getDatabaseSpreadsheet() {
+  var properties = PropertiesService.getScriptProperties();
+  var spreadsheetId = properties.getProperty(SPREADSHEET_ID_PROPERTY);
+  if (spreadsheetId) {
+    try {
+      return SpreadsheetApp.openById(spreadsheetId);
+    } catch (err) {
+      throw new Error('Cannot open the configured Google Sheet. Run setup() again from its Apps Script project: ' + err);
+    }
+  }
+
+  var activeSpreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  if (!activeSpreadsheet) {
+    throw new Error('No Google Sheet is linked. Open Apps Script from the target Sheet and run setup() once.');
+  }
+  properties.setProperty(SPREADSHEET_ID_PROPERTY, activeSpreadsheet.getId());
+  return activeSpreadsheet;
+}
+
+function initializeSheets(ss) {
+  return {
+    customers: ensureSheet(ss, SHEET_CUSTOMERS, CUSTOMER_HEADERS),
+    receipts: ensureSheet(ss, SHEET_RECEIPTS, RECEIPT_HEADERS),
+    employees: ensureSheet(ss, SHEET_EMPLOYEES, EMPLOYEE_HEADERS),
+    pons: ensureSheet(ss, SHEET_PONS, PON_HEADERS),
+    areas: ensureSheet(ss, SHEET_AREAS, AREA_HEADERS),
+    tjs: ensureSheet(ss, SHEET_TJS, TJ_HEADERS),
+    oltOnus: ensureSheet(ss, SHEET_OLT_ONUS, OLT_ONU_HEADERS),
+    meta: ensureSheet(ss, SHEET_META, META_HEADERS),
+  };
+}
+
+function setup() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) {
+    throw new Error('Open this Apps Script project from the target Google Sheet, then run setup() again.');
+  }
+  PropertiesService.getScriptProperties().setProperty(SPREADSHEET_ID_PROPERTY, ss.getId());
+  initializeSheets(ss);
+  return 'Initialized 8 SpeedNet database tabs in ' + ss.getName();
 }
 
 function parseOptionalNumber(val) {
@@ -201,15 +245,16 @@ function formatDateCell(val) {
 }
 
 function readAllData() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var custSheet = ensureSheet(ss, SHEET_CUSTOMERS, CUSTOMER_HEADERS);
-  var rcptSheet = ensureSheet(ss, SHEET_RECEIPTS, RECEIPT_HEADERS);
-  var empSheet = ensureSheet(ss, SHEET_EMPLOYEES, EMPLOYEE_HEADERS);
-  var ponSheet = ensureSheet(ss, SHEET_PONS, PON_HEADERS);
-  var areaSheet = ensureSheet(ss, SHEET_AREAS, AREA_HEADERS);
-  var tjSheet = ensureSheet(ss, SHEET_TJS, TJ_HEADERS);
-  var onuSheet = ensureSheet(ss, SHEET_OLT_ONUS, OLT_ONU_HEADERS);
-  var metaSheet = ensureSheet(ss, SHEET_META, META_HEADERS);
+  var ss = getDatabaseSpreadsheet();
+  var sheets = initializeSheets(ss);
+  var custSheet = sheets.customers;
+  var rcptSheet = sheets.receipts;
+  var empSheet = sheets.employees;
+  var ponSheet = sheets.pons;
+  var areaSheet = sheets.areas;
+  var tjSheet = sheets.tjs;
+  var onuSheet = sheets.oltOnus;
+  var metaSheet = sheets.meta;
 
   var customers = [];
   if (custSheet.getLastRow() > 1) {
@@ -409,6 +454,7 @@ function readAllData() {
   var metaPushSubs = [];
   var metaBroadcasts = [];
   var metaAutoPushConfig = undefined;
+  var metaNetworkDiagram = undefined;
   if (metaSheet.getLastRow() > 1) {
     var mRows = metaSheet.getRange(2, 1, metaSheet.getLastRow() - 1, 2).getValues();
     for (var m = 0; m < mRows.length; m++) {
@@ -446,6 +492,10 @@ function readAllData() {
         try {
           metaAutoPushConfig = JSON.parse(mVal);
         } catch (err) {}
+      } else if (mKey === 'networkDiagramJson' && mVal) {
+        try {
+          metaNetworkDiagram = JSON.parse(mVal);
+        } catch (err) {}
       }
     }
   }
@@ -457,7 +507,15 @@ function readAllData() {
   return {
     ok: true,
     schemaVersion: SCHEMA_VERSION,
-    empty: customers.length === 0 && employees.length === 0,
+    empty:
+      customers.length === 0 &&
+      receipts.length === 0 &&
+      employees.length === 0 &&
+      !(resolvedPons || []).length &&
+      !(resolvedAreas || []).length &&
+      !(resolvedTjs || []).length &&
+      oltOnus.length === 0 &&
+      !metaNetworkDiagram,
     database: {
       adminClaimed: adminClaimed,
       customers: customers,
@@ -471,6 +529,7 @@ function readAllData() {
       pushSubscriptions: metaPushSubs,
       broadcastNotifications: metaBroadcasts,
       autoPushConfig: metaAutoPushConfig,
+      networkDiagram: metaNetworkDiagram,
     },
   };
 }
@@ -492,15 +551,16 @@ function writeAllData(db) {
   var lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
-    var custSheet = ensureSheet(ss, SHEET_CUSTOMERS, CUSTOMER_HEADERS);
-    var rcptSheet = ensureSheet(ss, SHEET_RECEIPTS, RECEIPT_HEADERS);
-    var empSheet = ensureSheet(ss, SHEET_EMPLOYEES, EMPLOYEE_HEADERS);
-    var ponSheet = ensureSheet(ss, SHEET_PONS, PON_HEADERS);
-    var areaSheet = ensureSheet(ss, SHEET_AREAS, AREA_HEADERS);
-    var tjSheet = ensureSheet(ss, SHEET_TJS, TJ_HEADERS);
-    var onuSheet = ensureSheet(ss, SHEET_OLT_ONUS, OLT_ONU_HEADERS);
-    var metaSheet = ensureSheet(ss, SHEET_META, META_HEADERS);
+    var ss = getDatabaseSpreadsheet();
+    var sheets = initializeSheets(ss);
+    var custSheet = sheets.customers;
+    var rcptSheet = sheets.receipts;
+    var empSheet = sheets.employees;
+    var ponSheet = sheets.pons;
+    var areaSheet = sheets.areas;
+    var tjSheet = sheets.tjs;
+    var onuSheet = sheets.oltOnus;
+    var metaSheet = sheets.meta;
 
     var custRows = (db.customers || []).map(function (c) {
       return [
@@ -651,6 +711,13 @@ function writeAllData(db) {
     if (bcStr.length <= 45000) metaRows.push(['broadcastNotificationsJson', bcStr]);
     if (db.autoPushConfig) {
       metaRows.push(['autoPushConfigJson', JSON.stringify(db.autoPushConfig)]);
+    }
+    if (db.networkDiagram) {
+      var networkDiagramStr = JSON.stringify(db.networkDiagram);
+      if (networkDiagramStr.length > 40000) {
+        throw new Error('Network diagram data is too large to safely store in Google Sheets.');
+      }
+      metaRows.push(['networkDiagramJson', networkDiagramStr]);
     }
 
     replaceSheetRows(metaSheet, META_HEADERS, metaRows);

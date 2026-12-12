@@ -323,7 +323,7 @@ export function normalizeDatabaseDates(database: PortalDatabase): PortalDatabase
 
 /**
  * Strips local-only secret configs (API passwords, webhook tokens, ingest secrets, appsScriptUrl)
- * for safe Google Sheets sync or downloadable JSON database backups.
+ * while retaining customer and network records for Sheets sync or portable backups.
  */
 export function buildSanitizedPortableDatabase(
   database: PortalDatabase,
@@ -339,6 +339,7 @@ export function buildSanitizedPortableDatabase(
     pons: normalized.pons || [],
     areas: normalized.areas || [],
     tjBoxes: normalized.tjBoxes || [],
+    oltOnus: normalized.oltOnus || [],
     ...(normalized.networkDiagram ? { networkDiagram: normalized.networkDiagram } : {}),
     ...(includePushRuntime && normalized.pushVapidKeys
       ? { pushVapidKeys: normalized.pushVapidKeys }

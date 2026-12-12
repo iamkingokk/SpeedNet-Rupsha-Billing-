@@ -104,6 +104,7 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
         status: 'Active',
         ponId: 'pon-missing',
         tjNumber: '1',
+        pppoeUsername: 'jakir_15011',
         oltToTjMeters: 365,
         tjDistanceMeters: 55,
         manualPowerDbm: -19.456,
@@ -131,6 +132,7 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
         oltRxDbm: -21.2,
         distanceMeters: 420.2,
         tjNumber: '1',
+        pppoeUsername: 'jakir_15011',
       },
     ],
   };
@@ -152,20 +154,25 @@ test('sanitizeAndNormalizeDatabase repairs orphaned refs, cyclic TJ parents, dat
   assert.equal(clean.customers[0].fiberCoreColor, 'blue');
   assert.equal(clean.customers[0].linkDownSmsEnabled, true);
 
-  // Portable backup strips secret configs & oltOnus while preserving networkDiagram and TJ boxes
+  // Portable backups retain customer/network records while stripping secret connection configs.
   const portable = buildSanitizedPortableDatabase(dirtyDb);
   assert.equal(portable.appsScriptUrl, undefined);
   assert.equal(portable.mikrotikConfig, undefined);
   assert.equal(portable.oltConfig, undefined);
   assert.equal(portable.tjBoxes?.length, 2);
-  assert.equal(portable.oltOnus, undefined);
+  assert.equal(portable.oltOnus?.length, 1);
+  assert.equal(portable.oltOnus?.[0].pppoeUsername, 'jakir_15011');
+  assert.equal(portable.customers[0].pppoeUsername, 'jakir_15011');
   assert.equal(portable.networkDiagram?.oltLabel, 'Main OLT-01');
   assert.equal(portable.networkDiagram?.positions['pon::pon-1']?.x, 420);
 });
 
-test('google-apps-script/Code.gs v2.0 template includes all 8 structured database tabs and new columns', () => {
+test('google-apps-script/Code.gs v2.1 template initializes sheets and persists network diagram metadata', () => {
   const code = readAppsScriptTemplate();
-  assert.ok(code.includes("var SCHEMA_VERSION = '2.0';"));
+  assert.ok(code.includes("var SCHEMA_VERSION = '2.1';"));
+  assert.ok(code.includes('function setup()'));
+  assert.ok(code.includes('function initializeSheets(ss)'));
+  assert.ok(code.includes('networkDiagramJson'));
   for (const sheet of [
     'Customers',
     'Payments_Invoices',

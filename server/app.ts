@@ -528,9 +528,8 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
       (e) => e.active && Boolean(String(e.pinHash || '').trim())
     );
 
-    // If the deployed Apps Script is still an older v1 version (without v2 columns like PPPoE Username),
-    // preserve any already-populated v2 fields from local memory so a v1 read never wipes them silently.
-    const isOutdatedRemote = result.schemaVersion !== '2.0';
+    // Older scripts may not return all v2.1 network data; retain local fields rather than wiping them.
+    const isOutdatedRemote = result.schemaVersion !== '2.1';
     const localCustById = new Map(db.customers.map((c) => [c.id, c]));
     const localCustByCustId = new Map(
       db.customers.filter((c) => c.custId).map((c) => [c.custId.toLowerCase(), c])
@@ -565,6 +564,7 @@ export async function hydrateFromSheets(pushIfEmpty = false): Promise<boolean> {
       pons: Array.isArray(remote.pons) ? remote.pons : db.pons || createDefaultPonGroups(),
       areas: Array.isArray(remote.areas) ? remote.areas : db.areas || [],
       tjBoxes: Array.isArray(remote.tjBoxes) ? remote.tjBoxes : db.tjBoxes || [],
+      oltOnus: Array.isArray(remote.oltOnus) ? remote.oltOnus : db.oltOnus || [],
       networkDiagram: remote.networkDiagram || db.networkDiagram,
       pushVapidKeys: remote.pushVapidKeys || db.pushVapidKeys,
       pushSubscriptions:
@@ -2142,6 +2142,7 @@ export function createApiApp(): express.Express {
             pons: Array.isArray(remote.pons) ? remote.pons : db.pons || createDefaultPonGroups(),
             areas: Array.isArray(remote.areas) ? remote.areas : db.areas || [],
             tjBoxes: Array.isArray(remote.tjBoxes) ? remote.tjBoxes : db.tjBoxes || [],
+            oltOnus: Array.isArray(remote.oltOnus) ? remote.oltOnus : db.oltOnus || [],
             networkDiagram: remote.networkDiagram || db.networkDiagram,
           };
           const { database: cleanDb, report } = sanitizeAndNormalizeDatabase(nextDb);
@@ -2231,15 +2232,15 @@ export function createApiApp(): express.Express {
       }
 
       lastAppsScriptSchemaVersion = pushResult.schemaVersion || '1.0';
-      const isOutdatedScript = lastAppsScriptSchemaVersion !== '2.0';
+      const isOutdatedScript = lastAppsScriptSchemaVersion !== '2.1';
       res.json({
         ok: true,
         direction: 'push',
         schemaVersion: lastAppsScriptSchemaVersion,
         outdatedScript: isOutdatedScript,
         message: isOutdatedScript
-          ? 'ডাটা পাঠানো হয়েছে, তবে আপনার Google Apps Script এখনো পুরোনো ভার্সন (v1)-এ আছে! PPPoE Username, TJ_Splitters ও OLT_ONUs কলাম সেভ করতে নিচের নতুন v2.0 Code.gs কপি করে Deploy → Manage deployments → Version: New version দিন।'
-          : 'সকল গ্রাহক (PPPoE Username সহ), পেমেন্ট ইনভয়েস, PON/TJ/OLT ও কর্মচারী ডাটা Google Sheet-এ সফলভাবে সেভ হয়েছে।',
+          ? 'ডাটা পাঠানো হয়েছে, তবে Apps Script v2.1 আপডেট প্রয়োজন। নতুন Code.gs বসিয়ে setup() চালান, তারপর Deploy → Manage deployments → Edit → New version দিয়ে redeploy করুন।'
+          : 'গ্রাহক (PPPoE Username সহ), পেমেন্ট, PON/TJ/OLT এবং network diagram ডাটা Google Sheet-এ সেভ হয়েছে।',
         syncedAt: new Date().toISOString(),
         counts: {
           customers: db.customers.length,
@@ -3884,11 +3885,11 @@ export function createApiApp(): express.Express {
           sheetsWarning = `Google Sheet-এ সেভ করতে সমস্যা হয়েছে: ${persistRes.error || 'Unknown error'}`;
         } else if (
           isSheetsDatabaseConfigured(db.appsScriptUrl) &&
-          persistRes.schemaVersion !== '2.0'
+          persistRes.schemaVersion !== '2.1'
         ) {
           sheetsSaved = false;
           sheetsWarning =
-            'আপনার Google Apps Script এখনো পুরোনো ভার্সন (v1)-এ চলছে — তাই Google Sheet-এ PPPoE Username কলাম সেভ হয়নি! Apps Script পেজ থেকে নতুন v2.0 Code.gs কপি করে Deploy → Manage deployments → Version: New version দিয়ে আপডেট করুন, তারপর Sync বাটনে ক্লিক করুন।';
+            'আপনার Google Apps Script এখনো v2.1 নয় — নতুন Code.gs বসিয়ে setup() চালান, তারপর Deploy → Manage deployments → Edit → New version দিয়ে redeploy করুন এবং Sync দিন।';
         }
       }
       res.json({
